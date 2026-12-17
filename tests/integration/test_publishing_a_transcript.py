@@ -30,6 +30,7 @@ from shannon.db.stores.logged_messages import LoggedMessageStore
 from shannon.db.stores.user_links import UserLinkStore
 from shannon.discord_bot.capture import CapturedMessage
 from shannon.github.errors import GitHubRateLimitError
+from shannon.services.sync.items import ItemSyncService
 from shannon.services.transcripts.flush import (
     FLUSH_RETRY_AFTER,
     MOST_ATTEMPTS,
@@ -870,6 +871,44 @@ class TestTheLoop:
 
         assert len(github.comments) == 1
 
+    async def test_a_stop_mid_pass_leaves_the_rest_unclaimed(
+        self,
+        flusher: TranscriptFlusher,
+        log: ConversationLog,
+        logging_thread: int,
+        sync_service: ItemSyncService,
+        pr_event,
+        github: FakeGitHubClient,
+        monkeypatch: pytest.MonkeyPatch,
+        db_session: AsyncSession,
+        clock: list[datetime],
+    ) -> None:
+        """Shutdown waits out a grace, then cancels. A pass that went on claiming after the stop
+        would be cut off mid-POST, and its claim would hold the batch back for the retry window
+        and then publish it twice. Unstarted, it holds no claim and the next process takes it."""
+        other = await sync_service.sync(pr_event("opened", id=99, number=8))
+        assert other.thread_id is not None
+        await log.start(thread_id=other.thread_id, by=WHO)
+        await say(log, logging_thread, "one")
+        await say(log, other.thread_id, "two", first_id=600)
+        clock[0] = AT + QUIET
+
+        add_comment = github.add_comment
+
+        async def stopping_after(owner: str, name: str, number: int, body: str) -> None:
+            await add_comment(owner, name, number, body)
+            flusher.stop()
+
+        monkeypatch.setattr(github, "add_comment", stopping_after)
+
+        await flusher.flush_once()
+
+        assert len(github.comments) == 1
+        db_session.expire_all()
+        assert await waiting(db_session) == 1
+        rows = list(await db_session.scalars(select(LoggedConversation)))
+        assert [row.flush_id for row in rows] == [None, None]
+
     async def test_being_cancelled_ends_it_rather_than_being_logged_and_retried(
         self, flusher: TranscriptFlusher, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -899,10 +938,10 @@ class TestTheLoop:
         line in the log would say so.
 
         The tick is cut rather than stepped around, and that distinction is the whole of it.
-        Reaching a second pass means `_wait` timing out, and this is the only test anywhere that
-        takes that arm: anything that woke the loop another way would be faster and would stop
-        covering it. `_tick` is read inside `_wait` on every turn, so setting it here bites on
-        the next one.
+        Reaching a second pass means the sleep between passes timing out, and this is the only
+        flusher test that takes that arm: anything that woke the loop another way would be faster
+        and would stop covering it. `_tick` is read in `run_forever` on every turn, so setting it
+        here bites on the next one.
         """
         passes = []
 

@@ -145,7 +145,12 @@ class TranscriptFlusher:
             await ConversationStore(session).release_empty_claims()
         async with self._sessionmaker() as session:
             waiting = await ConversationStore(session).pending()
+        # Checked before each conversation, the way the worker hands back what it has not started.
+        # One not yet started holds no claim, so the next process takes it at once. Claimed after
+        # the stop, it is cut off mid-POST when the grace runs out, then held back and posted twice.
         for batch in waiting:
+            if self._stop.requested:
+                return
             try:
                 await self._one(batch)
             except asyncio.CancelledError:
