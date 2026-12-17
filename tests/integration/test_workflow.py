@@ -15,11 +15,11 @@ import pytest
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from shannon.commands._replies import words_for
 from shannon.db.models import Repository, TrackedItem
 from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.discord_bot.errors import DiscordGatewayError
 from shannon.domain.enums import Priority, Status, spoken
-from shannon.domain.errors import ItemNotReadyError
 from shannon.github.errors import GitHubUnavailableError
 from shannon.services import workflow as workflow_module
 from shannon.services.locating import NotAnItemThreadError
@@ -506,7 +506,10 @@ class TestTheAwkwardOnes:
         db_sessionmaker: async_sessionmaker[AsyncSession],
     ) -> None:
         """GitHub is written before the stored copy, so the row can go in between. Deleted from
-        inside the label write, which is where that gap actually is."""
+        inside the label write, which is where that gap actually is.
+
+        The row is gone for good, so "still being set up, try again" was a promise a retry
+        could only break. The person is told the label landed and the thread did not change."""
         original = github.add_label
 
         async def unregister_mid_write(owner: str, name: str, number: int, label: str) -> None:
@@ -516,8 +519,15 @@ class TestTheAwkwardOnes:
 
         github.add_label = unregister_mid_write
 
-        with pytest.raises(ItemNotReadyError):
+        with pytest.raises(ItemMovedError) as refusal:
             await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+
+        said = (
+            f"{FULL_NAME}#7 stopped being tracked here while this was running. Its label on "
+            "GitHub was set; its thread was left alone."
+        )
+        assert refusal.value.message == said
+        assert words_for(refusal.value) == said, "the reply dropped what happened"
 
 
 class TestWhatAReviewFound:

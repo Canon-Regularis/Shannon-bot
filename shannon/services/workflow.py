@@ -22,7 +22,7 @@ from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.discord_bot.errors import DiscordGatewayError, ThreadNotFoundError
 from shannon.domain.board import must_pass_through
 from shannon.domain.enums import ObjectType, Priority, Status, spoken
-from shannon.domain.errors import ItemNotReadyError, PermanentError, ShannonError
+from shannon.domain.errors import PermanentError, ShannonError
 from shannon.domain.models import Label, TrackedSnapshot
 from shannon.domain.text import code_span
 from shannon.github import labels
@@ -42,7 +42,9 @@ class WorkflowRefusedError(ShannonError):
 
 
 class ItemMovedError(ShannonError):
-    """Somebody else moved the item while this was waiting its turn, so nothing was touched.
+    """Somebody else moved or untracked the item mid-command, so its thread was left alone.
+
+    Its label on GitHub may already be written, because a change writes that first.
 
     Deliberately not a `WorkflowRefusedError`, which the board poller reads as a final answer
     and writes the card off for: the column is recorded, and since nothing else rederives a
@@ -417,7 +419,7 @@ class ItemWorkflow:
         # spoil for each other is the thread, and holding a connection across a rate
         # limited GitHub call would be paying for the wrong thing.
         async with self._one_item.held(found.github_object_id):
-            previous = await self._store_status(found.tracked_item_id, status)
+            previous = await self._store_status(found, status)
             # A column with no status keeps the status the row has NOW, read under its lock,
             # rather than the one read before three GitHub round trips: writing that back would
             # undo a move somebody else finished in between, and lift the lock theirs took.
@@ -1072,7 +1074,7 @@ class ItemWorkflow:
             )
         return _Lock(locked=locked)
 
-    async def _store_status(self, tracked_item_id: int, status: Status | None) -> Status:
+    async def _store_status(self, found: FoundItem, status: Status | None) -> Status:
         """Written before the re-render, because the render reads it back off the row.
 
         None writes nothing: a board column this bot has no status for keeps the status the row
@@ -1093,9 +1095,14 @@ class ItemWorkflow:
         made it.
         """
         async with self._sessionmaker() as session, session.begin():
-            item = await TrackedItemStore(session).get_by_id(tracked_item_id, lock=True)
+            item = await TrackedItemStore(session).get_by_id(found.tracked_item_id, lock=True)
             if item is None:
-                raise ItemNotReadyError("That item is no longer tracked here.")
+                # Untracked after the label write, so the row is gone for good: a retry can only
+                # be refused, and the person has to hear that GitHub already has the label.
+                raise ItemMovedError(
+                    f"{found.full_name}#{found.number} stopped being tracked here while this was "
+                    "running. Its label on GitHub was set; its thread was left alone."
+                )
             previous = item.status
             if status is not None:
                 item.status = status
