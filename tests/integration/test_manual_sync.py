@@ -215,6 +215,33 @@ class TestWhenACollaboratorBreaksItsWord:
 
         assert github.pull_request_calls == [], "GitHub was asked for an item with no number"
 
+    async def test_a_renamed_looking_link_with_no_number_is_refused_before_github(
+        self,
+        registered: Repository,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        db_session: AsyncSession,
+    ) -> None:
+        """A name that differs from the stored one sends the link through the rename check,
+        which asks GitHub and writes the new name. A link with no number must stop first."""
+        moved = replace(REPO, name="Shannon", html_url="https://github.com/Canon-Regularis/Shannon")
+        github = FakeGitHubClient(repositories={"canon-regularis/shannon": moved})
+        manual = self._manual(
+            db_sessionmaker,
+            github,
+            _Syncs(),
+            parse_link=lambda link: RepositoryRef(owner=payloads.OWNER, name="Shannon"),
+        )
+        repository_id = registered.id
+
+        with pytest.raises(UnparseableLinkError, match="has no pull request number"):
+            await manual.sync_link(guild_id=1, link=LINK)
+
+        assert github.repository_calls == [], "GitHub was asked about a link with no number"
+        db_session.expire_all()
+        stored = await db_session.get(Repository, repository_id)
+        assert stored is not None
+        assert stored.repo_name == "Canon-Regularis/Shannon-bot"
+
     async def test_nothing_to_sync_into_is_reported_as_a_missing_channel(
         self,
         registered: Repository,

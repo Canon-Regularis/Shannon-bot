@@ -109,6 +109,12 @@ class ManualSync:
         """
         ref = self._parse_link(link)
 
+        if ref.number is None:
+            # The link parsers guarantee a number, so this is a contract breach rather than
+            # user error. Not an assert: those vanish under `python -O`. Checked before any read:
+            # the rename check below asks GitHub and writes the new name.
+            raise UnparseableLinkError(f"{code_span(link)} has no {self._noun} number.")
+
         # Plain values out of the session, not the row itself: reading an ORM attribute after
         # its session has closed raises DetachedInstanceError.
         async with self._sessionmaker() as session:
@@ -120,11 +126,6 @@ class ManualSync:
 
         if registered.full_name.lower() != ref.full_name.lower():
             await self._confirm_same_repository(registered, ref, guild_id=guild_id)
-
-        if ref.number is None:
-            # The link parsers guarantee a number, so this is a contract breach rather than
-            # user error. Not an assert: those vanish under `python -O`.
-            raise UnparseableLinkError(f"{code_span(link)} has no {self._noun} number.")
 
         snapshot = await self._fetch(ref.owner, ref.name, ref.number)
 
