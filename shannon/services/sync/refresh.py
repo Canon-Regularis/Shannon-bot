@@ -76,6 +76,21 @@ class RefreshScope(StrEnum):
     TICKETS = "tickets"
 
 
+# The kinds each scope covers, in the order they are listed. Pull requests first, so a capped run
+# spends it on reviews, not the issue backlog. Tickets last, for that reason and one more: the
+# board is the slowest of the three reads, and the listing phase finishes before anything is
+# mirrored.
+#
+# A table with no default, not a chain of ifs: a new `RefreshScope` member with no row is a
+# KeyError, not a scope that quietly covers every kind. A test holds the table whole.
+_SCOPE_KINDS: dict[RefreshScope, tuple[ObjectType, ...]] = {
+    RefreshScope.EVERYTHING: (ObjectType.PR, ObjectType.ISSUE, ObjectType.TICKET),
+    RefreshScope.PULL_REQUESTS: (ObjectType.PR,),
+    RefreshScope.ISSUES: (ObjectType.ISSUE,),
+    RefreshScope.TICKETS: (ObjectType.TICKET,),
+}
+
+
 class MissedTickets(StrEnum):
     """Why a run covered no tickets, where that is worth saying out loud.
 
@@ -228,7 +243,7 @@ class RepositoryRefresh:
         already = 0
         left_to_the_board = 0
         missed: MissedTickets | None = None
-        for object_type in _kinds(scope):
+        for object_type in _SCOPE_KINDS[scope]:
             if object_type is ObjectType.TICKET:
                 found, missed = await self._drafts(registered)
                 if missed is not None and scope is RefreshScope.TICKETS:
@@ -502,26 +517,6 @@ class RepositoryRefresh:
             card_id=snapshot.github_object_id,
             to=None,
         )
-
-
-def _kinds(scope: RefreshScope) -> tuple[ObjectType, ...]:
-    """Pull requests first, so a capped run spends it on reviews, not the issue backlog.
-
-    Tickets last, for that reason and one more: the board is the slowest of the three reads, and
-    the listing phase finishes before anything is mirrored.
-
-    Every scope is matched BY NAME, including EVERYTHING. It used to be the fall-through, which
-    meant a member added to `RefreshScope` without a branch here was silently treated as
-    everything - no exception, nothing red, and a scope that quietly did four kinds. The arms are
-    exhaustive now and the table is derived in a test, so a fifth member fails loudly.
-    """
-    if scope is RefreshScope.PULL_REQUESTS:
-        return (ObjectType.PR,)
-    if scope is RefreshScope.ISSUES:
-        return (ObjectType.ISSUE,)
-    if scope is RefreshScope.TICKETS:
-        return (ObjectType.TICKET,)
-    return (ObjectType.PR, ObjectType.ISSUE, ObjectType.TICKET)
 
 
 def _named(snapshot: TrackedSnapshot) -> str:
