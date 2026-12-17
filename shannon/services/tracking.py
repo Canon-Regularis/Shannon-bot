@@ -73,7 +73,7 @@ class ThreadTracking:
                 return ThreadLines(kind=kind, tracking=before)
             chosen = await store.remember_tracking(item.id, event=event, wanted=wanted)
         logger.info(
-            "%s turned %s %s in thread %s",
+            "discord:%s turned %s %s in thread %s",
             by,
             event.value,
             "on" if wanted else "off",
