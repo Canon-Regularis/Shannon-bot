@@ -92,6 +92,7 @@ class GitHubAccess:
         sits where the style tests can read it.
 
         Four ways to answer None, and only one of them is the caller having enough access.
+        Under `require_proved`, a proof from before links went through Discord is refused too.
         """
         proved = await self._proof.ever_proved(guild_id=guild_id, discord_user_id=discord_user_id)
         if proved is None:
@@ -116,6 +117,16 @@ class GitHubAccess:
                     "try again."
                 )
             return None
+
+        if self._require_proved and self._proof.configured and not proved.through_discord:
+            # Before 0033 a forwarded link signed in whoever clicked it, so this proof may name
+            # somebody else's account. Here the proof is what lets the caller through, so it is
+            # held to the rule a grant is held to. Same pairing as above, for the same reason.
+            return (
+                f"Your proof of {proved.login} was made before links went through Discord, and "
+                "this server asks for a current one before a change is made on GitHub. Run /link "
+                "once more, then try again."
+            )
 
         async with self._sessionmaker() as session:
             stored = await RepositoryStore(session).get_by_guild(guild_id)

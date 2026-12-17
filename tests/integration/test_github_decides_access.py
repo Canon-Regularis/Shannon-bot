@@ -32,8 +32,12 @@ WHO = 424242
 
 
 class FakeProof:
-    def __init__(self, login: str | None = LOGIN, *, configured: bool = True) -> None:
+    def __init__(
+        self, login: str | None = LOGIN, *, configured: bool = True, through_discord: bool = True
+    ) -> None:
         self.login = login
+        # A proof from before links went through Discord may name somebody else's account.
+        self.through_discord = through_discord
         # Whether the App's half of the round trip is set up - its client id and secret and a
         # public URL.
         # Separate from whether anybody has used it, because `require_proved` has to tell a
@@ -47,7 +51,12 @@ class FakeProof:
     async def ever_proved(self, *, guild_id: int, discord_user_id: int) -> ProvedAccount | None:
         if self.login is None:
             return None
-        return ProvedAccount(login=self.login, github_user_id=7, verified_at=datetime.now(UTC))
+        return ProvedAccount(
+            login=self.login,
+            github_user_id=7,
+            verified_at=datetime.now(UTC),
+            through_discord=self.through_discord,
+        )
 
 
 class FakePermissions:
@@ -317,5 +326,57 @@ class TestWhenTheServerInsistsOnAProvedAccount:
     ) -> None:
         """What every existing deployment does, and the behaviour this must not change silently."""
         service = access(db_sessionmaker, proof=FakeProof(login=None))
+
+        assert await refusal(service) is None
+
+
+class TestAProofFromBeforeLinksWentThroughDiscord:
+    """Issue #273, identity#2. Before 0033 a forwarded link signed in whoever clicked it, so an
+    old proof may name somebody else's account. Under `require_proved` the proof is what lets a
+    caller through, so such a proof must not count, as it does not for a grant."""
+
+    async def test_it_does_not_meet_the_requirement(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], registered: Repository
+    ) -> None:
+        permissions = FakePermissions()
+        service = access(
+            db_sessionmaker,
+            proof=FakeProof(through_discord=False),
+            permissions=permissions,
+            require_proved=True,
+        )
+
+        said = await refusal(service)
+
+        assert said is not None, "an old proof let the caller in on another account's standing"
+        assert LOGIN in said
+        assert "/link once more" in said
+        assert permissions.asked == [], "GitHub was asked about an account nobody vouched for"
+
+    async def test_with_the_setting_off_it_is_judged_as_before(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], registered: Repository
+    ) -> None:
+        """Off, an old proof can only take access away, so it still counts."""
+        permissions = FakePermissions(people.READ_ONLY)
+        service = access(
+            db_sessionmaker, proof=FakeProof(through_discord=False), permissions=permissions
+        )
+
+        said = await refusal(service)
+
+        assert said is not None
+        assert "cannot write" in said
+        assert [login for _, _, login in permissions.asked] == [LOGIN]
+
+    async def test_a_deployment_with_no_app_sign_in_still_judges_it(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], registered: Repository
+    ) -> None:
+        """No round trip means /link once more cannot be run, so refusing would lock the caller
+        out for ever. The same pairing as for a caller with no proof."""
+        service = access(
+            db_sessionmaker,
+            proof=FakeProof(through_discord=False, configured=False),
+            require_proved=True,
+        )
 
         assert await refusal(service) is None
