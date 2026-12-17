@@ -133,9 +133,12 @@ class RepositoryRegistrationService:
                 )
             except IntegrityError as conflict:
                 # Two people running /register at the same moment both get past the checks
-                # above, so the database settles it and the loser hears the same refusal.
+                # above, so the database settles it. Either unique index can refuse: this server
+                # taken, or this repository taken by another server. Which one is only in the
+                # driver's error, so the loser is told it was one of the two and a retry says which.
                 raise DuplicateRegistrationError(
-                    "This server was registered a moment ago. Try /register again to see where."
+                    "This server or this repository was registered a moment ago. "
+                    "Run /register again to see which."
                 ) from conflict
             await ChannelMappingStore(session).set(
                 repository_id=repository.id,

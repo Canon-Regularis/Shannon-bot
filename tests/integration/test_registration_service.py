@@ -220,6 +220,53 @@ async def test_a_registration_that_commits_between_the_check_and_the_insert(
     assert len((await db_session.scalars(select(Repository))).all()) == 1
 
 
+async def test_another_server_registering_the_repository_first_is_not_called_this_server(
+    service: RepositoryRegistrationService,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+    db_session: AsyncSession,
+) -> None:
+    """The same race lost on the repository's index rather than the server's.
+
+    This server has no row at all, so the refusal must not say it was registered.
+    """
+    async with db_sessionmaker() as blocker:
+        await blocker.begin()
+        blocker.add(
+            Repository(
+                github_repo_id=SNAPSHOT.github_repo_id,
+                repo_name=SNAPSHOT.full_name,
+                repo_url=SNAPSHOT.html_url,
+                discord_guild_id=2,
+            )
+        )
+        await blocker.flush()
+
+        racing = asyncio.create_task(
+            service.register(guild_id=1, channel_id=10, login=OCTOCAT, link=REPO_LINK)
+        )
+        await blocked_on_a_row(
+            db_sessionmaker,
+            racing,
+            because=(
+                "the registration finished without ever blocking on the index, so the row it "
+                "was meant to collide with was not there"
+            ),
+        )
+
+        await blocker.commit()
+
+    with pytest.raises(DuplicateRegistrationError) as refused:
+        await racing
+
+    assert str(refused.value) == (
+        "This server or this repository was registered a moment ago. "
+        "Run /register again to see which."
+    )
+    db_session.expire_all()
+    rows = (await db_session.scalars(select(Repository))).all()
+    assert [row.discord_guild_id for row in rows] == [2]
+
+
 class TestARepositoryRenamedOnGitHub:
     """Webhooks find a repository by its numeric id, but /pr compares the link by name."""
 
