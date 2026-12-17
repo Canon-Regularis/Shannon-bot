@@ -22,7 +22,6 @@ from shannon.github.errors import GitHubNotFoundError
 from shannon.services.locating import NotAnItemThreadError
 from shannon.services.sync.items import SyncFailedError
 from shannon.services.sync.regenerate import RegenerateOutcome
-from shannon.services.workflow import WorkflowRefusedError
 from tests.fakes.discord_objects import FakeInteraction, FakeMember, FakeResponse
 from tests.fakes.grants import FakeGrants
 from tests.unit.commands.conftest import (
@@ -196,7 +195,7 @@ class TestWhatItRefuses:
         ("error", "expected"),
         [
             (NotAnItemThreadError("Run this inside the thread of a tracked item."), "tracked item"),
-            (WorkflowRefusedError("acme/widget is a project board card."), "board card"),
+            (NotAnItemThreadError("acme/widget is a project board card."), "board card"),
             (RepositoryMismatchError("acme/widget is not that repository any more."), "any more"),
             (SyncFailedError("acme/widget#7 could not be redrawn just now."), "could not be"),
         ],

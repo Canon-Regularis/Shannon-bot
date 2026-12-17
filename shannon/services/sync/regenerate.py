@@ -16,9 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.domain.enums import ObjectType
 from shannon.domain.errors import RepositoryMismatchError
-from shannon.services.locating import FoundItem, locate
+from shannon.services.locating import FoundItem, NotAnItemThreadError, locate
 from shannon.services.sync.items import ItemKind, SyncFailedError, SyncOutcome
-from shannon.services.workflow import WorkflowRefusedError
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +58,7 @@ class ItemRegeneration:
         if kind is None:
             # A project board card: nothing on GitHub to read it back from, and the poller
             # already opens a replacement for any card whose thread has gone.
-            raise WorkflowRefusedError(
+            raise NotAnItemThreadError(
                 f"{found.full_name} is a project board card, so there is nothing on GitHub to "
                 "read it back from. The board updates its own threads."
             )

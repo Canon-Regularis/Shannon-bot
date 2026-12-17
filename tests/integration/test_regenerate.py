@@ -29,7 +29,6 @@ from shannon.services.locating import NotAnItemThreadError
 from shannon.services.sync.items import ItemKind, SyncFailedError, build_item_sync
 from shannon.services.sync.policies import IssuePolicy, PullRequestPolicy
 from shannon.services.sync.regenerate import ItemRegeneration
-from shannon.services.workflow import WorkflowRefusedError
 from tests.fakes.github import FakeGitHubClient
 from tests.fakes.threads import FakeThreadGateway
 
@@ -374,7 +373,7 @@ class TestWhatItRefuses:
         # same shape as meeting a kind it has no reader for.
         service = redrawing(db_sessionmaker, threads, issue=answering(opened))
 
-        with pytest.raises(WorkflowRefusedError, match="board card"):
+        with pytest.raises(NotAnItemThreadError, match="board card"):
             await service.regenerate(thread_id=thread_id)
 
     async def test_a_repository_renamed_away_from_under_it(

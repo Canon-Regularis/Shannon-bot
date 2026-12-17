@@ -69,6 +69,24 @@ def test_services_import_nothing_above_them() -> None:
     assert unused == set(), f"{unused} are allowed but no longer imported, so drop them"
 
 
+def test_the_sync_never_imports_the_workflow() -> None:
+    """The workflow drives the sync, so the sync reaching back up is a cycle waiting to happen.
+
+    `/regenerate` borrowed the workflow's refusal for a board card once; it now raises the thread
+    error from `locating`, and this keeps the next borrowing out.
+    """
+    offenders = [
+        (path, name)
+        for path, name in _imports_under(SERVICES / "sync")
+        if _under(name, ("shannon.services.workflow",))
+    ]
+
+    assert offenders == [], (
+        f"{offenders} import the workflow. What the sync and the workflow both need lives below "
+        "them, in locating or in the sync itself."
+    )
+
+
 def test_nothing_below_services_imports_them() -> None:
     offenders = [
         (path, name)
