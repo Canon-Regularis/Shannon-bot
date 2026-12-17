@@ -11,6 +11,9 @@ the rest of its life.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
+from collections.abc import Callable
 
 import pytest
 from sqlalchemy import select
@@ -56,6 +59,15 @@ class SlowToAnswer(FakeThreadGateway):
         else:
             await asyncio.sleep(self.delay)
         return handle
+
+
+async def eventually(check: Callable[[], bool], *, within: float = 5.0) -> bool:
+    """Whether `check` comes true within `within` seconds; a done callback lands a tick late."""
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(within):
+            while not check():
+                await asyncio.sleep(0.01)
+    return check()
 
 
 def an_opened_pull_request():
@@ -150,9 +162,9 @@ async def test_a_gateway_that_never_answers_does_not_hold_the_process_open(
 ) -> None:
     """The wait is bounded, and what it gives up on is worth saying out loud.
 
-    Ten seconds in production, cut here so the test does not take ten. A thread may or may not
-    exist in the channel at this point, and nothing will ever point at it, so the log is the
-    only trace of it there will be.
+    Ten seconds in production, cut here so the test does not take ten. A worker deadline gets
+    here with the loop still running, so the claim can land after the wait gave up on it, and
+    the line saying it was given up on must not be the last word.
 
     Held rather than slowed, for the reason `SlowToAnswer.holds` gives.
     """
@@ -160,22 +172,101 @@ async def test_a_gateway_that_never_answers_does_not_hold_the_process_open(
     threads = SlowToAnswer(holds=True)
     container = build_stack(db_engine, threads=threads)
 
-    syncing = asyncio.create_task(container.pr_sync.sync(an_opened_pull_request()))
-    await asyncio.wait_for(threads.made_one.wait(), timeout=5)
-    with caplog.at_level("ERROR", logger="shannon.services.sync.threads"):
+    with caplog.at_level("INFO", logger="shannon.services.sync.threads"):
+        syncing = asyncio.create_task(container.pr_sync.sync(an_opened_pull_request()))
+        await asyncio.wait_for(threads.made_one.wait(), timeout=5)
         syncing.cancel()
         await asyncio.wait({syncing})
 
-    assert "gave up waiting for a thread to be attached" in caplog.text
+        assert "gave up waiting for a thread to be attached" in caplog.text
 
-    # The claim is still going. Letting it land keeps the loop from closing under it, which is
-    # what production does not do and what makes the log line above true. Waited for rather than
-    # slept through: what has to be true is that the claim finished, and a sleep long enough on
-    # an idle machine covers a Postgres write that a loaded one does not finish in time.
-    threads.go_on.set()
-    async with asyncio.timeout(5):
-        while await db_session.scalar(select(TrackedItem.discord_thread_id)) is None:
-            await asyncio.sleep(0.01)
+        # Waited for rather than slept through: what has to be true is that the claim finished,
+        # and a sleep long enough on an idle machine covers a Postgres write that a loaded one
+        # does not finish in time.
+        threads.go_on.set()
+        async with asyncio.timeout(5):
+            while await db_session.scalar(select(TrackedItem.discord_thread_id)) is None:
+                await asyncio.sleep(0.01)
+        attached = await eventually(lambda: "after all" in caplog.text)
+
+    assert attached, "the thread was attached late and the log still says it was given up on"
+
+
+class HeldThenRefused(FakeThreadGateway):
+    """Discord holds the call past the grace and then refuses it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.made_one = asyncio.Event()
+        self.go_on = asyncio.Event()
+
+    async def create(self, **kwargs) -> ThreadHandle:
+        self.made_one.set()
+        await self.go_on.wait()
+        raise DiscordGatewayError("Discord refused to create a thread")
+
+
+async def test_a_thread_that_fails_after_the_wait_gave_up_is_reported_in_our_own_words(
+    registered: Repository,
+    db_engine: AsyncEngine,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Left unread, the failure reaches asyncio's "never retrieved" traceback, which names no
+    item and turns up whenever the task happens to be collected.
+    """
+    monkeypatch.setattr("shannon.services.sync.threads.CLAIM_GRACE_SECONDS", 0.05)
+    threads = HeldThenRefused()
+    container = build_stack(db_engine, threads=threads)
+
+    with caplog.at_level("INFO", logger="shannon.services.sync.threads"):
+        syncing = asyncio.create_task(container.pr_sync.sync(an_opened_pull_request()))
+        await asyncio.wait_for(threads.made_one.wait(), timeout=5)
+        syncing.cancel()
+        await asyncio.wait({syncing})
+
+        threads.go_on.set()
+        reported = await eventually(lambda: "after the wait for it was given up" in caplog.text)
+        # The cancelled sync's traceback holds the last reference to the claim, so dropping it
+        # is what lets an unread failure surface.
+        del syncing
+        gc.collect()
+        await asyncio.sleep(0)
+
+    assert "never retrieved" not in caplog.text
+    assert reported, "a thread that failed after the wait gave up on it was never reported"
+    assert "Discord refused to create a thread" in caplog.text
+    assert "Traceback" not in caplog.text
+
+
+async def test_a_late_claim_cut_short_says_nothing_more(
+    registered: Repository,
+    db_engine: AsyncEngine,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shutdown cancels what is left when the loop closes, and that is not news about the item."""
+    monkeypatch.setattr("shannon.services.sync.threads.CLAIM_GRACE_SECONDS", 0.05)
+    threads = SlowToAnswer(holds=True)
+    container = build_stack(db_engine, threads=threads)
+    binding = container.pr_sync._binding
+
+    with caplog.at_level("INFO", logger="shannon.services.sync.threads"):
+        syncing = asyncio.create_task(container.pr_sync.sync(an_opened_pull_request()))
+        await asyncio.wait_for(threads.made_one.wait(), timeout=5)
+        syncing.cancel()
+        await asyncio.wait({syncing})
+
+        late = set(binding._late)
+        assert late, "the wait never gave up, so there is nothing late to cut short"
+        for claiming in late:
+            claiming.cancel()
+        await asyncio.wait(late)
+        await asyncio.sleep(0)
+
+    assert not binding._late
+    assert "after all" not in caplog.text
+    assert "after the wait for it was given up" not in caplog.text
 
 
 async def test_nothing_changes_when_nobody_cancels_anything(
