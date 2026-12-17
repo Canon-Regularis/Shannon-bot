@@ -26,6 +26,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.db.models import BoardAuthorization, IdentityVerification, UserLink, VerifiedIdentity
+from shannon.db.stores.board_authorizations import BoardAuthorizationStore
 from shannon.db.stores.repositories import RepositoryStore
 from shannon.db.stores.user_links import LinkedAccount, UserLinkStore
 from shannon.domain.board import ChosenBoard
@@ -923,6 +924,26 @@ class TestWhoseAuthorisationABoardIsReadUnder:
         await self.linked(db_session, guild_id=1, number=6, owner="acme", linked_by=ALICE)
 
         assert await credentials.reading("acme", 6) == ""
+
+    async def test_a_linker_whose_row_is_damaged_reads_as_nothing(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], db_session: AsyncSession
+    ) -> None:
+        """A hand edit or another tool can put any text in the column. A raise here left the
+        poller's pass, so every board after this one went unread, every pass."""
+        credentials = BoardCredentials(db_sessionmaker, keys=BOARD_KEY)
+        await self.linked(db_session, guild_id=1, number=6, owner="acme", linked_by=ALICE)
+        await BoardAuthorizationStore(db_session).remember(
+            guild_id=1,
+            discord_user_id=ALICE,
+            github_login="octocat",
+            github_user_id=1,
+            secret="gAAAAébc",
+        )
+        await db_session.commit()
+
+        assert await credentials.reading("acme", 6) == ""
+        assert await credentials.granted_to(guild_id=1, discord_user_id=ALICE) is None
+        assert await credentials.moving(guild_id=1, discord_user_id=ALICE) == ""
 
 
 class TestWhoseAuthorisationMovesACard:

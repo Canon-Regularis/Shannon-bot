@@ -202,10 +202,11 @@ class BoardCredentials:
 
         try:
             token = self._cipher.decrypt(held.secret.encode("ascii")).decode("utf-8")
-        except InvalidToken:
+        except (InvalidToken, UnicodeError):
             # Never the ciphertext itself, and never the key. A row this deployment cannot read is
-            # one written under a key it no longer has, which is a thing an operator fixes by
-            # asking the person to authorise again rather than by inspecting bytes.
+            # one written under a key it no longer has, or a corrupted column: a non-ASCII secret
+            # fails the encode, a plaintext that is not UTF-8 fails the decode. Either way an
+            # operator fixes it by asking the person to authorise again, not by inspecting bytes.
             logger.warning(
                 "the board authorisation discord:%s granted in guild %s cannot be read with the "
                 "current SHANNON_BOARD_CREDENTIAL_KEY, so it counts as absent; that person can "
