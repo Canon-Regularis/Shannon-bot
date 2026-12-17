@@ -489,23 +489,32 @@ class TestWhenGitHubWillNotSayWhoPushed:
 
 class TestWhatItSaysNothingAbout:
     async def test_a_suite_with_a_job_still_running(
-        self, tracked: tuple[DeliveryClient, FakeGitHubClient], threads: FakeThreadGateway
+        self,
+        tracked: tuple[DeliveryClient, FakeGitHubClient],
+        threads: FakeThreadGateway,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         """Two apps report on one commit separately, so the first to finish must wait for the
         rest rather than announce a fraction of the answer.
 
-        The second assertion pins an ORDER rather than an outcome. A repository running two checks
-        apps refuses most of its suites right here, so the audience is worked out after this and
-        not before: the commonest delivery on this path must not pay for a GitHub read it has no
-        use for, nor be able to fail on one.
+        The read assertions pin an ORDER rather than an outcome. GitHub Actions makes one suite per
+        workflow, so most suites on a commit finish beside siblings still running and are refused
+        right here. The pull request and the audience are read after this and not before: the
+        commonest delivery on this path pays one GitHub read, the check runs, and cannot fail on
+        any other.
         """
         client, github = tracked
         github.check_runs[SHA] = [run(1, "Lint"), run(2, "Tests", "", status="in_progress")]
+        reads = len(github.pull_request_calls)
 
-        await a_suite(client)
+        with caplog.at_level("INFO", logger="shannon.services.checks"):
+            await a_suite(client)
 
         assert announced(threads) == []
+        assert github.pull_request_calls[reads:] == [], "a pending suite still read the PR"
         assert github.commit_list_calls == [], "a suite that said nothing still read the commits"
+        # With several repositories, a SHA alone cannot be traced back to where it ran.
+        assert f"{payloads.OWNER}/{payloads.REPO} at {SHA} still has Tests running" in caplog.text
 
     async def test_a_suite_for_a_commit_the_branch_has_moved_off(
         self, tracked: tuple[DeliveryClient, FakeGitHubClient], threads: FakeThreadGateway

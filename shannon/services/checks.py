@@ -138,6 +138,14 @@ class CheckSuiteAnnouncer:
             )
             return False
 
+        # The report before the pull request. GitHub Actions makes one suite per workflow, so most
+        # suites on a commit finish beside siblings still running, and the report alone refuses
+        # those. Reading the pull request first would pay for a call those never use. The price is
+        # that a finished suite the branch has moved off pays for the listing too, which is rarer.
+        report = await self._report(event, owner, name)
+        if report is None:
+            return False
+
         item = await self._github.get_pull_request(owner, name, number)
         if item.head_sha != event.head_sha:
             # Superseded. `cancel-in-progress` stops the previous run on a new push and it
@@ -160,18 +168,14 @@ class CheckSuiteAnnouncer:
             )
             return False
 
-        report = await self._report(event, owner, name)
-        if report is None:
-            return False
-
         return await self._say(event, item, report, found, number)
 
     async def _audience_for(self, item: PullRequestSnapshot, number: int) -> tuple[Actor, ...]:
         """Everybody this result is news to, and the one read that finds them.
 
-        Asked AFTER the report, not before. A repository running two checks apps gets a suite from
-        each, and most of those are refused for a run still pending, so the commonest delivery on
-        this path must not pay for a third GitHub call - nor be able to fail on one.
+        Asked AFTER the report, not before. A repository running several workflows gets a suite
+        from each, and most of those are refused for a run still pending, so the commonest delivery
+        on this path pays one GitHub call, the check runs, and cannot fail on any other.
 
         A draft rings nobody, and the reason has changed. It used to be that reviewers had not
         been asked to look yet; reviewers are no longer rung by CI at all, so that argument is
@@ -210,13 +214,18 @@ class CheckSuiteAnnouncer:
         """
         runs = await self._github.list_check_runs(owner, name, event.head_sha)
         if not runs:
-            logger.info("GitHub listed no checks on %s, so nothing is said", event.head_sha)
+            logger.info(
+                "GitHub listed no checks on %s at %s, so nothing is said",
+                event.repository.full_name,
+                event.head_sha,
+            )
             return None
 
         pending = [run.name for run in runs if run.status != FINISHED]
         if pending:
             logger.info(
-                "%s still has %s running, so its checks are not announced yet",
+                "%s at %s still has %s running, so its checks are not announced yet",
+                event.repository.full_name,
                 event.head_sha,
                 ", ".join(sorted(pending)),
             )
@@ -225,7 +234,11 @@ class CheckSuiteAnnouncer:
         report = CheckReport(sha=event.head_sha, runs=tuple(runs))
         if not report.worth_saying:
             # Nothing ran: a path filter skipped every job, and narrating that is noise.
-            logger.info("nothing ran on %s, so nothing is said about it", event.head_sha)
+            logger.info(
+                "nothing ran on %s at %s, so nothing is said about it",
+                event.repository.full_name,
+                event.head_sha,
+            )
             return None
         return report
 
