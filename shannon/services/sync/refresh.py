@@ -458,21 +458,12 @@ class RepositoryRefresh:
         try:
             result = await self._syncs[snapshot.object_type].sync(snapshot)
         except ShannonError as refusal:
-            logger.warning(
-                "could not %s %s#%s on a refresh: %s",
-                verb,
-                snapshot.repository.full_name,
-                snapshot.number,
-                refusal,
-            )
+            logger.warning("could not %s %s on a refresh: %s", verb, _named(snapshot), refusal)
             return None
         except Exception:
             # Letting an unexpected failure out would strand the command with no reply.
             logger.exception(
-                "an unexpected failure trying to %s %s#%s on a refresh",
-                verb,
-                snapshot.repository.full_name,
-                snapshot.number,
+                "an unexpected failure trying to %s %s on a refresh", verb, _named(snapshot)
             )
             return None
         if result.outcome is SyncOutcome.NOT_TRACKED:
@@ -531,3 +522,18 @@ def _kinds(scope: RefreshScope) -> tuple[ObjectType, ...]:
     if scope is RefreshScope.TICKETS:
         return (ObjectType.TICKET,)
     return (ObjectType.PR, ObjectType.ISSUE, ObjectType.TICKET)
+
+
+def _named(snapshot: TrackedSnapshot) -> str:
+    """How a log line names the item, so an operator can find it.
+
+    A card has no number of its own and carries its board's, so `repo#number` would name every
+    card on the board the same way, and an unrelated issue besides. The title is what the poller
+    names a card by too, quoted the way its `%r` quotes it. Only a log line reads this, so
+    Python's quoting is right here, where a reply would use a code span.
+    """
+    full_name = snapshot.repository.full_name
+    if snapshot.object_type is ObjectType.TICKET:
+        title = repr(snapshot.title)
+        return f"the card {title} on board {snapshot.number} of {full_name}"
+    return f"{full_name}#{snapshot.number}"

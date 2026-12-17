@@ -1349,6 +1349,33 @@ class TestWhenOneItemFails:
         assert (outcome.mirrored, outcome.failed) == (1, 1)
         assert "an unexpected failure" in caplog.text
 
+    async def test_a_card_that_failed_is_named_by_its_title(
+        self,
+        board_linked: None,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A card carries its board's number in the number slot, so `repo#number` named every card
+        on the board the same way, and named an unrelated issue besides."""
+
+        class _Refuses(FakeThreadGateway):
+            async def create(self, **kwargs):
+                raise DiscordPermissionError("Discord will not let the bot create a thread")
+
+        board = FakeBoard(card(item_id=901, title="First card"), card(item_id=902, title="Second"))
+
+        with caplog.at_level(logging.WARNING):
+            outcome = await refresh_with(
+                db_sessionmaker, _Refuses(), github_with(), board=board
+            ).refresh(guild_id=1, scope=RefreshScope.TICKETS)
+
+        assert outcome.failed == 2, "the cards did not fail, so this proves nothing"
+        lines = [r.getMessage() for r in caplog.records if "could not mirror" in r.getMessage()]
+        assert len(lines) == 2
+        assert "'First card'" in lines[0]
+        assert "'Second'" in lines[1]
+        assert f"#{PROJECT}" not in caplog.text, "a card was named as an issue of the repository"
+
     async def test_an_item_a_newer_sync_overtook_is_neither_mirrored_nor_failed(
         self,
         registered: Repository,
