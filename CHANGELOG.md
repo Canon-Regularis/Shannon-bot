@@ -9116,3 +9116,18 @@ feature end to end rather than assuming a predecessor the file never recorded.
   - A guard on what `services/` imports, and on `db/` and `discord_bot/` never importing it.
   - The conformance table has a row for every role services declare.
   - Eleven test files leave both "not clean yet" lists.
+
+## The CI gate counts a matrix leg that never started
+
+- **`CI` passed while the macOS Nix shell never ran.** The gate read `needs.*.result`, which
+  gives one result per matrix. A leg that never got a runner is left out of that result, and
+  the legs that ran decide it. GitHub cancels such a leg after about fifteen minutes. That
+  happened four times in three weeks, and the gate passed each time. One was a push to main, so
+  an image was published from a run in which the macOS shell had never been tried. A leg
+  cancelled after it had started was counted, so a superseded run did fail the gate.
+- **The gate now reads every job of its run attempt from the Actions API** and fails on any
+  finished job that neither passed nor was skipped. It needs `actions: read`, and only that
+  job has it. A run whose macOS leg could not get a runner is now red, and re-running the
+  failed jobs clears it, because a re-run attempt lists the jobs it carried over with the
+  results they had. Checked against those past runs: the four runs read red, and the re-run
+  and a normal run on main read green.
