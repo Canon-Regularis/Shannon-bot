@@ -391,7 +391,16 @@ class TrackedItemStore:
         """
         await self._session.execute(
             update(TrackedItem)
-            .where(TrackedItem.repository_id == repository_id)
+            .where(
+                TrackedItem.repository_id == repository_id,
+                # Only rows that hold something. Postgres rewrites and locks every row an UPDATE
+                # matches, even NULL to NULL, and each gets a new `updated_at`: the clock
+                # `last_written` orders `/refresh` by, which one shared instant would flatten.
+                or_(
+                    TrackedItem.project_item_id.is_not(None),
+                    TrackedItem.project_column.is_not(None),
+                ),
+            )
             .values(project_item_id=None, project_column=None)
         )
         await self._session.flush()

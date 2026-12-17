@@ -22,6 +22,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.db.models import Repository, TrackedItem
@@ -57,6 +58,8 @@ STRANGER = 999
 # A second member who HAS authorised, for the tests about whose credential goes out: one
 # authorised member cannot tell "theirs" apart from "whichever was found".
 OTHER = 777
+# A row's `updated_at` set well before any test runs, so a write to it shows.
+LONG_AGO = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 class FakeProjects:
@@ -1370,6 +1373,52 @@ class TestRelinkingForgetsTheOldBoardsCards:
 
         assert (await self.stored(db_session, item_id)).project_item_id is None
         assert link.replaced == 77
+
+    async def unpaired(
+        self, session: AsyncSession, registered: Repository, *, column: str | None
+    ) -> int:
+        item = TrackedItem(
+            repository_id=registered.id,
+            github_object_id=4343,
+            github_object_type=ObjectType.ISSUE,
+            github_object_number=8,
+            github_url="",
+            title="An issue no card wraps",
+            project_column=column,
+        )
+        session.add(item)
+        await session.commit()
+        await session.execute(
+            update(TrackedItem).where(TrackedItem.id == item.id).values(updated_at=LONG_AGO)
+        )
+        await session.commit()
+        return item.id
+
+    async def test_a_row_with_nothing_to_clear_is_not_written(
+        self, registered: Repository, db_session: AsyncSession
+    ) -> None:
+        """Issue #273. Its `updated_at` is the clock `/refresh` orders its redraws by (#185), so
+        a board change must not stamp every row in the repository with the same instant."""
+        carded = await self.carded(db_session, registered)
+        untouched = await self.unpaired(db_session, registered, column=None)
+
+        await TrackedItemStore(db_session).forget_the_board(registered.id)
+        await db_session.commit()
+
+        assert (await self.stored(db_session, carded)).project_item_id is None
+        assert (await self.stored(db_session, untouched)).updated_at == LONG_AGO
+
+    async def test_a_row_holding_only_a_column_is_still_cleared(
+        self, registered: Repository, db_session: AsyncSession
+    ) -> None:
+        """The poller remembers a column before any card is paired, and a column belongs to its
+        board just as a card id does."""
+        item_id = await self.unpaired(db_session, registered, column="In review")
+
+        await TrackedItemStore(db_session).forget_the_board(registered.id)
+        await db_session.commit()
+
+        assert (await self.stored(db_session, item_id)).project_column is None
 
 
 class _CountingSessions:
