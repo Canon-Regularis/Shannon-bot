@@ -34,11 +34,20 @@ def _refused(module: str) -> bool:
 
 
 def _imported(node: ast.AST) -> list[str]:
-    """What one statement imports. A relative import is reported as written."""
+    """What one statement imports. A relative import is reported as written.
+
+    An absolute `from` import is reported both as its module and as each name under it, since
+    `from shannon import container` names the layer only in the name: by its module alone it
+    reads as `shannon`, which every rule here lets through. A name that is a class, not a
+    module, then reads as one more part under its module, which the dotted match in `_under`
+    still places correctly.
+    """
     if isinstance(node, ast.Import):
         return [alias.name for alias in node.names]
     if isinstance(node, ast.ImportFrom):
-        return ["." * node.level + (node.module or "")]
+        if node.level or node.module is None:
+            return ["." * node.level + (node.module or "")]
+        return [node.module, *(f"{node.module}.{alias.name}" for alias in node.names)]
     return []
 
 
