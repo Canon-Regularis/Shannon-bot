@@ -145,6 +145,10 @@ jobs:
       - name: Types (pyright)
         run: uv run pyright
 
+      # The layer order in ARCHITECTURE.md, as the contracts under [tool.importlinter] (#203).
+      - name: Import layers
+        run: uv run lint-imports
+
   test:
     name: Tests (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
@@ -458,6 +462,9 @@ jobs:
 
       - name: Types (pyright)
         run: uv run pyright
+
+      - name: Import layers
+        run: uv run lint-imports
 
       - name: Test
         run: uv run pytest -q --durations=10 --cov
