@@ -141,8 +141,9 @@ class CommitLine:
         theirs = [
             commit for commit in compared.commits if _is_the_pushers_own_work(commit, pushed_by)
         ]
-        # The newest, not the first: a compare returns oldest first, and a long branch catching
-        # up puts other people's older commits at the front of the range.
+        # The newest, not the first. A compare lists at most the newest 250 commits, oldest first,
+        # so the end of the list is the head. A long branch catching up puts other people's older
+        # commits at the front.
         wanted = theirs[-COMMITS_PER_PUSH:]
 
         said = 0
@@ -190,7 +191,7 @@ class CommitLine:
         Counted from what was kept rather than from GitHub's total: pulling main in brings
         dozens of other people's commits that were never going to be announced. The unlisted
         rows are added back, because a compare stops at 250 commits while `total_commits` keeps
-        counting.
+        counting. The rows GitHub leaves out are the oldest, so the footnote's "earlier" is true.
         """
         unlisted = max(compared.total - len(compared.commits), 0)
         left = kept - said + unlisted
