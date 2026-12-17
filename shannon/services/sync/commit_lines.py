@@ -208,12 +208,16 @@ class CommitLine:
 
 
 def _ends(payload: JsonObject) -> tuple[str, str] | None:
-    before = payload.get("before")
-    after = payload.get("after")
-    for end in (before, after):
-        if not isinstance(end, str) or not end or end == _NOTHING:
-            return None
-    return before, after  # type: ignore[return-value]
+    before, after = payload.get("before"), payload.get("after")
+    if (
+        isinstance(before, str)
+        and isinstance(after, str)
+        and before
+        and after
+        and _NOTHING not in (before, after)
+    ):
+        return before, after
+    return None
 
 
 def _is_the_pushers_own_work(commit: CommitRef, pushed_by: Actor | None) -> bool:
