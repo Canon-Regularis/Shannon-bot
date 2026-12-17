@@ -29,9 +29,12 @@ logger = logging.getLogger(__name__)
 class PutsPeopleOnItems(Protocol):
     """Changing who GitHub has on an item, asking whether it would take somebody, and why not.
 
-    The last two are separate questions and separate endpoints. One answers whether the write
-    would land, and only ever yes or no; the other answers what the account may do here, which is
-    what turns a refusal into something the person reading it can act on.
+    `can_be_assigned` and `permission_for` are separate questions and separate endpoints. One
+    answers whether the write would land, and only ever yes or no; the other answers what the
+    account may do here, which is what turns a refusal into something the person reading it can
+    act on.
+
+    `user_login` is the name an account id answers to now, so a stored link can follow a rename.
     """
 
     async def request_reviewers(

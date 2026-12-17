@@ -1,6 +1,6 @@
 """Moving the threads a changed channel mapping left behind. Issues #78 and #134.
 
-Three tests here carry a change and each fails without it.
+The tests to read first. Each carries a change and fails without it.
 
 `test_a_kind_that_was_borrowing_is_left_where_it_is` is #134: one kind's channel moves that kind
 and nothing else.

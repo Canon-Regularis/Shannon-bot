@@ -1123,8 +1123,9 @@ class TestAMergedPullRequestKeepsItsShutThread:
         await sync_service.sync(merged)
         assert threads.threads[thread_id].locked is True, "the merge did not shut the thread"
 
-        # The repeat: the labels already say IN_REVIEW and so does the row, so nothing is written
-        # and only the lock is reconsidered.
+        # The repeat. The row already says IN_REVIEW, but the merged snapshot carries no status
+        # label, so the label is written again. The lock is not touched: neither side of the move
+        # is DONE.
         await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
 
         assert threads.threads[thread_id].locked is True, "it unlocked merged work"

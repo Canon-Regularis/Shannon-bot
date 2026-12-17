@@ -7,9 +7,10 @@ not subscribe to. So it is asked of GitHub, twice, and only ever on an approval.
 
 Two refusals carry this file. A pull request with somebody still outstanding says nothing —
 GitHub empties `requested_reviewers` as people submit, so what is left is who has not answered.
-And a review that is not an approval says nothing and costs no GitHub calls at all, which is both
-what keeps the calls off the ordinary review and what stops the bot announcing agreement on a
-pull request nobody approved: every verdict in an empty mapping is an approval.
+And a review that is not an approval says nothing and costs no GitHub calls at all, which keeps
+the calls off the ordinary review. What stops the bot announcing agreement on a pull request
+nobody approved is the check that the verdicts are not empty: every verdict in an empty mapping
+is an approval.
 """
 
 from __future__ import annotations

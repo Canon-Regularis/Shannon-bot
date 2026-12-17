@@ -224,10 +224,8 @@ class EveryoneApprovedLine:
         # The gate, and the cheapest refusal there is. Most reviews on a busy repository are
         # comments, and this is what keeps the two GitHub calls below off all of them.
         #
-        # Load-bearing rather than an optimisation. Without it, a bare comment on a pull request
-        # nobody was asked to review reaches the test below with nothing to test, and every
-        # verdict in an empty mapping is an approval — so the bot would announce agreement on a
-        # pull request nobody had approved.
+        # An optimisation, not the safety net. A pull request nobody has approved is refused in
+        # `_round_up` anyway, because an empty reduction says nothing.
         if snapshot.verdict != "approved":
             return
 
