@@ -32,6 +32,7 @@ from shannon.services.board_credentials import BoardCredentials
 from shannon.services.sync.items import ItemSyncService
 from shannon.services.workflow import (
     ItemWorkflow,
+    WorkflowOutcome,
     WorkflowRefusedError,
     build_item_workflow,
 )
@@ -377,8 +378,18 @@ class TestWhenTheBoardHasNoColumnForIt:
             acting=MOVER,
         )
 
-        assert outcome.changed is True
-        assert outcome.board_has_no_column is True
+        # Whole, every field: the caveat rides on a success and must not change it.
+        assert outcome == WorkflowOutcome(
+            full_name=f"{payloads.OWNER}/{payloads.REPO}",
+            number=7,
+            changed=True,
+            locked=False,
+            lock_refused=False,
+            wanted_locked=False,
+            lock_refusal_is_permanent=False,
+            board_has_no_column=True,
+            label="",
+        )
 
     @pytest.mark.parametrize(
         "answer", [CardMove.MOVED, CardMove.NO_WRITER, CardMove.UNREADABLE, CardMove.NO_FIELD]

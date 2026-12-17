@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.db.models import Repository, TrackedItem
 from shannon.db.stores.tracked_items import TrackedItemStore
-from shannon.domain.enums import Priority, Status
+from shannon.domain.enums import Priority, Status, spoken
 from shannon.domain.models import TrackedSnapshot
 from shannon.github.errors import GitHubNotFoundError, GitHubUnavailableError
 from shannon.github.projects import BoardColumn
@@ -382,8 +382,14 @@ class TestAColumnWithNoStatus:
 
         monkeypatch.setattr(workflow, "_fetch", finished_meanwhile)
 
-        with pytest.raises(ItemMovedError, match="somebody finished it"):
+        with pytest.raises(ItemMovedError) as refusal:
             await workflow.set_status(thread_id=thread_id, status=None, column="Ready To Merge")
+
+        assert refusal.value.message == (
+            f"{payloads.OWNER}/{payloads.REPO}#7 is {spoken(Status.DONE)} now: somebody finished "
+            f"it while this was running, so it was left {spoken(Status.DONE)}. Move it to a "
+            "status first if you still want it in that column."
+        )
 
         assert (await stored(db_session)).status is Status.DONE
 

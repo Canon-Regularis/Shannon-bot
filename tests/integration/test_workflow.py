@@ -29,6 +29,7 @@ from shannon.services.workflow import (
     ItemMovedError,
     ItemWorkflow,
     NotAnItemThreadError,
+    WorkflowOutcome,
     WorkflowRefusedError,
     build_item_workflow,
 )
@@ -41,6 +42,7 @@ pytestmark = pytest.mark.integration
 
 REPO_KEY = (f"{payloads.OWNER}/{payloads.REPO}".lower(), 7)
 ISSUE_KEY = (f"{payloads.OWNER}/{payloads.REPO}".lower(), 12)
+FULL_NAME = f"{payloads.OWNER}/{payloads.REPO}"
 
 
 @pytest.fixture
@@ -1061,6 +1063,11 @@ class TestHoldingTheItemWhileItSetsTheLock:
         assert spoken(Status.IN_REVIEW) in str(refusal.value), (
             f"it did not say where the item had gone: {refusal.value}"
         )
+        assert refusal.value.message == (
+            f"{FULL_NAME}#7 is {spoken(Status.IN_REVIEW)} now, not {spoken(Status.DONE)}: "
+            "somebody moved it while this was running, so its thread was left alone. Run this "
+            f"again if you still want it in {spoken(Status.DONE)}."
+        )
 
 
 async def _takes_the_item(lock: ItemLock, object_id: int) -> None:
@@ -1127,3 +1134,103 @@ class TestAMergedPullRequestKeepsItsShutThread:
         await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
 
         assert threads.threads[thread_id].locked is False, "the repeat never tried again"
+
+
+def answered(
+    *,
+    changed: bool,
+    locked: bool,
+    wanted_locked: bool,
+    lock_refused: bool = False,
+    lock_refusal_is_permanent: bool = False,
+) -> WorkflowOutcome:
+    """The whole outcome for the pull request `thread_id` mirrors, every field named."""
+    return WorkflowOutcome(
+        full_name=FULL_NAME,
+        number=7,
+        changed=changed,
+        locked=locked,
+        lock_refused=lock_refused,
+        wanted_locked=wanted_locked,
+        lock_refusal_is_permanent=lock_refusal_is_permanent,
+        board_has_no_column=False,
+        label="",
+    )
+
+
+class TestEveryFieldAStatusChangeAnswersWith:
+    """The whole outcome, for each way a status change can go. The reply reads some fields and the
+    board poller others, so one set wrong on one path is a wrong sentence or a card written off."""
+
+    async def test_a_repeat_at_done(self, workflow: ItemWorkflow, thread_id: int) -> None:
+        await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+        await workflow.set_status(thread_id=thread_id, status=Status.DONE)
+
+        outcome = await workflow.set_status(thread_id=thread_id, status=Status.DONE)
+
+        assert outcome == answered(changed=False, locked=True, wanted_locked=True)
+
+    async def test_a_repeat_short_of_done(self, workflow: ItemWorkflow, thread_id: int) -> None:
+        await workflow.set_status(thread_id=thread_id, status=Status.BACKLOG)
+
+        outcome = await workflow.set_status(thread_id=thread_id, status=Status.BACKLOG)
+
+        assert outcome == answered(changed=False, locked=False, wanted_locked=False)
+
+    async def test_a_repeat_whose_lock_no_permission_will_grant(
+        self, workflow: ItemWorkflow, thread_id: int, threads: FakeThreadGateway
+    ) -> None:
+        await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+        await workflow.set_status(thread_id=thread_id, status=Status.DONE)
+        # Opened behind the bot's back, so the repeat has a lock to ask for and Discord refuses it.
+        threads.threads[thread_id].locked = False
+        threads.threads[thread_id].archived = False
+        threads.refuses_every_shut = True
+
+        outcome = await workflow.set_status(thread_id=thread_id, status=Status.DONE)
+
+        assert outcome == answered(
+            changed=False,
+            locked=False,
+            wanted_locked=True,
+            lock_refused=True,
+            lock_refusal_is_permanent=True,
+        )
+
+    async def test_a_repeat_that_rebuilds_a_deleted_thread(
+        self, workflow: ItemWorkflow, thread_id: int, threads: FakeThreadGateway
+    ) -> None:
+        await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+        await workflow.set_status(thread_id=thread_id, status=Status.DONE)
+        threads.threads.pop(thread_id)
+
+        outcome = await workflow.set_status(thread_id=thread_id, status=Status.DONE)
+
+        assert outcome == answered(changed=False, locked=True, wanted_locked=True)
+        assert len(threads.threads) == 1, "no thread was rebuilt"
+
+    async def test_a_change_into_done(self, workflow: ItemWorkflow, thread_id: int) -> None:
+        await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+
+        outcome = await workflow.set_status(thread_id=thread_id, status=Status.DONE)
+
+        assert outcome == answered(changed=True, locked=True, wanted_locked=True)
+
+    async def test_a_change_out_of_done(self, workflow: ItemWorkflow, thread_id: int) -> None:
+        await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+        await workflow.set_status(thread_id=thread_id, status=Status.DONE)
+
+        outcome = await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+
+        assert outcome == answered(changed=True, locked=False, wanted_locked=False)
+
+    async def test_a_change_with_done_on_neither_side(
+        self, workflow: ItemWorkflow, thread_id: int, threads: FakeThreadGateway
+    ) -> None:
+        await workflow.set_status(thread_id=thread_id, status=Status.BACKLOG)
+        asked = list(threads.shut_calls)
+
+        outcome = await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+
+        assert outcome == answered(changed=True, locked=False, wanted_locked=False)
+        assert threads.shut_calls == asked, "a change with no Done in it asked Discord for a lock"
