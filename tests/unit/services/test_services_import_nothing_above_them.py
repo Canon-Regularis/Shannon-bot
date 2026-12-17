@@ -2,7 +2,10 @@
 
 Services is where the commands and the API reach down to, so it is where an upward import would
 creep in first: a service handed what a command needs is one import away from the command itself.
-Nothing checked it, so this holds the rule until the full layer checker, #203, replaces it.
+The contracts under `[tool.importlinter]` hold the layer order now (#203). This file holds what
+they cannot say: the one `httpx` import, the sync below the workflow, and the queries in the
+stores. A contract sees an outside package only by its top name, so it cannot tell SQLAlchemy's
+session from its query builders.
 """
 
 from __future__ import annotations
@@ -22,6 +25,14 @@ _FRAMEWORKS = ("discord", "fastapi", "starlette", "uvicorn", "httpx")
 
 # Each exception, as (path under shannon/, module). Verification asks GitHub who signed in itself.
 _ALLOWED = {("services/verification.py", "httpx")}
+
+# What a service may take from SQLAlchemy: the session it is handed, and the errors a commit
+# raises. The queries are the stores'. #204.
+_SESSION = ("sqlalchemy.ext.asyncio", "sqlalchemy.exc")
+
+# Each exception, as (path under shannon/, module). The advisory lock has no table behind it, so
+# no store owns it.
+_QUERIES_ALLOWED = {("services/sync/one_at_a_time.py", "sqlalchemy")}
 
 
 def _under(module: str, names: tuple[str, ...]) -> bool:
@@ -94,6 +105,30 @@ def test_the_sync_never_imports_the_workflow() -> None:
         f"{offenders} import the workflow. What the sync and the workflow both need lives below "
         "them, in locating or in the sync itself."
     )
+
+
+def test_services_build_no_query() -> None:
+    """A service opens the transaction; the stores it builds on that session hold the SQL.
+
+    `/unregister` once deleted the repository row itself. The delete moved into its store in
+    #273, and this keeps the next query out. A row type from `shannon.db.models` is fine: with
+    nothing from SQLAlchemy but the session, a service cannot build a query from it.
+    """
+    builds = [
+        (path, name)
+        for path, name in _imports_under(SERVICES)
+        if _under(name, ("sqlalchemy",)) and not _under(name, _SESSION)
+    ]
+
+    offenders = [
+        (path, name) for path, name in builds if (path, name.split(".")[0]) not in _QUERIES_ALLOWED
+    ]
+    assert offenders == [], (
+        f"services import {offenders}. A service takes only the session and its errors from "
+        "SQLAlchemy; the query belongs in a store under shannon/db/stores/."
+    )
+    unused = _QUERIES_ALLOWED - {(path, name.split(".")[0]) for path, name in builds}
+    assert unused == set(), f"{unused} are allowed but no longer imported, so drop them"
 
 
 def test_nothing_below_services_imports_them() -> None:
