@@ -20,8 +20,9 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from shannon.db.models import LoggedConversation, Repository, TrackedItem
+from shannon.db.models import LoggedConversation, LoggedMessage, Repository, TrackedItem
 from shannon.db.stores.conversations import ConversationStore
+from shannon.discord_bot.capture import CapturedMessage
 from shannon.domain.enums import ObjectType
 from shannon.services.locating import NotAnItemThreadError
 from shannon.services.transcripts.log import (
@@ -57,6 +58,23 @@ def log(
 
 def notices(threads: FakeThreadGateway, thread_id: int) -> list[str]:
     return [said for where, said in threads.posts if where == thread_id]
+
+
+def a_message_in(thread_id: int) -> CapturedMessage:
+    return CapturedMessage(
+        thread_id=thread_id,
+        message_id=501,
+        author_id=77,
+        author_display_name="alice",
+        content="hello",
+        said_at=datetime(2026, 9, 18, 14, 1, tzinfo=UTC),
+        mentions={},
+    )
+
+
+async def held(session: AsyncSession) -> list[LoggedMessage]:
+    found = await session.scalars(select(LoggedMessage))
+    return list(found)
 
 
 class TestTurningItOn:
@@ -305,6 +323,56 @@ class TestWhenTheThreadGoes:
         await log.forget_items([item.id])
 
         assert log.is_logging(thread_id) is False
+
+    async def test_what_a_deleted_thread_was_holding_never_goes_out(
+        self, log: ConversationLog, thread_id: int, db_session: AsyncSession
+    ) -> None:
+        """Its messages are gone in Discord too, and the thread was told that deleting one keeps
+        it out. Left behind, a stopped conversation reads as due and they would be published."""
+        await log.start(thread_id=thread_id, by=WHO)
+        await log.capture(a_message_in(thread_id))
+
+        await log.forget_threads([thread_id])
+
+        assert await held(db_session) == []
+
+    async def test_what_a_deleted_channel_was_holding_never_goes_out(
+        self, log: ConversationLog, thread_id: int, db_session: AsyncSession
+    ) -> None:
+        await log.start(thread_id=thread_id, by=WHO)
+        await log.capture(a_message_in(thread_id))
+        item = await db_session.scalar(select(TrackedItem))
+        assert item is not None
+
+        await log.forget_items([item.id])
+
+        assert await held(db_session) == []
+
+    async def test_a_conversation_stopped_before_its_thread_went_is_purged_too(
+        self, log: ConversationLog, thread_id: int, db_session: AsyncSession
+    ) -> None:
+        """A stopped conversation holds its tail until the flusher publishes it, and a thread can
+        go in between. Its words are gone in Discord all the same."""
+        await log.start(thread_id=thread_id, by=WHO)
+        await log.capture(a_message_in(thread_id))
+        await log.stop(thread_id=thread_id, by=LATER)
+
+        await log.forget_threads([thread_id])
+
+        assert await held(db_session) == []
+
+    async def test_a_conversation_stopped_before_its_channel_went_is_purged_too(
+        self, log: ConversationLog, thread_id: int, db_session: AsyncSession
+    ) -> None:
+        await log.start(thread_id=thread_id, by=WHO)
+        await log.capture(a_message_in(thread_id))
+        await log.stop(thread_id=thread_id, by=LATER)
+        item = await db_session.scalar(select(TrackedItem))
+        assert item is not None
+
+        await log.forget_items([item.id])
+
+        assert await held(db_session) == []
 
     async def test_a_channel_holding_nothing_of_ours_is_silent(self, log: ConversationLog) -> None:
         await log.forget_items([])

@@ -8,8 +8,9 @@ import pytest
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from shannon.db.models import MirroredNote, Repository, TrackedItem
+from shannon.db.models import LoggedMessage, MirroredNote, Repository, TrackedItem
 from shannon.db.stores.thread_pointers import ThreadPointerStore
+from shannon.discord_bot.capture import CapturedMessage
 from shannon.discord_bot.errors import DiscordGatewayError, ThreadStartedEmptyError
 from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.threads import ThreadHandle
@@ -1233,3 +1234,31 @@ class TestTheContainerLettingGoOnDiscordSaySo:
         await container.forget_thread(first.thread_id)
 
         assert (await stored(db_session)).discord_thread_id == rebuilt.thread_id
+
+    async def test_a_thread_the_item_has_moved_off_stops_what_it_was_logging(
+        self, registered: Repository, db_engine: AsyncEngine, db_session: AsyncSession, issue_event
+    ) -> None:
+        """A conversation keeps the thread it started in when the item moves on, so no item
+        points at that thread by the time it is deleted. Its messages go with it all the same."""
+        threads = FakeThreadGateway()
+        container = build_stack(db_engine, threads=threads)
+        first = await container.issue_sync.sync(issue_event("opened"))
+        await container.conversations.start(thread_id=first.thread_id, by=4242)
+        await container.conversations.capture(
+            CapturedMessage(
+                thread_id=first.thread_id,
+                message_id=501,
+                author_id=77,
+                author_display_name="alice",
+                content="hello",
+                said_at=datetime(2026, 9, 18, 14, 0, tzinfo=UTC),
+                mentions={},
+            )
+        )
+        threads.threads.pop(first.thread_id)
+        await container.issue_sync.sync(issue_event("edited"))
+
+        await container.forget_thread(first.thread_id)
+
+        assert container.conversations.is_logging(first.thread_id) is False
+        assert await db_session.scalar(select(func.count()).select_from(LoggedMessage)) == 0

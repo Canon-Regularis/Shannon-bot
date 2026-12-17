@@ -191,9 +191,15 @@ class ConversationLog:
             await LoggedMessageStore(session).forget(message_ids)
 
     async def forget_threads(self, thread_ids: Sequence[int]) -> None:
-        """Stop logging threads that have gone, so nothing stays armed against a dead one."""
+        """Stop logging threads that have gone, so nothing stays armed against a dead one.
+
+        What they were holding goes too. Their messages are gone in Discord, and the thread was
+        told that deleting one keeps it out. Left behind, a stopped conversation reads as due,
+        and the flusher would publish it. That holds for one stopped before the thread went, too.
+        """
         async with self._sessionmaker() as session, session.begin():
             await ConversationStore(session).stop_for_threads(thread_ids, now=self._now())
+            await LoggedMessageStore(session).delete_for_threads(thread_ids)
         self._live.difference_update(thread_ids)
 
     async def forget_items(self, tracked_item_ids: Sequence[int]) -> None:
@@ -206,4 +212,5 @@ class ConversationLog:
             stopped = await ConversationStore(session).stop_for_items(
                 tracked_item_ids, now=self._now()
             )
+            await LoggedMessageStore(session).delete_for_items(tracked_item_ids)
         self._live.difference_update(stopped)

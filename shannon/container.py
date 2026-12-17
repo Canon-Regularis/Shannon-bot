@@ -226,6 +226,10 @@ class Container:
 
         Silent about a thread that is not one of ours, which is most of the ones Discord reports.
         """
+        # Whatever was being published out of it stops, issue #103. Before the item lookup: a
+        # conversation keeps the thread it started in after its item moves on, so no item may
+        # point at this thread any more.
+        await self.conversations.forget_threads([thread_id])
         async with self.sessionmaker() as session, session.begin():
             item = await TrackedItemStore(session).get_by_thread(thread_id)
             if item is None:
@@ -235,8 +239,6 @@ class Container:
         logger.info(
             "thread %s was deleted, so tracked item %s lets go of it", thread_id, tracked_item_id
         )
-        # And whatever was being published out of it stops. Issue #103.
-        await self.conversations.forget_threads([thread_id])
 
     async def aclose(self) -> None:
         """Close what was opened.
