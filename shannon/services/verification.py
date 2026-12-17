@@ -191,8 +191,8 @@ class OAuthClient:
     application, asked for `identify` and nothing else, so that a link can say which Discord
     account is holding the browser before GitHub is asked anything.
 
-    Kept as a value rather than as four constructor arguments repeated twice, so that "which
-    application, with which scope" is one thing a caller can hold and a test can substitute.
+    Kept as a value, one per application, rather than as loose constructor arguments, so that
+    "which application, with which scope" is one thing a caller can hold and a test can substitute.
     """
 
     client_id: str
@@ -360,8 +360,7 @@ class GitHubIdentityVerification:
         board_links: LinksTheBoardChosen,
         tiers: HoldsTiers,
         discord: OAuthClient,
-        client_id: str,
-        client_secret: str,
+        identity: OAuthClient,
         oauth_url: str,
         public_base_url: str,
         http: httpx.AsyncClient,
@@ -376,10 +375,9 @@ class GitHubIdentityVerification:
         # Who still holds the tier a board link was handed out under. Required for the reason
         # `discord` below is: a default would be a way to follow a board link without asking.
         self._tiers = tiers
-        # The App, for the three purposes that only need to know who somebody is. Kept as loose
-        # arguments rather than folded into an `OAuthClient` so that every existing caller and
-        # every existing fake reads exactly as it did; what is new here is the second client.
-        self._identity = OAuthClient(client_id=client_id, client_secret=client_secret)
+        # The GitHub App, for the three purposes that only need to know who somebody is. Required,
+        # unlike `board`: a default would let a caller leave the App out without noticing.
+        self._identity = identity
         self._board = board
         # The bot's own Discord application, which every round trip now goes through first.
         # Required rather than defaulted: a default would be a way for a deployment to hand out

@@ -993,8 +993,12 @@ def build_container(
         board_credentials,
         board_links=board_linking,
         tiers=MemberTiers(threads, gate),
-        client_id=settings.github_app_client_id,
-        client_secret=settings.github_app_client_secret.get_secret_value(),
+        # The GitHub App, for `/link`, `/register` and `/unregister`. It asks GitHub for no scope,
+        # so `scope` keeps its empty default.
+        identity=OAuthClient(
+            client_id=settings.github_app_client_id,
+            client_secret=settings.github_app_client_secret.get_secret_value(),
+        ),
         oauth_url=settings.github_oauth_url,
         public_base_url=settings.public_base_url,
         http=app_http,
