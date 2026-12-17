@@ -56,6 +56,7 @@ from shannon.discord_bot.threads import (
     ShutsThread,
     ThreadGateway,
 )
+from shannon.domain.models import ItemNote
 from shannon.github.client import (
     GitHubClient,
     HttpGitHubClient,
@@ -87,32 +88,49 @@ from shannon.runtime.lifespan import (
 )
 from shannon.runtime.liveness import ProcessLiveness
 from shannon.services.access import GitHubAccess
-from shannon.services.board_credentials import BoardCredentials
+from shannon.services.access import ProvesAccounts as AccessProvesAccounts
+from shannon.services.access import ReadsPermissions as AccessReadsPermissions
+from shannon.services.board_credentials import BoardCredentials, Granted
 from shannon.services.boards import (
     BoardColumns,
     BoardLinkingService,
+    HeldAuthorisation,
+    HoldsBoardAuthorisations,
     ReadsColumns,
     ReadsProjects,
 )
 from shannon.services.channels import ChannelMappingService
-from shannon.services.checks import ReadsChecksAndItems
+from shannon.services.checks import Announces, CheckSuiteAnnouncer, ReadsChecksAndItems
 from shannon.services.delivery.queue import (
     DeliveryInbox,
     DeliveryQueue,
     WebhookDeliveryQueue,
 )
-from shannon.services.delivery.worker import DeliveryWorker
+from shannon.services.delivery.worker import DeliveryWorker, Dispatch, SpentLinks
 from shannon.services.installations import InstallationDirectory
-from shannon.services.linking import TeamLinkingService, UserLinkingService
+from shannon.services.label_definitions import DefinesLabels, LabelDefinitions
+from shannon.services.labels import ListsLabels
+from shannon.services.linking import KnowsAccountKinds, TeamLinkingService, UserLinkingService
 from shannon.services.mentions import MentionPreferences
 from shannon.services.notes import ItemNoteMirror, MirrorsNotes
 from shannon.services.people import ItemPeople, PutsPeopleOnItems
-from shannon.services.projects import ProjectPoller, ReadsBoardsAndCards
-from shannon.services.registration import FindsInstallations, RepositoryRegistrationService
+from shannon.services.people import ProvesAccounts as PeopleProvesAccounts
+from shannon.services.projects import (
+    MovesStatus,
+    ProjectPoller,
+    ReadsBoardsAndCards,
+    ReadsOneCard,
+)
+from shannon.services.registration import (
+    FindsInstallations,
+    ReadsRepositories,
+    RepositoryRegistrationService,
+)
 from shannon.services.reminders.book import ReminderBook
 from shannon.services.reminders.send import ReminderSender, ShutsWhereItPosted
-from shannon.services.reviews import ReadsAPullRequestAndItsReviews
+from shannon.services.reviews import EveryoneApprovedLine, ReadsAPullRequestAndItsReviews
 from shannon.services.sync.announcements import AnnouncesInThread
+from shannon.services.sync.commit_lines import CommitLine
 from shannon.services.sync.draft_cards import ReadsBoards
 from shannon.services.sync.draft_lines import DraftSwitchLine
 from shannon.services.sync.items import (
@@ -144,6 +162,7 @@ from shannon.services.sync.threads import ItemThreads
 from shannon.services.tier_grants import GitHubTierGrants, ReadsStanding
 from shannon.services.tracking import ThreadTracking
 from shannon.services.transcripts.flush import TranscriptFlusher
+from shannon.services.transcripts.lines import HasABody
 from shannon.services.transcripts.log import ConversationLog
 from shannon.services.transcripts.publish import SaysThings
 from shannon.services.unregistration import (
@@ -158,9 +177,11 @@ from shannon.services.verification import (
     LinksTheBoardChosen,
 )
 from shannon.services.workflow import (
+    EnsuresLabels,
     ItemWorkflow,
     LabelsItems,
     MovesCards,
+    NamesColumns,
     WhoIsMovingTheCard,
 )
 from tests.fakes.board_credentials import FakeBoardCredentials
@@ -359,6 +380,36 @@ IMPLEMENTATIONS: list[tuple[type[Any], type[Any]]] = [
     # Four commands ask GitHub through it, and every test of them asks this stand-in instead. It
     # lives in the commands' conftest rather than tests/fakes, since nothing outside them uses it.
     (DecidesGitHubAccess, FakeAccess),
+    # Missing until #273: every role shannon/services declares, against what the container hands
+    # it, and its stand-in in tests/fakes where there is one. Three names are declared twice, so
+    # those come in under the consumer's name.
+    # Composites with nothing of their own have no row: the rows of their parts check them.
+    # Renders, RendersApproval and both Renderer have none either: functions fill them.
+    (AccessReadsPermissions, HttpGitHubClient),
+    (AccessReadsPermissions, FakeGitHubClient),
+    (AccessProvesAccounts, GitHubIdentityVerification),
+    (PeopleProvesAccounts, GitHubIdentityVerification),
+    (HoldsBoardAuthorisations, BoardCredentials),
+    (HeldAuthorisation, Granted),
+    (HasABody, ItemNote),
+    (Announces, CheckSuiteAnnouncer),
+    (Dispatch, EventRouter),
+    (SpentLinks, GitHubIdentityVerification),
+    (DefinesLabels, HttpGitHubClient),
+    (DefinesLabels, FakeGitHubClient),
+    (ListsLabels, HttpGitHubClient),
+    (ListsLabels, FakeGitHubClient),
+    (KnowsAccountKinds, HttpGitHubClient),
+    (KnowsAccountKinds, FakeGitHubClient),
+    (MovesStatus, ItemWorkflow),
+    (ReadsOneCard, HttpProjectBoards),
+    (ReadsOneCard, FakeBoard),
+    (ReadsRepositories, HttpGitHubClient),
+    (ReadsRepositories, FakeGitHubClient),
+    (EnsuresLabels, LabelDefinitions),
+    (NamesColumns, BoardColumns),
+    (AnnouncesInThread, EveryoneApprovedLine),
+    (AnnouncesInThread, CommitLine),
 ]
 
 
