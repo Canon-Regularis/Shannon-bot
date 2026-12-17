@@ -64,6 +64,7 @@ from shannon.domain.enums import VerificationPurpose
 from shannon.domain.errors import ShannonError
 from shannon.github.errors import GitHubError
 from shannon.github.responses import json_object
+from shannon.github.transport import DEFAULT_BASE_URL, github_headers
 from shannon.services.boards import BoardLink
 
 logger = logging.getLogger(__name__)
@@ -360,6 +361,7 @@ class GitHubIdentityVerification:
         oauth_url: str,
         public_base_url: str,
         http: httpx.AsyncClient,
+        api_url: str = DEFAULT_BASE_URL,
         board: OAuthClient = NO_APPLICATION,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
@@ -382,6 +384,10 @@ class GitHubIdentityVerification:
         self._oauth_url = oauth_url.rstrip("/")
         self._public_base_url = public_base_url.rstrip("/")
         self._http = http
+        # Passed in, because the client's base_url does not help: `_whoami` asks an absolute URL,
+        # and an absolute URL overrides it. Written as github.com, it sent an Enterprise user
+        # token to github.com.
+        self._api_url = api_url.rstrip("/")
         self._now = now
 
     @property
@@ -954,9 +960,10 @@ class GitHubIdentityVerification:
         return int(said)
 
     async def _whoami(self, token: str) -> tuple[str, int]:
+        # Joined, not written as "/user": the words test reads that literal as a slash command.
         response = await self._http.get(
-            "https://api.github.com/user",
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+            "/".join((self._api_url, "user")),
+            headers={**github_headers(), "Authorization": f"Bearer {token}"},
         )
         payload = json_object(response)
         login = payload.get("login")

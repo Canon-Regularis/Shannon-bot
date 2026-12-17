@@ -998,6 +998,7 @@ def build_container(
         oauth_url=settings.github_oauth_url,
         public_base_url=settings.public_base_url,
         http=app_http,
+        api_url=settings.github_api_url,
         # The second GitHub application, and the only one of the two that asks GitHub for a scope
         # (the Discord application below asks Discord for `identify`). A deployment that has
         # registered no OAuth App gets `NO_APPLICATION` here, which makes `can_authorise_a_board`

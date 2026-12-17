@@ -30,6 +30,7 @@ from shannon.db.stores.repositories import RepositoryStore
 from shannon.db.stores.user_links import LinkedAccount, UserLinkStore
 from shannon.domain.board import ChosenBoard
 from shannon.domain.enums import VerificationPurpose
+from shannon.github.transport import API_VERSION, DEFAULT_BASE_URL
 from shannon.services.board_credentials import BoardCredentials
 from shannon.services.linking import UserLinkingService
 from shannon.services.verification import (
@@ -78,6 +79,8 @@ async def verifying(
     *,
     keys: str = BOARD_KEY,
     discord: OAuthClient = DISCORD_APP,
+    oauth_url: str = "https://github.com",
+    api_url: str = DEFAULT_BASE_URL,
 ) -> AsyncIterator[GitHubIdentityVerification]:
     """The real service over a real linking service, which is the point of this file.
 
@@ -98,7 +101,8 @@ async def verifying(
             tiers=FakeTiers(),
             client_id="Iv23liAbC",
             client_secret="shh",
-            oauth_url="https://github.com",
+            oauth_url=oauth_url,
+            api_url=api_url,
             public_base_url="https://shannon.example.com",
             http=http,
             board=OAuthClient(
@@ -184,6 +188,40 @@ class TestFollowingALinkLinksYou:
         store = UserLinkStore(db_session)
         assert await store.account_for(guild_id=GUILD, discord_user_id=BOB) is not None
         assert await store.account_for(guild_id=GUILD, discord_user_id=ALICE) is None
+
+
+class TestAnEnterpriseSignIn:
+    """Issue #273. `SHANNON_GITHUB_OAUTH_URL` and `SHANNON_GITHUB_API_URL` are the Enterprise pair.
+    The token came from the Enterprise host, and who signed in was asked of github.com: a refusal
+    there, and a live credential handed to another host."""
+
+    async def test_who_signed_in_is_asked_of_the_configured_api(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], db_session: AsyncSession
+    ) -> None:
+        asked: list[httpx.Request] = []
+
+        def enterprise(request: httpx.Request) -> httpx.Response:
+            asked.append(request)
+            return github_says()(request)
+
+        async with verifying(
+            db_sessionmaker,
+            enterprise,
+            oauth_url="https://ghe.example.com",
+            api_url="https://ghe.example.com/api/v3/",
+        ) as verification:
+            await followed(verification, purpose=VerificationPurpose.LINK)
+
+        # Every request, so the token cannot leave the host it was issued on by any path.
+        assert [request.url.host for request in asked] == ["ghe.example.com", "ghe.example.com"]
+        whoami = asked[-1]
+        assert str(whoami.url) == "https://ghe.example.com/api/v3/user"
+        # The request rules every other GitHub call follows (#271).
+        assert whoami.headers["Authorization"] == "Bearer gho_abc"
+        assert whoami.headers["User-Agent"] == "shannon-bot"
+        assert whoami.headers["X-GitHub-Api-Version"] == API_VERSION
+        found = await UserLinkStore(db_session).account_for(guild_id=GUILD, discord_user_id=ALICE)
+        assert found == LinkedAccount(login="octocat", github_user_id=583231)
 
 
 class TestAProofBeatsAClaim:
