@@ -526,9 +526,8 @@ were written with an LLM and nobody has agreed them yet. They are listed so you 
 later. Do not start one until it has been rewritten and agreed.
 
 - **Architecture and typing:** protocols for the commands' discord.py use (#207), after which the
-  command tests, the last files on the type-checker exemption lists, can leave them (#205); make
-  the two lists match (#206); split large modules (#208, #210); shorten `_commands`' signature
-  (#209).
+  command tests, the last files on the type-checker exemption lists, can leave them (#205); split
+  large modules (#208, #210); shorten `_commands`' signature (#209).
 - **Running it:** off-site backups (#211) and restore checks (#212); recovery targets and a runbook
   (#213); a leader for board polling (#214); more than one worker (#215).
 - **Seeing what it does:** structured logs with a correlation id (#216); metrics (#217, #218);
