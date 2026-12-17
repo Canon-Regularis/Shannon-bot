@@ -75,7 +75,8 @@ class FakeGitHubClient:
         # of the login and a checksum does not run backwards, so an id in neither map is an
         # account GitHub no longer has, which is the other thing this call can say.
         self.logins = logins or {found: name for name, found in (users or {}).items()}
-        self.login_calls: list[int] = []
+        # With the owner each was asked as, because an empty one means an anonymous call.
+        self.login_calls: list[tuple[int, str]] = []
         self.repositories = repositories or {}
         self.pull_requests = pull_requests or {}
         self.issues = issues or {}
@@ -99,15 +100,15 @@ class FakeGitHubClient:
             for key, snapshot in store.items()
         }
         self.label_calls: list[tuple[str, tuple[str, int], str]] = []
-        # What each login may do, read by `permission_for` (registration, the access gate,
-        # `/unregister`, putting people on items) and by assignability. Anything not named
-        # here is an admin.
+        # What each login may do, read by `permission_for` (registration, `/unregister`, putting
+        # people on items) and by assignability. Anything not named here is an admin.
         self.permissions: dict[str, str] = {}
         self.permission_calls: list[tuple[str, str]] = []
-        # What each login may do and which account GitHub says it is, for a grant. Kept apart from
-        # `permissions` on purpose, because the defaults point opposite ways: anything not named
-        # here has no access and no account. Issue #94. A grant must never be the default, and a
-        # test that forgot to stock this is then refused rather than let in by accident.
+        # What each login may do and which account GitHub says it is, for a grant and for the
+        # access gate. Kept apart from `permissions` on purpose, because the defaults point
+        # opposite ways: anything not named here has no access and no account. Issue #94. A grant
+        # must never be the default, and a test that forgot to stock this is then refused rather
+        # than let in by accident.
         self.standings: dict[str, Standing] = {}
         self.standing_calls: list[tuple[str, str]] = []
         self.standing_error: Exception | None = None
@@ -202,8 +203,8 @@ class FakeGitHubClient:
             return 1_000_000_000 + zlib.crc32(login.lower().encode())
         return {name.lower(): found for name, found in self.users.items()}.get(login.lower())
 
-    async def user_login(self, account_id: int) -> str | None:
-        self.login_calls.append(account_id)
+    async def user_login(self, account_id: int, owner: str = "") -> str | None:
+        self.login_calls.append((account_id, owner))
         if self.error is not None:
             raise self.error
         if self.login_error is not None:
@@ -398,10 +399,16 @@ class FakeGitHubClient:
             raise self.write_error
         if self.error is not None:
             raise self.error
-        self.labels.setdefault(key, []).append(label)
+        # GitHub matches a label name without regard to case. A label the item has already is not
+        # added twice, and one the repository has goes on in the repository's spelling.
+        held = self.label_colours_by_repo.get(key[0])
+        known = [*(held or ()), *self.repo_labels.get(key[0], ())]
+        spelled = next((on for on in known if on.casefold() == label.casefold()), label)
+        on_item = self.labels.setdefault(key, [])
+        if not any(on.casefold() == label.casefold() for on in on_item):
+            on_item.append(spelled)
         # GitHub makes a label nobody defined, in its own grey, which is how the old ones got
         # their look. Only where the repository's labels are being kept at all.
-        held = self.label_colours_by_repo.get(key[0])
         if held is not None and not any(on.casefold() == label.casefold() for on in held):
             held[label] = "ededed"
         self._restate(key)
@@ -545,9 +552,10 @@ class FakeGitHubClient:
         test could set a status twice and see the second call believe the first never happened.
         """
         held = tuple(Label(name=name) for name in self.labels.get(key, []))
-        for store in (self.pull_requests, self.issues):
-            if key in store:
-                store[key] = replace(store[key], labels=held)
+        if key in self.pull_requests:
+            self.pull_requests[key] = replace(self.pull_requests[key], labels=held)
+        if key in self.issues:
+            self.issues[key] = replace(self.issues[key], labels=held)
 
 
 class FakeGitHubTransport:

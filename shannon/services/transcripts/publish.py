@@ -1,7 +1,8 @@
 """Turning transcript lines into a comment on an item.
 
-Takes the `FoundItem` that `locate` hands every command run inside a thread, not a conversation
-id, so it works in a thread with no open conversation and the flusher is only one producer.
+Takes a `FoundItem`, which `locate` hands every command run inside a thread and `locate_item`
+hands the flusher, not a conversation id. So it works in a thread with no open conversation, and
+the flusher is only one producer.
 """
 
 from __future__ import annotations
@@ -10,8 +11,8 @@ import logging
 from collections.abc import Sequence
 from typing import Protocol
 
+from shannon.services.locating import FoundItem
 from shannon.services.transcripts.lines import Relay, TranscriptLine, render
-from shannon.services.workflow import FoundItem
 
 logger = logging.getLogger(__name__)
 

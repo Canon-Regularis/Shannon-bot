@@ -274,9 +274,23 @@ class ItemNoteMirror:
         # post has landed by now, so a failure to write this down must not undo it or re-raise. What
         # it costs is the ability to mirror a later edit of this one comment, which is why it is
         # recorded at all rather than read back from somewhere - there is nowhere to read it from.
-        await self._remember_the_message(
-            target.tracked_item_id, snapshot.note_key, message_id=message_id
-        )
+        # A retry could not repair it either: the claim is spent, so it would stop at "already in
+        # its thread" and never shut the thread this post woke. Exception, not BaseException, so a
+        # cancellation still ends the delivery.
+        try:
+            await self._remember_the_message(
+                target.tracked_item_id, snapshot.note_key, message_id=message_id
+            )
+        except Exception:
+            logger.warning(
+                "could not record which message the note %s on %s#%s (tracked item %s) went out "
+                "as, so an edit to it cannot be shown",
+                snapshot.note_key,
+                snapshot.repository.full_name,
+                snapshot.item_number,
+                target.tracked_item_id,
+                exc_info=True,
+            )
 
         # Posting reopened the thread: Discord takes no message into an archived one, and people
         # go on commenting after an item is closed.

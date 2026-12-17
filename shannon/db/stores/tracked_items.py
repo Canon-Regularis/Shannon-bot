@@ -69,6 +69,15 @@ class StrandedThread:
     channel_id: int | None
 
 
+# The rows that remember something of a board: a card, a column, or both. Only these are written
+# when a board is forgotten. Postgres rewrites and locks every row an UPDATE matches, even NULL to
+# NULL, and each gets a new `updated_at`: the clock `last_written` orders `/refresh` by, which one
+# shared instant would flatten.
+_REMEMBERS_A_BOARD = or_(
+    TrackedItem.project_item_id.is_not(None), TrackedItem.project_column.is_not(None)
+)
+
+
 class TrackedItemStore:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -388,13 +397,65 @@ class TrackedItemStore:
         Nothing else clears either. The poller only ever writes a pairing, and only for
         cards on the board it just read, so an item absent from the new board would
         keep the old id and the old column for ever.
+
+        Run after `hold_the_board`, with the repository row locked, so it waits on nobody. The
+        rows held are not skipped: a transaction never waits on its own locks. A row that took a
+        card since the hold is cleared too, unless somebody else holds it. That one is skipped
+        rather than waited for, because a sync holding it may be waiting on the repository row
+        this transaction holds: the deadlock `hold_the_board` is there to avoid. It keeps its
+        card, as a row does that a poll of the old board pairs just after this commits.
         """
+        forgettable = (
+            select(TrackedItem.id)
+            .where(TrackedItem.repository_id == repository_id, _REMEMBERS_A_BOARD)
+            .with_for_update(key_share=True, skip_locked=True)
+        )
         await self._session.execute(
             update(TrackedItem)
-            .where(TrackedItem.repository_id == repository_id)
+            .where(TrackedItem.id.in_(forgettable))
             .values(project_item_id=None, project_column=None)
         )
         await self._session.flush()
+
+    async def hold_the_board(self, repository_id: int) -> None:
+        """Lock every row `forget_the_board` would write, in id order, and write nothing.
+
+        A link and an unlink take these before the repository row, which is the order an item
+        sync takes them in: its own item first, then the repository row when a delivery renames
+        it. Holding the repository while waiting on an item could be waiting on a sync that is
+        waiting on it, and Postgres breaks that deadlock by failing one of them. Issue #273.
+
+        In id order, so two links, or a link and an unregistration, take the rows they share in
+        one order, and neither can wait on a row the other holds while holding one it wants.
+
+        Taken before a link knows whether it replaces anything, because it decides that from the
+        repository row it locks after this. A relink of the same board holds them to its commit,
+        a few statements later, and writes none of them.
+
+        NO KEY UPDATE, the lock the UPDATE in `forget_the_board` takes anyway. It waits out a
+        sync's FOR UPDATE, but not the KEY SHARE that writing a row under an item takes.
+        """
+        await self._session.execute(
+            select(TrackedItem.id)
+            .where(TrackedItem.repository_id == repository_id, _REMEMBERS_A_BOARD)
+            .order_by(TrackedItem.id)
+            .with_for_update(key_share=True)
+        )
+
+    async def hold_every_item(self, repository_id: int) -> None:
+        """Lock every row in this repository, in id order, for the delete about to take them.
+
+        For unregistering. Deleting the repository row locks it and only then cascades to these,
+        the opposite of the order an item sync takes them in, and a link and an unlink - see
+        `hold_the_board`. Held first, the delete waits for a sync to finish rather than holding the
+        row the sync is waiting for. FOR UPDATE, the lock the cascade takes anyway.
+        """
+        await self._session.execute(
+            select(TrackedItem.id)
+            .where(TrackedItem.repository_id == repository_id)
+            .order_by(TrackedItem.id)
+            .with_for_update()
+        )
 
     async def remember_column(self, tracked_item_id: int, column: str) -> None:
         """Record the board column this item was last seen in.

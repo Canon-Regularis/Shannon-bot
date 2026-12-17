@@ -21,18 +21,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from shannon.container import _regenerate
 from shannon.db.models import ChannelMapping, Repository, TrackedItem
 from shannon.db.stores.user_links import UserLinkStore
+from shannon.discord_bot.threads import Notify
 from shannon.domain.enums import ObjectType
 from shannon.domain.errors import RepositoryMismatchError
 from shannon.github.errors import GitHubNotFoundError
-from shannon.services.sync.items import build_item_sync
-from shannon.services.sync.manual import SyncFailedError
+from shannon.services.locating import NotAnItemThreadError
+from shannon.services.sync.items import ItemKind, SyncFailedError, build_item_sync
 from shannon.services.sync.policies import IssuePolicy, PullRequestPolicy
 from shannon.services.sync.regenerate import ItemRegeneration
-from shannon.services.workflow import (
-    ItemKind,
-    NotAnItemThreadError,
-    WorkflowRefusedError,
-)
 from tests.fakes.github import FakeGitHubClient
 from tests.fakes.threads import FakeThreadGateway
 
@@ -92,7 +88,7 @@ def block_of(threads: FakeThreadGateway, thread_id: int) -> str:
     return threads.metadata_of(thread_id)
 
 
-def last_write(threads: FakeThreadGateway) -> tuple[str, int, str, tuple | None]:
+def last_write(threads: FakeThreadGateway) -> tuple[str, int, str, Notify]:
     return threads.allowed[-1]
 
 
@@ -377,8 +373,14 @@ class TestWhatItRefuses:
         # same shape as meeting a kind it has no reader for.
         service = redrawing(db_sessionmaker, threads, issue=answering(opened))
 
-        with pytest.raises(WorkflowRefusedError, match="board card"):
+        with pytest.raises(NotAnItemThreadError) as refused:
             await service.regenerate(thread_id=thread_id)
+
+        # The card is the subject: a repository is not a card, and a draft card is in none.
+        assert str(refused.value) == (
+            "This thread is a project board card, so there is nothing on GitHub to read it back "
+            "from. The board updates its own threads."
+        )
 
     async def test_a_repository_renamed_away_from_under_it(
         self,
@@ -388,7 +390,8 @@ class TestWhatItRefuses:
         pr_event,
     ) -> None:
         """A stored name is not an identity. Unchecked, the sync resolves the fetched snapshot by
-        its own repository id and rewrites a thread in whichever server registered that name."""
+        its own repository id and rewrites a thread in whichever server registered that name.
+        The refusal says what to do next, as /status does for the same thing."""
         from dataclasses import replace
 
         threads = FakeThreadGateway()
@@ -401,7 +404,9 @@ class TestWhatItRefuses:
             ),
         )
 
-        with pytest.raises(RepositoryMismatchError):
+        with pytest.raises(
+            RepositoryMismatchError, match="Register the repository again under its current name"
+        ):
             await redrawing(
                 db_sessionmaker, threads, pull_request=answering(somebody_else)
             ).regenerate(thread_id=threads.created[0].thread_id)

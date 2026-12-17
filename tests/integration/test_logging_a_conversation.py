@@ -17,19 +17,21 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from shannon.db.models import LoggedConversation, Repository, TrackedItem
+from shannon.db.models import LoggedConversation, LoggedMessage, Repository, TrackedItem
 from shannon.db.stores.conversations import ConversationStore
+from shannon.discord_bot.capture import CapturedMessage
+from shannon.discord_bot.panels import Panel
 from shannon.domain.enums import ObjectType
+from shannon.services.locating import NotAnItemThreadError
 from shannon.services.transcripts.log import (
     AlreadyLoggingError,
     CannotLogError,
     ConversationLog,
     NotLoggingError,
 )
-from shannon.services.workflow import NotAnItemThreadError
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
 
@@ -57,6 +59,23 @@ def log(
 
 def notices(threads: FakeThreadGateway, thread_id: int) -> list[str]:
     return [said for where, said in threads.posts if where == thread_id]
+
+
+def a_message_in(thread_id: int) -> CapturedMessage:
+    return CapturedMessage(
+        thread_id=thread_id,
+        message_id=501,
+        author_id=77,
+        author_display_name="alice",
+        content="hello",
+        said_at=datetime(2026, 9, 18, 14, 1, tzinfo=UTC),
+        mentions={},
+    )
+
+
+async def held(session: AsyncSession) -> list[LoggedMessage]:
+    found = await session.scalars(select(LoggedMessage))
+    return list(found)
 
 
 class TestTurningItOn:
@@ -156,6 +175,24 @@ class TestTurningItOff:
         assert await log.stop(thread_id=thread_id, by=LATER) == ITEM
         assert log.is_logging(thread_id) is False
 
+    async def test_a_notice_that_could_not_be_posted_says_why(
+        self,
+        log: ConversationLog,
+        thread_id: int,
+        threads: FakeThreadGateway,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A lost permission, a deleted thread and a bug would otherwise read the same."""
+        await log.start(thread_id=thread_id, by=WHO)
+        threads.post_error = RuntimeError("Discord said no")
+
+        with caplog.at_level("WARNING", logger="shannon.services.transcripts.log"):
+            await log.stop(thread_id=thread_id, by=LATER)
+
+        [record] = [r for r in caplog.records if "could not say in thread" in r.getMessage()]
+        assert record.exc_info is not None, "the warning dropped why the notice failed"
+        assert record.exc_info[1] is threads.post_error
+
     async def test_it_can_be_logged_again_afterwards(
         self, log: ConversationLog, thread_id: int
     ) -> None:
@@ -239,6 +276,57 @@ class TestWhatItRefuses:
         assert len(notices(threads, thread_id)) == before
 
 
+class TestAfterARelocation:
+    """/set_channel moves the item's pointer to a new thread, and its open conversation stays on
+    the old one. One conversation per item is the rule, so the new thread is judged by the item."""
+
+    async def relocate(
+        self, db_session: AsyncSession, threads: FakeThreadGateway, thread_id: int
+    ) -> int:
+        moved = await threads.create(channel_id=98, name="moved", panel=Panel.of_text("moved"))
+        await db_session.execute(
+            update(TrackedItem)
+            .where(TrackedItem.discord_thread_id == thread_id)
+            .values(discord_thread_id=moved.thread_id)
+        )
+        await db_session.commit()
+        return moved.thread_id
+
+    async def test_starting_in_the_new_thread_names_the_old_one(
+        self,
+        log: ConversationLog,
+        thread_id: int,
+        db_session: AsyncSession,
+        threads: FakeThreadGateway,
+    ) -> None:
+        """Nothing said in the new thread could be captured, so telling it otherwise is false."""
+        await log.start(thread_id=thread_id, by=WHO)
+        moved = await self.relocate(db_session, threads, thread_id)
+
+        with pytest.raises(AlreadyLoggingError) as refused:
+            await log.start(thread_id=moved, by=WHO)
+
+        assert f"from its earlier thread <#{thread_id}>" in str(refused.value)
+        assert "/stop_conversation" in str(refused.value)
+        assert notices(threads, moved) == []
+        assert log.is_logging(moved) is False
+
+    async def test_stopping_in_the_new_thread_disarms_the_old_one(
+        self,
+        log: ConversationLog,
+        thread_id: int,
+        db_session: AsyncSession,
+        threads: FakeThreadGateway,
+    ) -> None:
+        """The store answers with the thread it stopped, and that is the one still armed."""
+        await log.start(thread_id=thread_id, by=WHO)
+        moved = await self.relocate(db_session, threads, thread_id)
+
+        assert await log.stop(thread_id=moved, by=LATER) == ITEM
+
+        assert log.is_logging(thread_id) is False
+
+
 class TestComingBackAfterARestart:
     async def test_what_was_logging_is_armed_again(
         self,
@@ -305,6 +393,56 @@ class TestWhenTheThreadGoes:
         await log.forget_items([item.id])
 
         assert log.is_logging(thread_id) is False
+
+    async def test_what_a_deleted_thread_was_holding_never_goes_out(
+        self, log: ConversationLog, thread_id: int, db_session: AsyncSession
+    ) -> None:
+        """Its messages are gone in Discord too, and the thread was told that deleting one keeps
+        it out. Left behind, a stopped conversation reads as due and they would be published."""
+        await log.start(thread_id=thread_id, by=WHO)
+        await log.capture(a_message_in(thread_id))
+
+        await log.forget_threads([thread_id])
+
+        assert await held(db_session) == []
+
+    async def test_what_a_deleted_channel_was_holding_never_goes_out(
+        self, log: ConversationLog, thread_id: int, db_session: AsyncSession
+    ) -> None:
+        await log.start(thread_id=thread_id, by=WHO)
+        await log.capture(a_message_in(thread_id))
+        item = await db_session.scalar(select(TrackedItem))
+        assert item is not None
+
+        await log.forget_items([item.id])
+
+        assert await held(db_session) == []
+
+    async def test_a_conversation_stopped_before_its_thread_went_is_purged_too(
+        self, log: ConversationLog, thread_id: int, db_session: AsyncSession
+    ) -> None:
+        """A stopped conversation holds its tail until the flusher publishes it, and a thread can
+        go in between. Its words are gone in Discord all the same."""
+        await log.start(thread_id=thread_id, by=WHO)
+        await log.capture(a_message_in(thread_id))
+        await log.stop(thread_id=thread_id, by=LATER)
+
+        await log.forget_threads([thread_id])
+
+        assert await held(db_session) == []
+
+    async def test_a_conversation_stopped_before_its_channel_went_is_purged_too(
+        self, log: ConversationLog, thread_id: int, db_session: AsyncSession
+    ) -> None:
+        await log.start(thread_id=thread_id, by=WHO)
+        await log.capture(a_message_in(thread_id))
+        await log.stop(thread_id=thread_id, by=LATER)
+        item = await db_session.scalar(select(TrackedItem))
+        assert item is not None
+
+        await log.forget_items([item.id])
+
+        assert await held(db_session) == []
 
     async def test_a_channel_holding_nothing_of_ours_is_silent(self, log: ConversationLog) -> None:
         await log.forget_items([])

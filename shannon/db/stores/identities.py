@@ -246,8 +246,9 @@ class ProvedAccount:
     member's own browser, which only proofs written since migration `0039` can show. Issue #94.
     Anything that GRANTS on a proof has to check it, because before `0033` a forwarded link signed
     in whoever clicked it, so an older row may name somebody else's account. What only refuses on
-    a proof, as #158 and `/linked` do, can ignore it. False by default, so a proof built anywhere
-    without saying reads as one that grants nothing.
+    a proof, as `/linked` does, can ignore it. #158 checks it under `require_proved`, where the
+    proof is what lets a caller through. False by default, so a proof built anywhere without
+    saying reads as one that grants nothing.
     """
 
     login: str

@@ -89,6 +89,20 @@ class ConversationStore:
         )
         return found
 
+    async def open_for_item(self, tracked_item_id: int) -> int | None:
+        """The thread this item's open conversation is capturing, if it has one.
+
+        Keyed as `start`'s insert is: one open conversation per item. After a relocation that
+        thread is the item's old one, not the thread it points at now.
+        """
+        found: int | None = await self._session.scalar(
+            select(LoggedConversation.discord_thread_id).where(
+                LoggedConversation.tracked_item_id == tracked_item_id,
+                LoggedConversation.stopped_at.is_(None),
+            )
+        )
+        return found
+
     async def live_threads(self) -> Sequence[int]:
         """Every thread currently being captured; a restart refills the in-memory set from this."""
         found = await self._session.scalars(

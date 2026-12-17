@@ -15,10 +15,8 @@ from dataclasses import dataclass
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.domain.enums import ObjectType
-from shannon.domain.errors import RepositoryMismatchError
-from shannon.services.sync.items import SyncOutcome
-from shannon.services.sync.manual import SyncFailedError
-from shannon.services.workflow import FoundItem, ItemKind, WorkflowRefusedError, locate
+from shannon.services.locating import NotAnItemThreadError, locate
+from shannon.services.sync.items import ItemKind, SyncFailedError, SyncOutcome
 
 logger = logging.getLogger(__name__)
 
@@ -58,14 +56,15 @@ class ItemRegeneration:
         kind = self._kinds.get(found.object_type)
         if kind is None:
             # A project board card: nothing on GitHub to read it back from, and the poller
-            # already opens a replacement for any card whose thread has gone.
-            raise WorkflowRefusedError(
-                f"{found.full_name} is a project board card, so there is nothing on GitHub to "
-                "read it back from. The board updates its own threads."
+            # already opens a replacement for any card whose thread has gone. The card, not the
+            # repository, is the subject: a draft card is in no repository.
+            raise NotAnItemThreadError(
+                "This thread is a project board card, so there is nothing on GitHub to read it "
+                "back from. The board updates its own threads."
             )
 
         snapshot = await kind.fetch(found.owner, found.name, found.number)
-        _refuse_a_different_repository(found, snapshot.repository.github_repo_id)
+        found.refuse_a_different_repository(snapshot.repository.github_repo_id)
 
         result = await kind.sync.sync(snapshot)
         if result.outcome is SyncOutcome.NOT_TRACKED:
@@ -90,19 +89,4 @@ class ItemRegeneration:
             thread_id=result.thread_id,
             created=result.created,
             shut_refused=result.shut_refused,
-        )
-
-
-def _refuse_a_different_repository(found: FoundItem, fetched: int) -> None:
-    """Refuse an answer that came from somebody else's repository.
-
-    The fetch addresses GitHub by the stored `owner/name`, and GitHub frees a name the moment a
-    repository is renamed, transferred or deleted; for one renamed away, no webhook ever arrives
-    to correct the stored name. Unchecked, the sync resolves the fetched snapshot by its own
-    repository id and rewrites a thread in whichever server registered that name now.
-    """
-    if fetched != found.github_repo_id:
-        raise RepositoryMismatchError(
-            f"{found.full_name} is not the repository this server registered any more. "
-            "It has been renamed or replaced on GitHub, and somebody else holds that name now."
         )

@@ -59,11 +59,13 @@ Following a card off the board
 Issue #198. A draft card leaves the board in two ways and neither is an event: it is archived,
 which somebody can undo, or deleted, which nobody can. So each pass also follows every mirrored
 draft to wherever the board has put it - an archived card shuts its thread, a card put back opens
-it again, and a deleted card ends it the way a conversion does. See `_settle_what_became_of`.
+it again, and a deleted card ends it the way a conversion does. That half lives in
+`card_fates.py`: see `CardFates.settle`.
 
 A card on the read answers for itself. A card missing from it proves nothing, because a read can
 leave one out without saying so, so those are asked about one card at a time - the only request a
-quiet board ever spends budget on, and spaced so that stays small. See `CARD_READ_SPACING_SECONDS`.
+quiet board ever spends budget on, and spaced so that stays small. See `CARD_READ_SPACING_SECONDS`
+in `card_fates.py`.
 
 Things deliberately not done, so they are not re-litigated:
 
@@ -80,44 +82,44 @@ Things deliberately not done, so they are not re-litigated:
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
-import math
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 from datetime import datetime
-from enum import StrEnum
 from typing import Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from shannon.db.models import COLUMN_WIDTH, Repository
+from shannon.db.models import COLUMN_WIDTH
 from shannon.db.stores.repositories import RepositoryStore
 from shannon.db.stores.thread_pointers import ThreadPointerStore
-from shannon.db.stores.tracked_items import BoardRow, TicketThread, TrackedItemStore
-from shannon.discord_bot.errors import DiscordGatewayError, ThreadNotFoundError
+from shannon.db.stores.tracked_items import BoardRow, TrackedItemStore
+from shannon.discord_bot.errors import DiscordGatewayError
 from shannon.discord_bot.formatting import (
-    format_card_archived,
     format_card_changed,
     format_card_converted,
-    format_card_deleted,
-    format_card_restored,
 )
-from shannon.discord_bot.panels import Panel
-from shannon.discord_bot.threads import KnowsItsServers, PostsToThread, ShutsThread
 from shannon.discord_bot.timestamps import as_timestamp
-from shannon.domain.board import board_owner as owner_of_board
-from shannon.domain.board import is_board_page, status_from_column
-from shannon.domain.enums import CardState, ObjectType, Status
+from shannon.domain.board import status_from_column
+from shannon.domain.enums import ObjectType, Status
 from shannon.domain.errors import PermanentError, ShannonError
 from shannon.domain.json import JsonObject
-from shannon.domain.models import RepositorySnapshot, TicketSnapshot
+from shannon.domain.models import TicketSnapshot
 from shannon.domain.text import normalise
 from shannon.domain.time import as_utc
 from shannon.domain.tracking import TrackedEvent, Tracking
 from shannon.github.errors import GitHubAuthError, GitHubRateLimitError
 from shannon.github.projects import UNREADABLE, BoardItem
+from shannon.services.card_fates import (
+    Board,
+    CardFates,
+    ReadsOneCard,
+    SaysAndShuts,
+    board_key,
+    say_and_shut_again,
+    shut_before_saying,
+)
+from shannon.services.stopping import StopSignal
 from shannon.services.sync.draft_cards import (
     ReadsBoards,
     forget_the_mirror,
@@ -151,38 +153,6 @@ RATE_LIMIT_CEILING = 3600
 # and an operator lowering it would be choosing a bandwidth bill they cannot see.
 UNVALIDATED_POLL_SECONDS = 60.0
 
-# Issue #198. How often the poller may ask GitHub about one card on its own, per board. A card the
-# listing has stopped showing may be deleted, archived out of a listing that leaves archived cards
-# out, or merely beyond what one read could prove it saw - and the only way to tell them apart is a
-# request per card, against the linker's budget, which the listing spends none of while nothing
-# changes. Ten seconds caps that at 360 an hour per board, a fraction of the linker's 5,000, and a
-# board where nothing went missing spends none. Not an environment knob, for the reason the one
-# above is not: it is the price of a question, not a preference.
-CARD_READ_SPACING_SECONDS = 10.0
-# How long a card GitHub says is still on the board, though the read left it out, waits before it
-# is asked about again. A read missing it is the board's shape - one too big to arrive whole - and
-# not news about the card, so asking every ten seconds would spend the budget on nothing.
-MISSED_CARD_RECHECK_SECONDS = 600.0
-# How long an archived card waits between questions, where the listing leaves archived cards out.
-# It is asked at all only so a card deleted out of the archive is noticed, and its thread was shut
-# when it was archived - so an hour's wait costs nothing anybody can see.
-ARCHIVED_CARD_RECHECK_SECONDS = 3600.0
-
-
-class SaysAndShuts(PostsToThread, ShutsThread, KnowsItsServers, Protocol):
-    """Posting one line in a thread and shutting it, for a thread nothing will use again.
-
-    The poller otherwise reaches Discord only through the sync service, which renders items
-    rather than saying things. Handing a card over to the issue it became is the one moment
-    it has something to say that is not an item, and a thread going silent for ever with no
-    explanation is the failure being fixed.
-
-    Composed from the Protocols that already say these, rather than restating them: a third
-    copy of `post` would be a third thing to keep in step with the gateway. Whether the bot is
-    in a server at all rides along since issue #198, because Discord refuses a bot that has been
-    removed exactly as it refuses a missing permission, and only one of those is worth retrying.
-    """
-
 
 class MovesStatus(Protocol):
     """Setting a tracked item's status, which is what a card moving on a board amounts to.
@@ -202,21 +172,17 @@ class MovesStatus(Protocol):
     ) -> WorkflowOutcome: ...
 
 
-class ReadsOneCard(Protocol):
-    """Reading one card on its own, for a card the board's listing has stopped showing.
-
-    Issue #198. Declared here, where it is consumed: `/refresh` reads a board once and asks nothing
-    of the sort. None means GitHub has no such card on the board, and nothing else - see
-    `HttpProjectBoards.read_card`, which keeps every other failure out of it.
-    """
-
-    async def read_card(
-        self, owner: str, project_number: int, card_id: int
-    ) -> BoardItem | None: ...
-
-
 class ReadsBoardsAndCards(ReadsBoards, ReadsOneCard, Protocol):
-    """Everything the poller asks GitHub about a board: its listing, and a card it leaves out."""
+    """Everything the poller asks GitHub about a board: its listing, what another read of it would
+    cost, and a card it leaves out."""
+
+    def can_recheck_cheaply(self, owner: str, project_number: int) -> bool:
+        """Whether another read of this board would cost a conditional request or the whole body.
+
+        The poller reads a board over and over, so it has to care what each read costs. `/refresh`
+        reads a board once, because somebody asked, and never asks this.
+        """
+        ...
 
 
 class ProjectPoller:
@@ -243,32 +209,35 @@ class ProjectPoller:
         self._polling = polling
         self._interval = interval
         self._may_set_status = may_set_status
-        # What the spacing of single-card reads is measured on. Monotonic, because a wall clock
-        # stepped back by an NTP correction would hold every question back for as long as it moved.
+        # What `_read_again_at` is measured on: when a big board, or one held by its own rate
+        # limit, may be read again. CardFates spaces its single-card reads on it too. Monotonic,
+        # because a wall clock stepped back by an NTP correction would hold a board back for as
+        # long as it moved.
         self._clock = clock
-        # Issue #198, all three in memory: a restart costs a question or two, never a wrong answer.
-        # When each tracked card was last asked about on its own, by tracked item id; the cards
-        # GitHub has answered "no such card" for once, waiting on the second answer a deletion
-        # needs; and when each board last had a card asked about, by (owner casefolded, number).
-        self._asked: dict[int, float] = {}
-        self._gone_once: set[int] = set()
-        self._card_read_at: dict[tuple[str, int], float] = {}
+        self._fates = CardFates(sessionmaker, projects, threads, clock)
         # Boards already said to be unreadable, so the line is loud once and then DEBUG. This
         # runs every couple of seconds since issue #189, and a board nobody's authorisation
         # stands behind - every board linked before issue #170, until somebody links it again -
         # used to put a warning in the log on every pass. Let go of once the board reads, so a
         # board that breaks again later is news again.
         self._unreadable: set[tuple[str, int]] = set()
-        self._stopping = False
-        self._stopped = asyncio.Event()
-        # When each board that cannot be re-read cheaply may be read again, on `clock`, keyed like
-        # `_unreadable`. Per board, so one board too big for a page slows itself and nobody else:
-        # this was a single flag for the whole pass, and one big board put every small one in
-        # every server on the slow clock with it. A board not in here is read on every pass.
+        # Boards already said to have failed some other way, kept apart from `_unreadable` so a
+        # new kind of failure on a board already said to be unreadable is still news.
+        self._failed: set[tuple[str, int]] = set()
+        self._stop = StopSignal()
+        # When each board too big to re-read cheaply, or held by its own rate limit, may be read
+        # again, on `clock`, keyed like `_unreadable`. Per board, so one board slows itself and
+        # nobody else: this was a single flag for the whole pass, and one big board put every
+        # small one in every server on the slow clock with it. Not in here: read every pass.
         self._read_again_at: dict[tuple[str, int], float] = {}
         # The boards already named in the log as too big to check cheaply, so the line is said
-        # once each rather than once a pass. Discarded again if a board shrinks back under a page.
+        # once each rather than once a pass, keyed like `_unreadable`. Discarded again if a board
+        # shrinks back under a page.
         self._expensive: set[tuple[str, int]] = set()
+        # Boards already said to have no readable Status field. Nothing is written while it is
+        # gone, so every pass refuses the same cards again: said once per board, not once per card
+        # every pass. Let go of once the board reads, so losing the field again is news again.
+        self._blank: set[tuple[str, int]] = set()
 
     @property
     def enabled(self) -> bool:
@@ -288,17 +257,11 @@ class ProjectPoller:
 
     @property
     def stopping(self) -> bool:
-        """Whether this has been asked to stop, by a shutdown or by itself.
-
-        Public because stopping is no longer only something done to this from outside: the guard
-        below takes that decision on its own, so whether it did is a question worth being able to
-        ask rather than a flag the loop alone reads.
-        """
-        return self._stopping
+        """Whether this has been asked to stop."""
+        return self._stop.requested
 
     def stop(self) -> None:
-        self._stopping = True
-        self._stopped.set()
+        self._stop.stop()
 
     async def run_once(self) -> int:
         """Read every linked board and sync what moved, answering with how many cards that was.
@@ -315,18 +278,54 @@ class ProjectPoller:
 
         moved = 0
         for board in await self._boards():
-            # A board on the slow clock sits this pass out until its time comes; every other
-            # board goes on being read at the interval. See `UNVALIDATED_POLL_SECONDS`.
-            if self._clock() < self._read_again_at.get(_key(board), 0.0):
+            # A board on the slow clock, or held by its own rate limit, sits this pass out until
+            # its time comes. See `UNVALIDATED_POLL_SECONDS` and `_hold`.
+            if self._clock() < self._read_again_at.get(board_key(board), 0.0):
                 continue
-            moved += await self._poll(board)
+            try:
+                moved += await self._poll(board)
+            except GitHubRateLimitError:
+                # The App installation's limit, from moving a card: every board's, not this
+                # one's, so only the loop can wait it out.
+                raise
+            except ShannonError as error:
+                # One board's GitHub or Discord failure is that board's. Boards are read oldest
+                # first, so a board that keeps failing used to end every pass before the others
+                # were read. Anything else, such as the database, is every board's, and the loop
+                # says it once a pass.
+                self._say_a_board_failed(board, error)
+            else:
+                self._failed.discard(board_key(board))
         return moved
 
-    async def _poll(self, board: _Board) -> int:
+    def _say_a_board_failed(self, board: Board, error: ShannonError) -> None:
+        """Loud once per board, then DEBUG, for the reason `_unreadable` gives."""
+        key = board_key(board)
+        level = logging.WARNING if key not in self._failed else logging.DEBUG
+        self._failed.add(key)
+        logger.log(
+            level,
+            "could not finish reading board %s belonging to %r for %s, carrying on with the "
+            "other boards: %s",
+            board.project_number,
+            board.board_owner,
+            board.snapshot.full_name,
+            error.message,
+        )
+
+    async def _poll(self, board: Board) -> int:
         """One board: read it, and sync the cards that have moved since the last read."""
-        key = _key(board)
+        key = board_key(board)
+        # Before the read, so a big board stays on the slow clock when its read fails part-way:
+        # the pages before the failure were paid for in full. Only a board a read has shown to be
+        # big, not one that has never been read whole. A read that comes back sets it again.
+        if key in self._expensive:
+            self._read_again_at[key] = self._clock() + UNVALIDATED_POLL_SECONDS
         try:
             listed = await self._projects.list_board_items(board.board_owner, board.project_number)
+        except GitHubRateLimitError as limit:
+            self._hold(board, limit)
+            return 0
         except UNREADABLE as unreadable:
             # Named rather than left to the loop's `logger.exception`, which answers a
             # misconfiguration with a traceback on every pass, every couple of seconds. Both
@@ -387,12 +386,14 @@ class ProjectPoller:
         # Status; every card with no column is the field itself gone, which is a shape nothing
         # below may believe. Only the board sees the difference.
         readable = any(_fits(item.column) for item in active)
+        if readable:
+            self._blank.discard(key)
 
-        # Read HERE, beside the board, and deliberately not with the one below. `_move_tracked`
-        # acts on a card having MOVED: it compares this listing against the column it last saw,
-        # and that comparison is only sound if both halves were taken at the same moment.
+        # Read HERE, beside the board, and before the drafts on purpose. `_move_tracked` acts on a
+        # card having MOVED: it compares this listing against the column it last saw, and that
+        # comparison is only sound if both halves were taken at the same moment.
         #
-        # They were not. This used to be one read, taken after the drafts - and mirroring drafts
+        # They once were not. This read used to be taken after the drafts - and mirroring drafts
         # is Discord round trips, so seconds. A `/status` landing in that window wrote the card,
         # the row and `project_column`, and then the poll compared its own STALE listing against
         # that FRESH memory, read the difference as somebody dragging the card back, and wrote the
@@ -405,7 +406,11 @@ class ProjectPoller:
         # Issue #198, and here on purpose: after `seen`, so the window the comment above guards is
         # as narrow as it was, and before the drafts, so a card coming back says so before the
         # line saying what changed while it was away. Answers the cards whose sync must wait.
-        owed = await self._settle_what_became_of(board, items)
+        settled = await self._fates.settle(board, items)
+        owed = settled.owed
+        if settled.limited is not None:
+            # After `_note_what_a_recheck_costs` on purpose, so this pass does not undo the hold.
+            self._hold(board, settled.limited)
 
         # Archived ones included, for the hand-over alone: a card converted to an issue is a
         # conversion wherever it sits, and its draft thread is owed the hand-over either way.
@@ -414,12 +419,10 @@ class ProjectPoller:
             board, [i for i in active if i.is_draft and i.item_id not in owed]
         )
 
-        # Read again, and after the drafts on purpose: a draft mirrored this pass has a row only
-        # now, and the hand-over is the thing that needs to see it. The two reads answer different
-        # questions - `seen` is a snapshot to compare against, this is the current map - and one
-        # read cannot be both without being wrong for one of them.
-        state = await self._board_state(board.repository_id)
-        await self._hand_over_converted(wrapped, state)
+        # `seen` serves the hand-over too. After `once_each` a wrapped card id is never a draft, so
+        # nothing this pass writes reaches the ticket rows the hand-over looks up. Only a write
+        # from outside the pass can, and the guard on the pointer is what sees that.
+        await self._hand_over_converted(wrapped, seen)
         moved += await self._move_tracked(
             board, [i for i in wrapped if not i.archived], readable, seen
         )
@@ -428,330 +431,7 @@ class ProjectPoller:
             logger.info("mirrored %s of %s cards that had moved", moved, len(active))
         return moved
 
-    async def _settle_what_became_of(self, board: _Board, items: Sequence[BoardItem]) -> set[int]:
-        """Follow every mirrored draft card to wherever the board has put it. Issue #198.
-
-        An archived card shuts its thread, a card put back opens it again, and a deleted card ends
-        it the way a conversion does - and none of the three is an event, so they are read off the
-        board like everything else here.
-
-        A card on this read answers for itself, and needs no proof of which board it is on: a card
-        id is GitHub's, unique across every board there is. A card missing from the read proves
-        nothing at all - a read past its page cap, a page GitHub garbled and cursor paging over a
-        card being dragged all leave one out without saying so - so those are asked about on their
-        own, one at a time, and only this board's. See `_ask_about_a_missing_card`.
-
-        Answers the cards whose sync has to wait this pass: one coming back whose thread Discord
-        would not reopen yet. Synced anyway, the sync would write `open` over `archived`, and the
-        reopen would never be tried again over a card that is plainly back.
-        """
-        rows = await self._ticket_threads(board.repository_id)
-        if not self._still_in(board.guild_id):
-            # Out of the server, or not connected to it yet. Discord refuses the bot then exactly
-            # as it refuses a missing permission, and that refusal would be written off for good
-            # - so nothing is tried until it is back, and a card coming back is held out of its
-            # sync meanwhile, which would otherwise write `open` over the reopen still owed.
-            return {row.card_id for row in rows if row.archived}
-
-        listed = {item.item_id: item for item in items}
-        owed: set[int] = set()
-        missing: list[TicketThread] = []
-        for row in rows:
-            card = listed.get(row.card_id)
-            if card is None:
-                if _on_this_board(board, row):
-                    missing.append(row)
-                continue
-            # On the read, so whatever a question about it alone suspected is answered.
-            self._asked.pop(row.tracked_item_id, None)
-            self._gone_once.discard(row.tracked_item_id)
-            try:
-                await self._keep_its_page(board, row, card)
-                if not await self._follow(row, card):
-                    owed.add(row.card_id)
-            except Exception:
-                # One card's surprise is that card's, as in `_mirror_drafts`, and held back from
-                # its sync as well: whatever went wrong may have left its row half way.
-                logger.exception(
-                    "could not follow card %s to where the board has put it", row.card_id
-                )
-                owed.add(row.card_id)
-        await self._ask_about_a_missing_card(board, missing)
-        return owed
-
-    async def _follow(self, row: TicketThread, card: BoardItem) -> bool:
-        """Do to a card's thread what the board has done to the card.
-
-        Answers whether that is settled: false where Discord could not shut or reopen the thread
-        this pass and nothing was written, so the caller brings the card round again - and holds a
-        card coming back out of its sync meanwhile, see `_settle_what_became_of`.
-        """
-        fate = _fate_of(card, archived=row.archived)
-        if fate is _Fate.ARCHIVED:
-            return await self._archive(row)
-        if fate is _Fate.RESTORED:
-            return await self._restore(row)
-        return True
-
-    def _still_in(self, guild_id: int) -> bool:
-        """Whether the bot is in a server now. Not connected counts as no: waiting suits both."""
-        try:
-            return self._threads.is_in(guild_id)
-        except DiscordGatewayError:
-            return False
-
-    async def _archive(self, row: TicketThread) -> bool:
-        """Shut a thread whose card was archived, and say so. Issue #198.
-
-        Discord first and the row second, the opposite of a hand-over, because here the row is
-        the retry. A shut Discord could not make for a moment writes nothing, so the next pass
-        finds the card archived and the row open and asks again; written first, the row would
-        say archived over a thread nobody shut, and nothing would ever look again. A shut Discord
-        refuses outright is written off instead - asked every couple of seconds it would refuse
-        every time - and said without a word about the lock it did not get.
-        """
-        shut = await self._try_to_shut(row.thread_id, shut=True)
-        if shut is _Shut.LATER:
-            return False
-        if shut is _Shut.GONE:
-            # Somebody deleted the thread. Nothing to shut or tell, and pointing at it would leave
-            # the card with no thread when it comes back; let go, it comes back to a new one.
-            await self._record(row, CardState.ARCHIVED, forget=True)
-            return True
-        done = shut is _Shut.DONE
-        await self._record(row, CardState.ARCHIVED, locked=True if done else None)
-        logger.info("card %s was archived, so thread %s was shut", row.card_id, row.thread_id)
-        await self._say_and_shut_again(
-            row.thread_id,
-            format_card_archived(shut=done),
-            shut=done,
-            failing=f"tell thread {row.thread_id} its card was archived",
-            wanted=row.tracking.wants(TrackedEvent.STATE),
-        )
-        return True
-
-    async def _restore(self, row: TicketThread) -> bool:
-        """Reopen a thread whose card came back to the board, and say so. Issue #198.
-
-        On the card's presence and the row's say-so, never on its timestamp: whether GitHub
-        stamps a card it unarchives is not something this may assume, and a card nobody edited
-        while it was away is no less back. Anything that did change is said by the ordinary line
-        `_mirror_drafts` posts next, against the fields recorded before the card was archived -
-        which is why an archived card is never synced.
-
-        Discord first and the row second, as `_archive` explains. Answers whether the card's
-        sync may go ahead: not while a reopen Discord could not make for a moment is still owed,
-        because the sync writes `open` and would take the only record that it is.
-        """
-        reopened = await self._try_to_shut(row.thread_id, shut=False)
-        if reopened is _Shut.LATER:
-            return False
-        if reopened is _Shut.GONE:
-            # Let go of, so `_mirror_drafts` builds the card a new thread on this same pass.
-            await self._record(row, CardState.OPEN, forget=True)
-            return True
-        done = reopened is _Shut.DONE
-        await self._record(row, CardState.OPEN, locked=False if done else None)
-        if not done:
-            logger.warning(
-                "card %s is back on the board and thread %s stays shut over it: the bot needs "
-                "Manage Threads to reopen it, or somebody can unlock it by hand",
-                row.card_id,
-                row.thread_id,
-            )
-        await self._say_and_shut_again(
-            row.thread_id,
-            format_card_restored(reopened=done),
-            shut=False,
-            failing=f"tell thread {row.thread_id} its card is back on the board",
-            wanted=row.tracking.wants(TrackedEvent.STATE),
-        )
-        return True
-
-    async def _gone(self, row: TicketThread) -> None:
-        """A card GitHub says it does not have, believed the second time it says so. Issue #198.
-
-        Twice, on two passes, because what follows cannot be undone - the thread is let go of and
-        nothing will point at it again - while one 404 can be a board whose access changed between
-        the read and this question, which the next pass then finds unreadable and asks nothing.
-        """
-        if row.tracked_item_id not in self._gone_once:
-            self._gone_once.add(row.tracked_item_id)
-            logger.info(
-                "card %s is not on its board any more; asking once more before letting thread "
-                "%s go",
-                row.card_id,
-                row.thread_id,
-            )
-            return
-        self._gone_once.discard(row.tracked_item_id)
-        await self._retire(row)
-
-    async def _retire(self, row: TicketThread) -> None:
-        """End a deleted card's thread the way a converted card's is ended. Issue #198.
-
-        Let go of first and said second, exactly as the hand-over does and for its reason: a card
-        deleted cannot come back, so the pointer is what stops this repeating, and a Discord
-        refusal after it costs the line rather than a thread told it is finished on every pass.
-        """
-        await self._record(row, CardState.DELETED, forget=True)
-        logger.info(
-            "card %s was deleted from the board, so thread %s was let go of",
-            row.card_id,
-            row.thread_id,
-        )
-        shut = await self._shut_before_saying(
-            row.thread_id, before=f"saying its card {row.card_id} was deleted"
-        )
-        await self._say_and_shut_again(
-            row.thread_id,
-            format_card_deleted(shut=shut),
-            shut=shut,
-            failing=f"tell thread {row.thread_id} its card was deleted",
-            wanted=row.tracking.wants(TrackedEvent.STATE),
-        )
-
-    async def _try_to_shut(self, thread_id: int, *, shut: bool) -> _Shut:
-        """Shut or reopen a thread, answering what Discord made of it.
-
-        Four answers rather than a bool, because the callers do four different things: a thread
-        that is gone is let go of, a refusal that will never change is written off, and anything
-        else is tried again next pass.
-        """
-        try:
-            await self._threads.set_shut(thread_id=thread_id, shut=shut)
-        except ThreadNotFoundError:
-            return _Shut.GONE
-        except DiscordGatewayError as refusal:
-            logger.warning(
-                "could not %s thread %s: %s", "shut" if shut else "reopen", thread_id, refusal
-            )
-            return _Shut.REFUSED if isinstance(refusal, PermanentError) else _Shut.LATER
-        return _Shut.DONE
-
-    async def _record(
-        self,
-        row: TicketThread,
-        state: CardState,
-        *,
-        locked: bool | None = None,
-        forget: bool = False,
-    ) -> None:
-        """Write where a card stands, and what became of its thread, in one transaction.
-
-        The state first, because letting go of the pointer nulls the column every write here is
-        guarded on. `locked` is only ever what Discord has just done, never what was asked for -
-        None where it refused, which leaves the row saying nothing about a lock it never got.
-        """
-        async with self._sessionmaker() as session, session.begin():
-            await TrackedItemStore(session).remember_card_state(
-                row.tracked_item_id, thread_id=row.thread_id, state=state
-            )
-            pointers = ThreadPointerStore(session)
-            if forget:
-                await pointers.forget_thread(row.tracked_item_id, dead_thread_id=row.thread_id)
-            elif locked is not None:
-                await pointers.note_the_lock(
-                    row.tracked_item_id, thread_id=row.thread_id, locked=locked
-                )
-
-    async def _keep_its_page(self, board: _Board, row: TicketThread, card: BoardItem) -> None:
-        """Keep a listed draft's board page current. Issue #198.
-
-        The page is how a missing card is told to be this board's, and it names the board's
-        owner: a row written before that account was renamed names an owner the board no longer
-        has, so a card of its that later went missing would never be asked about. A card on the
-        read proves its page. Written only where it differs and is this board's page at all, so
-        a board nobody renamed costs a comparison and nothing else.
-        """
-        if card.html_url == row.board_url or not is_board_page(
-            card.html_url, owner=board.board_owner, number=board.project_number
-        ):
-            return
-        async with self._sessionmaker() as session, session.begin():
-            await TrackedItemStore(session).remember_board_page(
-                row.tracked_item_id, page=card.html_url
-            )
-
-    async def _ask_about_a_missing_card(
-        self, board: _Board, missing: Sequence[TicketThread]
-    ) -> None:
-        """Ask GitHub about one card the read left out, at most, and follow what it answers.
-
-        One at a time and spaced, because each question is a request against the linker's budget
-        where an unchanged listing costs none, and a board polled every couple of seconds would
-        otherwise spend it on cards merely out of the read's reach. See the three waits at the top
-        of this module.
-
-        Which card first: one GitHub already answered "no such card" for once, so a deletion is
-        confirmed rather than left half believed; then cards whose row says open, because one of
-        those missing is the news; then archived ones, asked about only so one deleted out of the
-        archive is noticed. Within each, the card asked about longest ago.
-
-        A deletion needs two answers, see `_gone`. Anything else GitHub says is followed at once,
-        and anything it cannot say this time is left for the wait to bring back round - except a
-        rate limit, which ends the pass as it does for the listing.
-        """
-        key = (board.board_owner.casefold(), board.project_number)
-        now = self._clock()
-        last = self._card_read_at.get(key)
-        if last is not None and now - last < CARD_READ_SPACING_SECONDS:
-            return
-        due = [row for row in missing if self._due(row, now)]
-        if not due:
-            return
-        row = min(
-            due,
-            key=lambda one: (
-                one.tracked_item_id not in self._gone_once,
-                one.archived,
-                self._asked.get(one.tracked_item_id, -math.inf),
-            ),
-        )
-        # Recorded before the question, so one that fails waits its turn rather than being asked
-        # again on every pass.
-        self._card_read_at[key] = now
-        self._asked[row.tracked_item_id] = now
-        try:
-            card = await self._projects.read_card(
-                board.board_owner, board.project_number, row.card_id
-            )
-        except GitHubRateLimitError:
-            raise
-        except ShannonError as unanswered:
-            # Never a deletion: only the card's own 404 is, and `read_card` keeps everything else
-            # out of None. Asked again once its wait comes round.
-            logger.warning(
-                "could not ask GitHub about card %s, which board %s belonging to %r no longer "
-                "lists: %s",
-                row.card_id,
-                board.project_number,
-                board.board_owner,
-                unanswered,
-            )
-            return
-        try:
-            if card is None:
-                await self._gone(row)
-            else:
-                self._gone_once.discard(row.tracked_item_id)
-                if not await self._follow(row, card):
-                    # GitHub has said what became of the card and only Discord is behind, so it is
-                    # due again at the board's next question rather than after its wait.
-                    self._asked.pop(row.tracked_item_id, None)
-        except Exception:
-            logger.exception("could not follow card %s to where the board has put it", row.card_id)
-
-    def _due(self, row: TicketThread, now: float) -> bool:
-        """Whether a missing card's wait has run out. A first "no such card" has none: the
-        second answer is what is waited for, and the spacing per board already paces it."""
-        if row.tracked_item_id in self._gone_once:
-            return True
-        asked = self._asked.get(row.tracked_item_id)
-        wait = ARCHIVED_CARD_RECHECK_SECONDS if row.archived else MISSED_CARD_RECHECK_SECONDS
-        return asked is None or now - asked >= wait
-
-    async def _mirror_drafts(self, board: _Board, drafts: Sequence[BoardItem]) -> int:
+    async def _mirror_drafts(self, board: Board, drafts: Sequence[BoardItem]) -> int:
         """A draft card is its own item, so it gets a thread of its own.
 
         Decided on the card's timestamp, because the card is the thing: if GitHub says it has
@@ -815,7 +495,7 @@ class ProjectPoller:
         return mirrored
 
     async def _forget_the_mirror(
-        self, board: _Board, item: BoardItem, stored: datetime | None
+        self, board: Board, item: BoardItem, stored: datetime | None
     ) -> None:
         """Put the row back as it WAS, which is this caller's answer: the poller revisits a card
         whose timestamp has moved, so restoring the stored value is what re-arms it."""
@@ -828,7 +508,7 @@ class ProjectPoller:
 
     async def _move_tracked(
         self,
-        board: _Board,
+        board: Board,
         wrapped: Sequence[BoardItem],
         readable: bool,
         state: Mapping[tuple[ObjectType, int], BoardRow],
@@ -855,7 +535,7 @@ class ProjectPoller:
         moved = 0
         for item in wrapped:
             try:
-                moved += await self._move_one(item, state, readable)
+                moved += await self._move_one(board, item, state, readable)
             except GitHubRateLimitError:
                 # The one failure that is about the pass rather than about the card. Waiting is
                 # the only thing that helps and `run_forever` is where the waiting is done.
@@ -869,6 +549,7 @@ class ProjectPoller:
 
     async def _move_one(
         self,
+        board: Board,
         item: BoardItem,
         state: Mapping[tuple[ObjectType, int], BoardRow],
         readable: bool,
@@ -900,7 +581,8 @@ class ProjectPoller:
             # or refused to be forgotten where the board is unreadable - `_remember_column` says
             # which - and passed over, so a board gone blank costs no GitHub or Discord call per
             # card per poll.
-            await self._remember_column(tracked, column, readable)
+            if not await self._remember_column(tracked, column, readable):
+                self._say_the_board_is_blank(board)
             return 0
 
         wanted = status_from_column(column)
@@ -1055,7 +737,7 @@ class ProjectPoller:
         await self._remember_column(tracked, column, readable)
         return 1
 
-    async def _remember_column(self, tracked: BoardRow, column: str, readable: bool) -> None:
+    async def _remember_column(self, tracked: BoardRow, column: str, readable: bool) -> bool:
         """Record where the card was, storing the empty string for a card with no column at all.
 
         Null has to keep meaning one thing, and it already means never seen. Writing null for a
@@ -1076,17 +758,38 @@ class ProjectPoller:
         differs from it. That is untrue of the one move that goes back where it came from: the
         card returns to the column the stale memory names, reads as never having moved, and that
         move is dropped and never revisited.
+
+        Answers False when it refuses, so the caller can say so once for the whole board.
         """
         if column == "" and tracked.column and not readable:
-            logger.info(
+            # DEBUG, because the same card is refused every pass for as long as the field is
+            # gone. The board is named once, by `_say_the_board_is_blank`.
+            logger.debug(
                 "not forgetting that card %s was in %r: nothing on this board has a column, "
                 "which is what a Status field that cannot be read looks like",
                 tracked.tracked_item_id,
                 tracked.column,
             )
-            return
+            return False
         async with self._sessionmaker() as session, session.begin():
             await TrackedItemStore(session).remember_column(tracked.tracked_item_id, column)
+        return True
+
+    def _say_the_board_is_blank(self, board: Board) -> None:
+        """Once per board, on the first card it refuses. Only on a refusal: an empty board, or one
+        whose cards never had a Status, is not readable either, and nothing is wrong with it."""
+        key = board_key(board)
+        if key in self._blank:
+            return
+        self._blank.add(key)
+        logger.info(
+            "nothing on board %s belonging to %r for %s has a column, which is what a Status "
+            "field that cannot be read looks like; the columns its cards were last seen in are "
+            "kept until it reads again",
+            board.project_number,
+            board.board_owner,
+            board.snapshot.full_name,
+        )
 
     async def _hand_over_converted(
         self,
@@ -1118,9 +821,13 @@ class ProjectPoller:
                 continue
 
             async with self._sessionmaker() as session, session.begin():
-                await ThreadPointerStore(session).forget_thread(
+                let_go = await ThreadPointerStore(session).forget_thread(
                     ghost.tracked_item_id, dead_thread_id=ghost.thread_id
                 )
+            if not let_go:
+                # Let go of elsewhere since `state` was read, as a thread deleted on Discord is. It
+                # is no longer this card's thread, so it is not this pass's to shut or tell.
+                continue
             logger.info(
                 "card %s became %s, so its draft thread was handed over",
                 item.item_id,
@@ -1131,7 +838,7 @@ class ProjectPoller:
             )
 
     async def _say_what_moved(
-        self, board: _Board, item: BoardItem, thread_id: int | None, tracking: Tracking
+        self, board: Board, item: BoardItem, thread_id: int | None, tracking: Tracking
     ) -> None:
         """Say what changed on a card, in one line, and write down what a reader has now seen.
 
@@ -1222,51 +929,17 @@ class ProjectPoller:
         either: this runs before the cards that have moved are moved, so an exception here would
         cost every one of them for the whole pass.
         """
-        shut = await self._shut_before_saying(thread_id, before=f"handing it over to {html_url}")
-        await self._say_and_shut_again(
+        shut = await shut_before_saying(
+            self._threads, thread_id, before=f"handing it over to {html_url}"
+        )
+        await say_and_shut_again(
+            self._threads,
             thread_id,
             format_card_converted(html_url, shut=shut),
             shut=shut,
             failing=f"hand thread {thread_id} over to {html_url}",
             wanted=wanted,
         )
-
-    async def _shut_before_saying(self, thread_id: int, *, before: str) -> bool:
-        """Shut a thread about to be told it is finished, answering whether Discord did.
-
-        The first half of `_say_it_moved`'s order, shared with a deleted card's thread (issue
-        #198), which is finished the same way and says the same nothing about a lock it could not
-        take. `before` finishes the log line's sentence.
-        """
-        try:
-            await self._threads.set_shut(thread_id=thread_id, shut=True)
-        except DiscordGatewayError as refusal:
-            logger.warning("could not shut thread %s before %s: %s", thread_id, before, refusal)
-            return False
-        return True
-
-    async def _say_and_shut_again(
-        self, thread_id: int, panel: Panel, *, shut: bool, failing: str, wanted: bool
-    ) -> None:
-        """Post one line in a thread, and shut it again where it was shut: posting reopens it.
-
-        The second half of `_say_it_moved`'s order, one handler around both for the reason its
-        docstring gives, shared by every line the poller leaves in a thread it has just shut or
-        reopened. `failing` finishes the sentence "could not ..." for the log.
-
-        `wanted` is whether the thread asked for lines like this one, issue #163. Every caller
-        has shut or reopened the thread before asking, and that stands either way: only the line
-        is left out, and the second shut with it, since all that shut undoes is the post.
-        """
-        if not wanted:
-            logger.info("thread %s has state off, so this did not %s", thread_id, failing)
-            return
-        try:
-            await self._threads.post(thread_id=thread_id, panel=panel)
-            if shut:
-                await self._threads.set_shut(thread_id=thread_id, shut=True)
-        except DiscordGatewayError as refusal:
-            logger.warning("could not %s: %s", failing, refusal)
 
     async def _remember_cards(
         self, wrapped: Sequence[BoardItem], state: Mapping[tuple[ObjectType, int], BoardRow]
@@ -1301,10 +974,6 @@ class ProjectPoller:
         async with self._sessionmaker() as session:
             return await TrackedItemStore(session).board_state(repository_id=repository_id)
 
-    async def _ticket_threads(self, repository_id: int) -> list[TicketThread]:
-        async with self._sessionmaker() as session:
-            return await TrackedItemStore(session).ticket_threads(repository_id=repository_id)
-
     async def run_forever(self) -> None:
         """Read the board until asked to stop.
 
@@ -1312,7 +981,7 @@ class ProjectPoller:
         delivery worker does the same: a board that cannot be read this minute is usually
         readable the next, and a poller that dies takes the feature with it until a restart.
         """
-        while not self._stopping:
+        while not self._stop.requested:
             wait = self._interval
             try:
                 # A board too big to check cheaply is held back inside the pass, on a clock of
@@ -1321,36 +990,68 @@ class ProjectPoller:
             except asyncio.CancelledError:
                 raise
             except GitHubRateLimitError as limit:
-                # GitHub answers a spent limit with the moment the window reopens, and reading
-                # the board again inside that window cannot succeed. On the interval alone this
-                # is a board read every couple of seconds for as long as the limit lasts, which is
-                # worse than wasted: GitHub lengthens a secondary limit for requests made during
-                # one.
+                # A card moved through the App installation, whose limit is not one board's: a
+                # board's own reads are held per board, see `_hold`. GitHub answers a spent limit
+                # with the moment the window reopens, and asking again inside it cannot succeed.
+                # On the interval alone that is a request every couple of seconds for as long as
+                # the limit lasts, which is worse than wasted: GitHub lengthens a secondary limit
+                # for requests made during one.
                 # The longer of the two, so a header asking for no wait cannot talk the poller
                 # out of its own interval.
                 wait = max(wait, min(limit.retry_after or 0, RATE_LIMIT_CEILING))
                 logger.warning(
-                    "GitHub's rate limit is spent, waiting %ss before reading the board again",
+                    "GitHub's rate limit is spent, waiting %ss before reading any board again",
                     int(wait),
                 )
             except Exception:
                 logger.exception("could not read the project board, carrying on")
-            await self._wait(wait)
+            # Woken at once by a stop: a rate-limit wait (up to an hour) is far longer than the
+            # shutdown grace allows.
+            await self._stop.sleep(wait)
 
-    def _note_what_a_recheck_costs(self, board: _Board) -> None:
+    def _hold(self, board: Board, limit: GitHubRateLimitError) -> None:
+        """Hold one board until the rate limit its own read hit is over.
+
+        A board is read under its linker's grant (issues #170 and #201), so the budget it spent
+        is that person's, and the other boards are read with other people's. Waited out by the
+        whole loop, as it was when every board shared one token, one person's spent budget
+        stopped every board in every server for up to an hour.
+
+        Several boards linked by one person are each held only once they hit the limit
+        themselves. The poller cannot see whose grant stands behind a board, so that costs at
+        most one failed read per board per window.
+
+        Said once per hold, and a hold is a window long, so it needs no once-then-DEBUG memory.
+        """
+        key = board_key(board)
+        # The longer of the two, so a header asking for no wait cannot talk the poller out of its
+        # interval, and a short limit cannot cut a big board's slow wait short.
+        wait = max(self._interval, min(limit.retry_after or 0, RATE_LIMIT_CEILING))
+        self._read_again_at[key] = max(self._read_again_at.get(key, 0.0), self._clock() + wait)
+        logger.warning(
+            "GitHub's rate limit is spent for board %s belonging to %r for %s, read with its "
+            "linker's authorisation; not reading that board again for %ss. Other boards carry on",
+            board.project_number,
+            board.board_owner,
+            board.snapshot.full_name,
+            int(wait),
+        )
+
+    def _note_what_a_recheck_costs(self, board: Board) -> None:
         """Record whether this board can be read again for a conditional request.
 
         Said once per board rather than once per pass: at the fast interval a line per pass is
         eighteen hundred an hour, and the thing worth knowing - that this board polls on a slower
         clock than the rest - does not change between passes.
         """
-        key = (board.board_owner, board.project_number)
-        if self._projects.can_recheck_cheaply(*key):
+        key = board_key(board)
+        # The owner as it was typed, not `key`'s: the adapter keeps its validators under that.
+        if self._projects.can_recheck_cheaply(board.board_owner, board.project_number):
             self._expensive.discard(key)
-            self._read_again_at.pop(_key(board), None)
+            self._read_again_at.pop(key, None)
             return
 
-        self._read_again_at[_key(board)] = self._clock() + UNVALIDATED_POLL_SECONDS
+        self._read_again_at[key] = self._clock() + UNVALIDATED_POLL_SECONDS
         if key not in self._expensive:
             self._expensive.add(key)
             logger.info(
@@ -1362,16 +1063,7 @@ class ProjectPoller:
                 self._interval,
             )
 
-    async def _wait(self, seconds: float) -> None:
-        """Sleep, or wake at once if a stop arrives.
-
-        Waiting on the sleep alone would leave a shutdown sitting out the whole wait, and a
-        rate-limit wait (up to an hour) is far longer than the grace period allows.
-        """
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(self._stopped.wait(), timeout=seconds)
-
-    async def _boards(self) -> Sequence[_Board]:
+    async def _boards(self) -> Sequence[Board]:
         """Every board to read this pass, newest state of the database each time.
 
         A board is one a repository has linked, and nothing else. There used to be a second arm,
@@ -1392,7 +1084,7 @@ class ProjectPoller:
         async with self._sessionmaker() as session:
             linked = await RepositoryStore(session).with_boards()
             return [
-                _Board.of(row, number)
+                Board.of(row, number)
                 for row in linked
                 # Narrowed per row rather than trusted from the WHERE clause, which filters in SQL
                 # and tells the type checker nothing.
@@ -1405,7 +1097,7 @@ class ProjectPoller:
                 repository_id=repository_id, object_type=ObjectType.TICKET
             )
 
-    def _snapshot(self, board: _Board, item: BoardItem) -> TicketSnapshot:
+    def _snapshot(self, board: Board, item: BoardItem) -> TicketSnapshot:
         """The card as the sync path sees it. `polled` is this caller's name for why it looked."""
         return snapshot_of(
             item,
@@ -1532,89 +1224,3 @@ def _has_moved(item: BoardItem, stored: datetime | None, thread_id: int | None) 
     if thread_id is None or item.updated_at is None or stored is None:
         return True
     return as_utc(item.updated_at) > as_utc(stored)
-
-
-class _Fate(StrEnum):
-    """What the board has done to a mirrored draft card since its row was last written."""
-
-    ARCHIVED = "archived"
-    RESTORED = "restored"
-
-
-class _Shut(StrEnum):
-    """What Discord made of a request to shut or reopen a thread. See `_try_to_shut`."""
-
-    DONE = "done"
-    GONE = "gone"
-    REFUSED = "refused"
-    LATER = "later"
-
-
-def _fate_of(card: BoardItem, *, archived: bool) -> _Fate | None:
-    """What has become of a card whose row says `archived`, or None where nothing has.
-
-    A card that is no longer a draft is nobody's business here: it was converted, and the
-    hand-over is what follows that, archived or not.
-    """
-    if not card.is_draft or card.archived is archived:
-        return None
-    return _Fate.ARCHIVED if card.archived else _Fate.RESTORED
-
-
-def _on_this_board(board: _Board, row: TicketThread) -> bool:
-    """Whether a ticket row belongs to the board this pass read, owner and number both.
-
-    Only asked of a card the read left out. A relink leaves the old board's rows behind, and
-    asked about on the new board every one of their cards answers that GitHub has no such card
-    - which would be read as deleted. The page names the board's number as well as its owner, so
-    it is the whole answer. See `domain.board.is_board_page`.
-    """
-    return is_board_page(row.board_url, owner=board.board_owner, number=board.project_number)
-
-
-def _key(board: _Board) -> tuple[str, int]:
-    """One board, the way the poller's memory files it: owner casefolded, because GitHub logins
-    are case-insensitive and a relink that types the owner differently is still the same board."""
-    return (board.board_owner.casefold(), board.project_number)
-
-
-@dataclass(frozen=True, slots=True)
-class _Board:
-    """The registered repository and the board read against it, as plain values.
-
-    Two owners, kept apart on purpose. `board_owner` addresses the board; the snapshot's owner
-    names the repository every mirrored card is filed under. They are the same account often
-    enough to invite one field, and the cost of that was not a misleading log line: the sync
-    handed each snapshot's full name to `follow_rename`, which wrote it to the `repositories`
-    row. One poll renamed the registered repository to the board owner's, and `of` scraped the
-    fallback owner back out of that row, so every later poll read the wrong board. The sync no
-    longer follows a ticket's repository at all - this snapshot is a copy of the row, not
-    GitHub's word - and the two stay apart regardless.
-    """
-
-    repository_id: int
-    project_number: int
-    board_owner: str
-    snapshot: RepositorySnapshot
-    # The server the repository is registered to, which a thread's shut is asked against before it
-    # is attempted. Issue #198.
-    guild_id: int
-
-    @classmethod
-    def of(cls, repository: Repository, project_number: int) -> _Board:
-        """The board a repository has linked, addressed the one way `domain.board` writes down."""
-        owner, _, name = repository.repo_name.partition("/")
-        return cls(
-            repository_id=repository.id,
-            project_number=project_number,
-            board_owner=owner_of_board(
-                project_owner=repository.project_owner, repo_name=repository.repo_name
-            ),
-            snapshot=RepositorySnapshot(
-                github_repo_id=repository.github_repo_id,
-                owner=owner,
-                name=name,
-                html_url=repository.repo_url,
-            ),
-            guild_id=repository.discord_guild_id,
-        )

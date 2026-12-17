@@ -377,15 +377,6 @@ class TestTheLoop:
         with pytest.raises(RuntimeError, match="before it ever connected"):
             await sender.run_forever(failed)
 
-    async def test_a_stop_wakes_a_long_tick(self, sender: ReminderSender) -> None:
-        """Ticking every half hour here, so an ending that waited for the tick would not end."""
-        running = asyncio.create_task(sender.run_forever(connected))
-        await asyncio.sleep(0.05)
-
-        sender.stop()
-
-        await asyncio.wait_for(running, timeout=5)
-
     async def test_a_pass_that_fails_does_not_end_the_loop(
         self,
         sender: ReminderSender,

@@ -40,15 +40,16 @@ from shannon.services.boards import (
     BoardUnreadableError,
 )
 from shannon.services.linking import InvalidGitHubTeamError, NoTeamsHereError
+from shannon.services.locating import NotAnItemThreadError
 from shannon.services.reminders.book import TooManyRemindersError
-from shannon.services.sync.manual import SyncFailedError
+from shannon.services.sync.items import SyncFailedError
 from shannon.services.sync.one_at_a_time import ItemBusyError
 from shannon.services.transcripts.log import (
     AlreadyLoggingError,
     CannotLogError,
     NotLoggingError,
 )
-from shannon.services.workflow import ItemMovedError, NotAnItemThreadError, WorkflowRefusedError
+from shannon.services.workflow import ItemMovedError, WorkflowRefusedError
 
 # What the person who ran the command is told, by error type. Ordered most specific first,
 # because the first match wins and several of these share a base class.

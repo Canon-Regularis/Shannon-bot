@@ -22,9 +22,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from shannon.db.models import Repository, TrackedItem
-from shannon.discord_bot.errors import DiscordGatewayError
+from shannon.discord_bot.errors import DiscordGatewayError, DiscordPermissionError
 from shannon.discord_bot.formatting import format_commit, format_commits_left, format_force_push
 from shannon.discord_bot.panels import Panel
+from shannon.domain.errors import PermanentError
 from shannon.domain.models import Actor, CommitRange, CommitRef, CommitStats
 from shannon.domain.tracking import TrackedEvent
 from shannon.github.webhooks.pull_request import parse_pull_request_event
@@ -665,3 +666,33 @@ class TestTheQueueItNowGoesThrough:
         assert github.compare_calls == [
             (f"{payloads.OWNER}/{payloads.REPO}".lower(), payloads.BEFORE_PUSH, payloads.AFTER_PUSH)
         ]
+
+
+class TestBeingOutOfTheServer:
+    async def test_a_push_refused_while_the_bot_was_out_is_said_on_its_retry(
+        self, registered: Repository, db_sessionmaker
+    ) -> None:
+        """An admin removes the bot and puts it back, and a push lands in the window.
+
+        Discord answers for a thread it can no longer see as it does for a missing permission,
+        which is permanent and dropped on its first attempt. The same commits are never pushed
+        twice, so the work would go unsaid unless the refusal is told apart from an absence.
+        """
+        threads = FakeThreadGateway()
+        commits = [ref("1" * 40)]
+        handle = handler_for(db_sessionmaker, threads, stocked(ahead(*commits), *commits))
+        await handle("opened", payloads.pull_request_event("opened"), 900_001)
+        await asking_for_commit_lines(db_sessionmaker)
+        push = payloads.push_event()
+        threads.removed_from.add(registered.discord_guild_id)
+        threads.post_error = DiscordPermissionError("Missing Access")
+
+        with pytest.raises(DiscordGatewayError) as refused:
+            await handle("synchronize", push, 900_002)
+        assert not isinstance(refused.value, PermanentError), "a few minutes out lost it for good"
+
+        threads.removed_from.clear()
+        threads.post_error = None
+        await handle("synchronize", push, 900_002)
+
+        assert len(said(threads)) == 1, "the claim was never given back"

@@ -1,7 +1,7 @@
 """Announcing what landed on a pull request when somebody pushes.
 
-The only announcer that reads GitHub, and so the only one that can fail for a reason outside
-this process. It makes up to eleven calls and runs last in the chain for that reason.
+The announcer that reads GitHub the most: up to eleven calls on a push, each one a way to fail
+for a reason outside this process. It runs last in the chain for that reason.
 """
 
 from __future__ import annotations
@@ -12,7 +12,6 @@ from collections.abc import Callable
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.discord_bot.panels import Panel
-from shannon.discord_bot.threads import PostsToThread
 from shannon.domain.json import JsonObject
 from shannon.domain.models import (
     Actor,
@@ -25,7 +24,7 @@ from shannon.domain.models import (
 from shannon.domain.tracking import TrackedEvent
 from shannon.github import mapping
 from shannon.github.client import ReadsCommits
-from shannon.services.sync.announcements import Arrival, ClaimedLine
+from shannon.services.sync.announcements import Arrival, ClaimedLine, PostsAndKnowsItsServers
 from shannon.services.sync.shutting import KeepsThreadsShut
 
 logger = logging.getLogger(__name__)
@@ -65,7 +64,7 @@ class CommitLine:
     def __init__(
         self,
         sessionmaker: async_sessionmaker[AsyncSession],
-        threads: PostsToThread,
+        threads: PostsAndKnowsItsServers,
         github: ReadsCommits,
         *,
         render: Renderer,
@@ -125,6 +124,7 @@ class CommitLine:
             await self._line.say_once(
                 tracked_item_id=arrival.tracked_item_id,
                 thread_id=arrival.thread_id,
+                guild_id=arrival.guild_id,
                 note_key=f"force-push:{arrival.arrived}",
                 panel=self._rewritten(pushed),
             )
@@ -141,8 +141,9 @@ class CommitLine:
         theirs = [
             commit for commit in compared.commits if _is_the_pushers_own_work(commit, pushed_by)
         ]
-        # The newest, not the first: a compare returns oldest first, and a long branch catching
-        # up puts other people's older commits at the front of the range.
+        # The newest, not the first. A compare lists at most the newest 250 commits, oldest first,
+        # so the end of the list is the head. A long branch catching up puts other people's older
+        # commits at the front.
         wanted = theirs[-COMMITS_PER_PUSH:]
 
         said = 0
@@ -176,6 +177,7 @@ class CommitLine:
         await self._line.say_once(
             tracked_item_id=arrival.tracked_item_id,
             thread_id=arrival.thread_id,
+            guild_id=arrival.guild_id,
             note_key=commit.note_key,
             panel=self._render(commit),
         )
@@ -189,7 +191,7 @@ class CommitLine:
         Counted from what was kept rather than from GitHub's total: pulling main in brings
         dozens of other people's commits that were never going to be announced. The unlisted
         rows are added back, because a compare stops at 250 commits while `total_commits` keeps
-        counting.
+        counting. The rows GitHub leaves out are the oldest, so the footnote's "earlier" is true.
         """
         unlisted = max(compared.total - len(compared.commits), 0)
         left = kept - said + unlisted
@@ -200,18 +202,23 @@ class CommitLine:
         await self._line.say_once(
             tracked_item_id=arrival.tracked_item_id,
             thread_id=arrival.thread_id,
+            guild_id=arrival.guild_id,
             note_key=f"commits-left:{arrival.arrived}",
             panel=self._left(left),
         )
 
 
 def _ends(payload: JsonObject) -> tuple[str, str] | None:
-    before = payload.get("before")
-    after = payload.get("after")
-    for end in (before, after):
-        if not isinstance(end, str) or not end or end == _NOTHING:
-            return None
-    return before, after  # type: ignore[return-value]
+    before, after = payload.get("before"), payload.get("after")
+    if (
+        isinstance(before, str)
+        and isinstance(after, str)
+        and before
+        and after
+        and _NOTHING not in (before, after)
+    ):
+        return before, after
+    return None
 
 
 def _is_the_pushers_own_work(commit: CommitRef, pushed_by: Actor | None) -> bool:

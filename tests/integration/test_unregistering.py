@@ -12,6 +12,7 @@ mode that is easy to get wrong: GitHub answers a bad code with **200 and an erro
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -25,6 +26,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from shannon.api.routes import oauth
 from shannon.db.models import IdentityVerification, Repository, TrackedItem, VerifiedIdentity
 from shannon.db.stores.identities import IdentityVerificationStore, PendingLink
+from shannon.db.stores.repositories import RepositoryStore
+from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.domain.enums import ObjectType, VerificationPurpose
 from shannon.domain.errors import NotProvenError, NotRegisteredError, RepositoryMismatchError
 from shannon.services.board_credentials import BoardCredentials
@@ -41,6 +44,7 @@ from shannon.services.verification import (
 from tests.fakes.board_links import NoBoardLinks
 from tests.fakes.tiers import FakeTiers
 from tests.support.credentials import BOARD_KEY
+from tests.support.db import blocked_on_a_row
 from tests.support.round_trip import (
     BROWSER,
     DISCORD_APP,
@@ -61,6 +65,8 @@ NOW = datetime(2026, 9, 17, 12, 0, 0, tzinfo=UTC)
 # the shape check's: a state is held to that shape before any query since #201's fix was reviewed.
 NEVER_ISSUED = "n" * 43
 OLD = "o" * 43
+# Long enough for any loaded machine, short enough that a regression fails instead of hanging.
+SETTLES_WITHIN_SECONDS = 60.0
 
 
 class Clock:
@@ -141,8 +147,7 @@ async def verifying(
             BoardCredentials(sessionmaker, keys=BOARD_KEY),
             board_links=NoBoardLinks(),
             tiers=FakeTiers(),
-            client_id="Iv23liAbC",
-            client_secret=client_secret,
+            identity=OAuthClient(client_id="Iv23liAbC", client_secret=client_secret),
             oauth_url="https://github.com",
             public_base_url=public_base_url,
             http=http,
@@ -602,6 +607,59 @@ class TestUnbinding:
 
         db_session.expire_all()
         assert (await db_session.scalars(select(TrackedItem))).all() == []
+
+    async def test_a_sync_holding_an_item_is_waited_for_not_deadlocked(
+        self,
+        registered: Repository,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        db_session: AsyncSession,
+    ) -> None:
+        """Issue #273. An item sync holds its item's row, then waits on the repository row when the
+        delivery renames the repository. Deleting the repository row locked it first and reached
+        the items only as it cascaded, so each waited on the other and Postgres failed one. The
+        holder here stands in for the sync, as the holders in test_concurrent_sync.py do."""
+        item = TrackedItem(
+            repository_id=registered.id,
+            github_object_type=ObjectType.PR,
+            github_object_id=101,
+            github_object_number=1,
+            title="Item",
+            github_url="https://github.com/acme/widget/pull/1",
+            github_state="open",
+        )
+        db_session.add(item)
+        await db_session.commit()
+        item_id, repo_name = item.id, registered.repo_name
+        renamed = f"{repo_name}-renamed"
+        service = RepositoryUnregistrationService(db_sessionmaker, FakePermissions("admin"))
+
+        held = db_sessionmaker()
+        try:
+            await held.begin()
+            # What `ItemSyncService._resolve` takes first.
+            assert await TrackedItemStore(held).get_by_id(item_id, lock=True) is not None
+            unbinding = asyncio.create_task(
+                service.unregister(guild_id=GUILD, full_name=repo_name, login="octocat")
+            )
+            await blocked_on_a_row(db_sessionmaker, unbinding)
+            # What `_write` takes second, for a delivery that renamed the repository.
+            repositories = RepositoryStore(held)
+            repository = await repositories.get_by_guild(GUILD)
+            assert repository is not None
+            await asyncio.wait_for(
+                repositories.follow_rename(
+                    repository, repo_name=renamed, repo_url=f"https://github.com/{renamed}"
+                ),
+                SETTLES_WITHIN_SECONDS,
+            )
+            await held.commit()
+        finally:
+            await held.close()
+        outcome = await asyncio.wait_for(unbinding, SETTLES_WITHIN_SECONDS)
+
+        assert outcome.threads_orphaned == 1
+        db_session.expire_all()
+        assert await db_session.scalar(select(Repository)) is None
 
 
 class TestTheCallbackRoute:

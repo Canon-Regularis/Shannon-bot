@@ -22,10 +22,12 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.db.models import Repository, TrackedItem
 from shannon.db.stores.repositories import RepositoryStore
+from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.domain.enums import ObjectType
 from shannon.domain.errors import NotRegisteredError
 from shannon.github.errors import GitHubUnavailableError, NoStatusFieldError
@@ -34,15 +36,17 @@ from shannon.services.board_credentials import BoardCredentials
 from shannon.services.boards import (
     LIFETIME,
     BoardColumns,
+    BoardLink,
     BoardLinkingService,
     BoardMovedError,
     BoardNotAuthorisedError,
     BoardTakenError,
+    BoardUnlinked,
     BoardUnreadableError,
     OwnerBoards,
 )
 from tests.support import github_payloads as payloads
-from tests.support.credentials import BOARD_KEY
+from tests.support.credentials import BOARD_KEY, OTHER_BOARD_KEY
 from tests.support.db import blocked_on_a_row, register_repository
 
 pytestmark = pytest.mark.integration
@@ -56,6 +60,8 @@ STRANGER = 999
 # A second member who HAS authorised, for the tests about whose credential goes out: one
 # authorised member cannot tell "theirs" apart from "whichever was found".
 OTHER = 777
+# A row's `updated_at` set well before any test runs, so a write to it shows.
+LONG_AGO = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 class FakeProjects:
@@ -175,6 +181,34 @@ class WrittenWhileOpening(FakeProjects):
                 project_owner=self._owner,
                 linked_by=self._linked_by,
             )
+        return await super().get_board(owner, project_number, token=token)
+
+
+class RelinkedAndPolledWhileOpening(FakeProjects):
+    """A board that opens - and, while it is being opened, another link moves the repository to
+    board 77 and commits, and a poll of 77 then pairs an item with one of its cards."""
+
+    def __init__(
+        self, sessionmaker: async_sessionmaker[AsyncSession], *, item_id: int, card_id: int
+    ) -> None:
+        super().__init__(PROJECT)
+        self._sessionmaker = sessionmaker
+        self._item_id = item_id
+        self._card_id = card_id
+
+    async def get_board(
+        self, owner: str, project_number: int, *, token: str
+    ) -> ProjectListing | None:
+        async with self._sessionmaker() as session, session.begin():
+            repositories = RepositoryStore(session)
+            repository = await repositories.get_by_guild(1)
+            assert repository is not None
+            await TrackedItemStore(session).forget_the_board(repository.id)
+            await repositories.set_board(
+                repository, project_number=77, project_owner=None, linked_by=OTHER
+            )
+        async with self._sessionmaker() as session, session.begin():
+            await TrackedItemStore(session).remember_cards({self._item_id: self._card_id})
         return await super().get_board(owner, project_number, token=token)
 
 
@@ -601,9 +635,9 @@ class TestTheRepositoryMovingWhileTheBoardOpens:
         registered: Repository,
         db_session: AsyncSession,
     ) -> None:
-        """Asked after the UPDATE rather than before it, because only the UPDATE waits for a move
-        still in flight to commit. Asked before, the name would read as it was, and the link would
-        land on the moved row."""
+        """Asked of the row as the lock reads it, because only the lock waits for a move still in
+        flight to commit. Asked of the first read, the name would read as it was, and the link
+        would land on the moved row."""
         repository_id = registered.id
         projects = MovingWhileOpening(db_sessionmaker, to="someone-else/Shannon-bot", owner_id=8)
         linking = asyncio.create_task(
@@ -865,6 +899,176 @@ class TestUnlinking:
         unlinked = await service.unassign(guild_id=1)
 
         assert unlinked.forgot is None
+
+
+class TestAnUnlinkRacingALink:
+    """Issue #273. An unlink waits out a link still in flight, then clears what that link
+    committed. Whose grant goes, and what the reply names, must come from that same row. Read
+    before the wait, they named the board and the member the link had replaced: the wrong person
+    was sent to revoke on GitHub, lost a grant for nothing, and the new linker's grant stayed
+    behind for a board nothing mirrors."""
+
+    @pytest.fixture(autouse=True)
+    async def linked(
+        self,
+        authorised: None,
+        service: BoardLinkingService,
+        registered: Repository,
+        authorisations: BoardCredentials,
+    ) -> None:
+        await authorise(authorisations, guild_id=1, member=OTHER, token="gho_other")
+        await service.assign(guild_id=1, project_number=PROJECT, typed_owner="", acting=LINKER)
+
+    async def test_the_link_it_cleared_is_the_one_it_names(
+        self,
+        service: BoardLinkingService,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        authorisations: BoardCredentials,
+    ) -> None:
+        """OTHER's link has written the row and not yet committed, so the unlink waits on it."""
+        held = db_sessionmaker()
+        try:
+            await held.begin()
+            repositories = RepositoryStore(held)
+            repository = await repositories.get_by_guild(1)
+            assert repository is not None
+            await repositories.set_board(
+                repository, project_number=77, project_owner=None, linked_by=OTHER
+            )
+            unlinking = asyncio.create_task(service.unassign(guild_id=1))
+            await blocked_on_a_row(db_sessionmaker, unlinking)
+            await held.commit()
+        finally:
+            await held.close()
+        unlinked = await unlinking
+
+        assert (unlinked.replaced, unlinked.forgot) == (77, OTHER)
+        assert await authorisations.granted_to(guild_id=1, discord_user_id=OTHER) is None
+        assert await authorisations.granted_to(guild_id=1, discord_user_id=LINKER) is not None
+
+    async def test_a_link_that_holds_the_row_is_waited_for_not_deadlocked(
+        self,
+        service: BoardLinkingService,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        db_session: AsyncSession,
+        registered: Repository,
+        authorisations: BoardCredentials,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A link locks the old board's cards and then the row, and so must an unlink. Here
+        OTHER's link holds both and has not let go of the cards yet. The unlink waits on the
+        cards, holding nothing the link wants, so the link finishes and the unlink follows it."""
+        db_session.add(
+            TrackedItem(
+                repository_id=registered.id,
+                github_object_id=4242,
+                github_object_type=ObjectType.ISSUE,
+                github_object_number=7,
+                github_url="",
+                title="An issue on the old board",
+                project_item_id=999999,
+            )
+        )
+        await db_session.commit()
+        holding, let_go = asyncio.Event(), asyncio.Event()
+        mirroring = RepositoryStore.mirroring
+
+        # The taken check runs after the link has locked the row and before it forgets the cards.
+        async def paused(
+            self: RepositoryStore, *, project_number: int, owner: str
+        ) -> Sequence[Repository]:
+            holding.set()
+            await let_go.wait()
+            return await mirroring(self, project_number=project_number, owner=owner)
+
+        monkeypatch.setattr(RepositoryStore, "mirroring", paused)
+        linking = asyncio.create_task(
+            service.assign(guild_id=1, project_number=77, typed_owner="", acting=OTHER)
+        )
+        await holding.wait()
+        unlinking = asyncio.create_task(service.unassign(guild_id=1))
+        await blocked_on_a_row(db_sessionmaker, unlinking)
+        let_go.set()
+        link, unlinked = await asyncio.gather(linking, unlinking)
+
+        assert (link.number, link.replaced) == (77, PROJECT)
+        assert (unlinked.replaced, unlinked.forgot) == (77, OTHER)
+        assert await authorisations.granted_to(guild_id=1, discord_user_id=LINKER) is not None
+
+
+# Long enough for any loaded machine, short enough that a regression fails instead of hanging.
+SETTLES_WITHIN_SECONDS = 60.0
+
+
+class TestABoardChangeRacingASync:
+    """Issue #273. An item sync holds its item's row, and then waits on the repository row when
+    the delivery renames the repository. A link and an unlink take the same two rows, and took
+    them the other way round: the repository row first, then the old board's cards. Each then
+    waited on the other, and Postgres failed one of them on a deadlock. The holder here stands in
+    for the sync, as the holders in test_concurrent_sync.py do."""
+
+    @pytest.mark.parametrize("change", ["link", "unlink"])
+    async def test_a_sync_holding_a_card_is_waited_for_not_deadlocked(
+        self,
+        change: str,
+        service: BoardLinkingService,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        db_session: AsyncSession,
+        registered: Repository,
+    ) -> None:
+        registered.project_number = PROJECT
+        registered.project_linked_by = LINKER
+        carded = TrackedItem(
+            repository_id=registered.id,
+            github_object_id=4242,
+            github_object_type=ObjectType.ISSUE,
+            github_object_number=7,
+            github_url="",
+            title="An issue on the old board",
+            project_item_id=999999,
+        )
+        db_session.add(carded)
+        await db_session.commit()
+        item_id = carded.id
+        renamed = f"{payloads.OWNER}/renamed"
+
+        async def change_the_board() -> BoardLink | BoardUnlinked:
+            if change == "link":
+                return await service.assign(
+                    guild_id=1, project_number=77, typed_owner="", acting=LINKER
+                )
+            return await service.unassign(guild_id=1)
+
+        held = db_sessionmaker()
+        try:
+            await held.begin()
+            # What `ItemSyncService._resolve` takes first.
+            assert await TrackedItemStore(held).get_by_id(item_id, lock=True) is not None
+            changing = asyncio.create_task(change_the_board())
+            await blocked_on_a_row(db_sessionmaker, changing)
+            # What `_write` takes second, for a delivery that renamed the repository.
+            repositories = RepositoryStore(held)
+            repository = await repositories.get_by_guild(1)
+            assert repository is not None
+            await asyncio.wait_for(
+                repositories.follow_rename(
+                    repository,
+                    repo_name=renamed,
+                    repo_url=f"https://github.com/{renamed}",
+                    owner_id=payloads.OWNER_ID,
+                ),
+                SETTLES_WITHIN_SECONDS,
+            )
+            await held.commit()
+        finally:
+            await held.close()
+        changed = await asyncio.wait_for(changing, SETTLES_WITHIN_SECONDS)
+
+        assert changed.replaced == PROJECT
+        assert changed.repo_name == renamed
+        item = await db_session.get(TrackedItem, item_id, populate_existing=True)
+        assert item is not None
+        assert item.project_item_id is None
 
 
 class TestAServerWithNoRepository:
@@ -1221,6 +1425,76 @@ class TestRelinkingForgetsTheOldBoardsCards:
             await service.assign(guild_id=1, project_number=PROJECT, typed_owner="", acting=LINKER)
 
         assert (await self.stored(db_session, item_id)).project_item_id == 999999
+
+    async def test_a_board_linked_meanwhile_is_what_a_relink_replaces(
+        self,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        authorisations: BoardCredentials,
+        registered: Repository,
+        db_session: AsyncSession,
+    ) -> None:
+        """Issue #273. The row is read before GitHub is asked, and another link can commit in
+        between. Decided from that first read, a relink of the board the row USED to have looked
+        like a relink of the same board, and kept the cards a poll of the other board had paired
+        meanwhile."""
+        registered.project_number = PROJECT
+        registered.project_linked_by = LINKER
+        await db_session.commit()
+        item_id = await self.carded(db_session, registered)
+        projects = RelinkedAndPolledWhileOpening(db_sessionmaker, item_id=item_id, card_id=7777)
+
+        link = await linking_with(projects, db_sessionmaker, authorisations).assign(
+            guild_id=1, project_number=PROJECT, typed_owner="", acting=LINKER
+        )
+
+        assert (await self.stored(db_session, item_id)).project_item_id is None
+        assert link.replaced == 77
+
+    async def unpaired(
+        self, session: AsyncSession, registered: Repository, *, column: str | None
+    ) -> int:
+        item = TrackedItem(
+            repository_id=registered.id,
+            github_object_id=4343,
+            github_object_type=ObjectType.ISSUE,
+            github_object_number=8,
+            github_url="",
+            title="An issue no card wraps",
+            project_column=column,
+        )
+        session.add(item)
+        await session.commit()
+        await session.execute(
+            update(TrackedItem).where(TrackedItem.id == item.id).values(updated_at=LONG_AGO)
+        )
+        await session.commit()
+        return item.id
+
+    async def test_a_row_with_nothing_to_clear_is_not_written(
+        self, registered: Repository, db_session: AsyncSession
+    ) -> None:
+        """Issue #273. Its `updated_at` is the clock `/refresh` orders its redraws by (#185), so
+        a board change must not stamp every row in the repository with the same instant."""
+        carded = await self.carded(db_session, registered)
+        untouched = await self.unpaired(db_session, registered, column=None)
+
+        await TrackedItemStore(db_session).forget_the_board(registered.id)
+        await db_session.commit()
+
+        assert (await self.stored(db_session, carded)).project_item_id is None
+        assert (await self.stored(db_session, untouched)).updated_at == LONG_AGO
+
+    async def test_a_row_holding_only_a_column_is_still_cleared(
+        self, registered: Repository, db_session: AsyncSession
+    ) -> None:
+        """The poller remembers a column before any card is paired, and a column belongs to its
+        board just as a card id does."""
+        item_id = await self.unpaired(db_session, registered, column="In review")
+
+        await TrackedItemStore(db_session).forget_the_board(registered.id)
+        await db_session.commit()
+
+        assert (await self.stored(db_session, item_id)).project_column is None
 
 
 class _CountingSessions:
@@ -1744,6 +2018,29 @@ class TestWhatTheServerIsToldItMirrors:
     ) -> None:
         assert (await service.standing(guild_id=1, asking=LINKER)).yours == "octocat"
         assert (await service.standing(guild_id=1, asking=STRANGER)).yours is None
+
+    async def test_the_linker_asking_reads_their_authorisation_once(
+        self,
+        service: BoardLinkingService,
+        registered: Repository,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The usual /board show: the linker asks about their own board. A row this server
+        cannot read is said once per command, not once for each question it answers."""
+        await service.assign(guild_id=1, project_number=PROJECT, typed_owner="", acting=LINKER)
+        await authorise(
+            BoardCredentials(db_sessionmaker, keys=OTHER_BOARD_KEY),
+            guild_id=1,
+            member=LINKER,
+            token="gho_linker",
+        )
+
+        with caplog.at_level("WARNING", logger="shannon.services.board_credentials"):
+            standing = await service.standing(guild_id=1, asking=LINKER)
+
+        assert (standing.held, standing.yours) == (False, None)
+        assert caplog.text.count("cannot be read with the current") == 1
 
     async def test_the_owner_is_the_repositorys_own_where_none_is_named(
         self, service: BoardLinkingService, registered: Repository

@@ -34,7 +34,8 @@ SUMMARY = "View thread"
 NOTE = "**Shannon** mirrored this thread from Discord."
 
 # The label on the link back. Fixed words rather than the thread name, which nothing on this
-# path knows: the item carries a title, and  does not copy it onto what it answers with.
+# path knows: the item carries a title, and `locate_item` does not copy it onto the `FoundItem`
+# it answers with.
 OPEN_IN_DISCORD = "Open in Discord"
 
 # Up to this many, the thread reads inline. Past it a transcript would own the page it is posted

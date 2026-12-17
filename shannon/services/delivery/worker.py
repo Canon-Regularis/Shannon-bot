@@ -1,23 +1,20 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Protocol
 
 from shannon.config import Settings
 from shannon.domain.enums import DeliveryStatus
-from shannon.domain.errors import PermanentError
+from shannon.domain.errors import PermanentError, ShannonError
 from shannon.domain.json import JsonObject
 from shannon.github.webhooks.events import WebhookOutcome
 from shannon.services.delivery.queue import Delivery, DeliveryQueue
+from shannon.services.stopping import Readiness, ReadyCheck, StopSignal
 
 logger = logging.getLogger(__name__)
-
-ReadyCheck = Callable[[], Awaitable[None]]
 
 
 class Dispatch(Protocol):
@@ -68,7 +65,7 @@ class WorkerSettings:
     gateway_wait: timedelta = timedelta(minutes=5)
     delivery_timeout: timedelta = timedelta(seconds=60)
     retention: timedelta = timedelta(days=7)
-    # A stringified handler traceback can be enormous and `last_error` is read by a person. The
+    # A stringified exception can be enormous and `last_error` is read by a person. The
     # column is Text, so this is a readability limit and not a schema one.
     error_limit: int = 2000
     prune_interval: timedelta = timedelta(hours=1)
@@ -122,15 +119,11 @@ class DeliveryWorker:
         self._dispatch = dispatch
         self._settings = settings or WorkerSettings()
         self._links = links
-        self._stopping = False
-        # The flag alone is not enough: the wait for Discord and the wait for the next batch reach
-        # no check until they are over, so the stop is published as something waitable.
-        self._stopped = asyncio.Event()
+        self._stop = StopSignal()
 
     def stop(self) -> None:
         """Ask the worker to finish the delivery it is on and come back."""
-        self._stopping = True
-        self._stopped.set()
+        self._stop.stop()
 
     async def run_once(self) -> int:
         """Work through one batch, returning how many deliveries were handled.
@@ -143,7 +136,7 @@ class DeliveryWorker:
         )
 
         for index, delivery in enumerate(deliveries):
-            if self._stopping:
+            if self._stop.requested:
                 # Anything not started is handed straight back, or it sits locked for the whole
                 # lease while the replacement process polls a queue that looks empty.
                 await self._queue.release(deliveries[index:])
@@ -173,17 +166,29 @@ class DeliveryWorker:
         `wait_for_ready` holds the first batch back until Discord is connected: a delivery leased
         before that fails against a client with no session, spending attempts on a problem that
         fixes itself.
+
+        That wait is bounded because the discord.py client reconnects for ever by design: a
+        gateway outage, blocked egress, or a handshake that never completes leaves
+        `wait_until_ready()` unfired, and the worker then leases and prunes nothing for the life
+        of the process while `/health` still reports it alive.
         """
         if wait_for_ready is not None:
             logger.info("waiting for Discord before working through the queue")
-            if not await self._ready_or_stopped(wait_for_ready):
+            gateway_wait = self._settings.gateway_wait.total_seconds()
+            readiness = await self._stop.until_ready(wait_for_ready, timeout=gateway_wait)
+            if readiness is Readiness.STOPPED:
                 logger.info("asked to stop before Discord ever connected")
                 return
+            if readiness is Readiness.TIMED_OUT:
+                logger.error(
+                    "Discord has not connected after %ss, working the queue without it",
+                    int(gateway_wait),
+                )
 
         pruned_after = 0.0
         loop = asyncio.get_running_loop()
 
-        while not self._stopping:
+        while not self._stop.requested:
             try:
                 handled = await self.run_once()
 
@@ -209,10 +214,7 @@ class DeliveryWorker:
         Waiting on the sleep alone spends the shutdown grace on an idle worker, and an interval
         longer than the grace has it cancelled and reported as one that would not stop (#272).
         """
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(
-                self._stopped.wait(), timeout=self._settings.poll_interval.total_seconds()
-            )
+        await self._stop.sleep(self._settings.poll_interval.total_seconds())
 
     async def _sweep(self) -> None:
         """The hourly clear-out, over every table that grows and nothing else empties."""
@@ -225,41 +227,6 @@ class DeliveryWorker:
         spent = await self._links.prune(keep_for=self._settings.link_retention)
         if spent:
             logger.info("pruned %s spent verification links", spent)
-
-    async def _ready_or_stopped(self, wait_for_ready: ReadyCheck) -> bool:
-        """Wait for Discord, and give up the moment a stop is asked for instead.
-
-        Waiting on the gateway alone leaves `stop` unnoticed until the shutdown grace runs out.
-        The wait is bounded because the discord.py client reconnects for ever by design: a
-        gateway outage, blocked egress, or a handshake that never completes leaves
-        `wait_until_ready()` unfired, and the worker then leases and prunes nothing for the life
-        of the process while `/health` still reports it alive. Returns whether to carry on; an
-        error from the wait is raised, since a bot that stopped before connecting is a failure.
-        """
-        ready = asyncio.ensure_future(wait_for_ready())
-        stopped = asyncio.ensure_future(self._stopped.wait())
-        try:
-            await asyncio.wait(
-                {ready, stopped},
-                timeout=self._settings.gateway_wait.total_seconds(),
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if not ready.done() and not stopped.done():
-                logger.error(
-                    "Discord has not connected after %ss, working the queue without it",
-                    int(self._settings.gateway_wait.total_seconds()),
-                )
-                return True
-        finally:
-            stopped.cancel()
-            if not ready.done():
-                ready.cancel()
-
-        # Checked before the flag, so a gateway that failed is reported rather than read as an
-        # ordinary stop when both finish together.
-        if ready.done() and not ready.cancelled() and (failed := ready.exception()) is not None:
-            raise failed
-        return not self._stopping
 
     async def _handle(self, delivery: Delivery) -> None:
         try:
@@ -298,19 +265,31 @@ class DeliveryWorker:
         )
 
     def _reason(self, error: Exception) -> str:
-        return f"{type(error).__name__}: {error}"[: self._settings.error_limit]
+        # A TimeoutError from `wait_for` has no message, and "TimeoutError: " reads as cut off.
+        # Not runtime's `why`: services import nothing from runtime.
+        text = str(error)
+        named = f"{type(error).__name__}: {text}" if text else type(error).__name__
+        return named[: self._settings.error_limit]
 
     async def _reschedule(self, delivery: Delivery, error: Exception) -> None:
         attempts = delivery.attempts + 1
         reason = self._reason(error)
+        giving_up = attempts >= self._settings.max_attempts
+        # A ShannonError is an expected failure and its message says it all. Anything else is a
+        # bug or an untranslated library error, and only a traceback finds it. Traced on the
+        # first attempt and at the give-up, so one bug is not traced sixteen times.
+        trace = (
+            error if not isinstance(error, ShannonError) and (attempts == 1 or giving_up) else None
+        )
 
-        if attempts >= self._settings.max_attempts:
+        if giving_up:
             logger.error(
                 "giving up on delivery %s (%s) after %s attempts: %s",
                 delivery.delivery_id,
                 delivery.subject,
                 attempts,
                 reason,
+                exc_info=trace,
             )
             await self._queue.give_up(delivery, error=reason)
             return
@@ -323,5 +302,6 @@ class DeliveryWorker:
             attempts,
             int(delay.total_seconds()),
             reason,
+            exc_info=trace,
         )
         await self._queue.retry_later(delivery, error=reason, delay=delay)

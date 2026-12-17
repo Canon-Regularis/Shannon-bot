@@ -15,8 +15,10 @@ from typing import Protocol
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.db.stores.mirrored_notes import MirroredNoteStore
+from shannon.discord_bot.errors import DiscordGatewayError
 from shannon.discord_bot.panels import Panel
-from shannon.discord_bot.threads import Notify, PostsToThread
+from shannon.discord_bot.threads import KnowsItsServers, Notify, PostsToThread
+from shannon.domain.errors import PermanentError
 from shannon.domain.json import JsonObject
 from shannon.domain.models import TrackedSnapshot
 from shannon.domain.tracking import Tracking
@@ -30,7 +32,7 @@ class Arrival:
     """One delivery that reached a thread, for whatever wants to say something about it.
 
     Not the queue's `Delivery`, which is the row this was read from. Both the payload and the
-    snapshot, because the two announcers need different halves: which label moved is named only
+    snapshot, because announcers need different halves: which label moved is named only
     at the top level of the raw delivery, and what a closed pull request did is reconciled once
     on the snapshot. The sync's outcome is deliberately absent, because the tag line posts on a
     superseded delivery on purpose and the state line asks the item's row instead.
@@ -43,6 +45,9 @@ class Arrival:
     payload: JsonObject
     tracked_item_id: int
     thread_id: int
+    # The server the thread is in. A refused post is checked against it, because a bot removed
+    # from the server is refused as if it lacked a permission, and only the absence is retried.
+    guild_id: int
     # The number the queue gave this delivery. Every announcement is keyed on it, because the
     # delivery is the thing that repeats.
     arrived: int
@@ -59,11 +64,16 @@ class Arrival:
 class AnnouncesInThread(Protocol):
     """Saying one thing about a delivery, or saying nothing, which is the usual answer.
 
-    Each announcer holds its own gate: one reads the payload for a label, the other reads the row
-    to find out whether the item still agrees with what the delivery says about it.
+    Each announcer holds its own gate. Most check the delivery's action first, then read what
+    they need: the payload for a label, or the row to find out whether the item still agrees with
+    what the delivery says about it.
     """
 
     async def say(self, arrival: Arrival) -> None: ...
+
+
+class PostsAndKnowsItsServers(PostsToThread, KnowsItsServers, Protocol):
+    """Posting a line, and asking afterwards whether a refusal meant the bot was not there."""
 
 
 class ClaimedLine:
@@ -72,7 +82,7 @@ class ClaimedLine:
     def __init__(
         self,
         sessionmaker: async_sessionmaker[AsyncSession],
-        threads: PostsToThread,
+        threads: PostsAndKnowsItsServers,
         shut_again: KeepsThreadsShut,
     ) -> None:
         self._sessionmaker = sessionmaker
@@ -87,22 +97,40 @@ class ClaimedLine:
         note_key: str,
         panel: Panel,
         notify: Notify = None,
-    ) -> None:
+        guild_id: int,
+    ) -> bool:
         """Claim the line, post it, and give the claim back if the post did not land.
 
         Claimed before the post, not recorded after it: the queue is at-least-once, and a delivery
         whose status could not be written is handled again from the top when its lease runs out.
         `notify` permits a notification rather than producing one, and `_person` still needs an
         account map to build a mention, so a renderer handed none cannot ping anybody.
+
+        `guild_id` is the server the thread is in, so a refusal can be checked against an absence.
+
+        True once the line is posted and the thread shut again. False when the claim was already
+        taken and nothing was sent, so a caller that logs what it said can stay quiet.
         """
         if not await self._claim(tracked_item_id, note_key):
             logger.info(
                 "%s has already been announced on tracked item %s", note_key, tracked_item_id
             )
-            return
+            return False
 
         try:
             await self._threads.post(thread_id=thread_id, panel=panel, notify=notify)
+        except PermanentError:
+            # A removed bot reads as a permission refusal: discord.py drops its threads from the
+            # cache, so a fetch answers as it does for a thread this bot may not touch. A
+            # permanent failure is dropped on its first attempt, and nothing sends these lines
+            # again, so telling the two apart keeps an absence its retries.
+            await self._hand_back(tracked_item_id, note_key)
+            if self._threads.is_in(guild_id):
+                raise
+            raise DiscordGatewayError(
+                f"this bot is not in server {guild_id} at the moment, so {note_key} could not "
+                f"be posted in thread {thread_id}"
+            ) from None
         except BaseException:
             # Nothing was said, so the claim goes back or the retry reads it as already
             # announced and the line is lost. Cancellation counts as a failure: the worker puts a
@@ -115,6 +143,7 @@ class ClaimedLine:
         # one. The closing header lands here a moment after the sync shut the thread it is
         # describing, so without this the thread the header calls closed is open.
         await self._shut_again.again(tracked_item_id=tracked_item_id, thread_id=thread_id)
+        return True
 
     async def _claim(self, tracked_item_id: int, note_key: str) -> bool:
         async with self._sessionmaker() as session, session.begin():
@@ -136,6 +165,9 @@ class ClaimedLine:
                 "have it said",
                 note_key,
                 tracked_item_id,
+                # The post's error is the one raised, so this is the only place the release's
+                # own error is ever seen.
+                exc_info=True,
             )
 
     async def _release(self, tracked_item_id: int, note_key: str) -> None:

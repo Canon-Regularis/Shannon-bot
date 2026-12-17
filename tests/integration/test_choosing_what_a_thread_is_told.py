@@ -7,6 +7,7 @@ writes one more choice down, against the database.
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import pytest
 from sqlalchemy import select
@@ -17,8 +18,8 @@ from shannon.db.stores.thread_pointers import ThreadPointerStore
 from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.domain.enums import ObjectType
 from shannon.domain.tracking import TrackedEvent, Tracking
+from shannon.services.locating import NotAnItemThreadError
 from shannon.services.tracking import NOT_AN_ITEM_THREAD, ThreadTracking
-from shannon.services.workflow import NotAnItemThreadError
 from tests.support.db import blocked_on_a_row
 
 pytestmark = pytest.mark.integration
@@ -112,6 +113,24 @@ class TestChoosing:
 
         assert chosen.was is True
         assert await stored(db_sessionmaker, item_id) == {"comments": True}
+
+    async def test_the_audit_line_names_who_chose_as_a_discord_member(
+        self,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        registered: Repository,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The same `discord:` prefix every other service uses, so one grep finds a member."""
+        await an_item(db_sessionmaker, registered)
+
+        with caplog.at_level(logging.INFO, logger="shannon.services.tracking"):
+            await ThreadTracking(db_sessionmaker).choose(
+                thread_id=THREAD, event=TrackedEvent.CHECKS, wanted=False, by=ALICE
+            )
+
+        assert [r.getMessage() for r in caplog.records] == [
+            f"discord:{ALICE} turned checks off in thread {THREAD}"
+        ]
 
     async def test_two_people_choosing_at_once_the_second_reads_what_the_first_wrote(
         self, db_sessionmaker: async_sessionmaker[AsyncSession], registered: Repository

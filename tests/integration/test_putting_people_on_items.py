@@ -30,8 +30,9 @@ from shannon.domain.enums import ActorRole, ObjectType
 from shannon.domain.errors import RepositoryMismatchError
 from shannon.domain.models import Actor
 from shannon.github.errors import GitHubUnavailableError
+from shannon.services.locating import NotAnItemThreadError
 from shannon.services.people import ItemPeople, ProvesAccounts
-from shannon.services.workflow import NotAnItemThreadError, WorkflowRefusedError
+from shannon.services.workflow import WorkflowRefusedError
 from tests.fakes.github import FakeGitHubClient
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
@@ -266,6 +267,43 @@ class TestAPullRequest:
         assert github.people_calls == [], "it asked GitHub for a review that had been asked for"
 
 
+class TestTheLogLine:
+    """Both lines say "was" once. The repeat used to read "newbie was already was assigned"."""
+
+    async def test_a_change_says_what_was_done(
+        self,
+        tracked,
+        linked,
+        service: ItemPeople,
+        threads: FakeThreadGateway,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        with caplog.at_level("INFO", logger="shannon.services.people"):
+            await service.assign(thread_id=thread_for(threads, 99), discord_user_id=ALICE)
+
+        assert f"newbie was assigned on {payloads.OWNER}/{payloads.REPO}#7" in caplog.messages
+
+    async def test_a_repeat_says_was_once(
+        self,
+        tracked,
+        linked,
+        service: ItemPeople,
+        github: FakeGitHubClient,
+        threads: FakeThreadGateway,
+        pr_event,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        github.pull_requests[(REPO_FULL, 7)] = replace(pr_event("opened"), reviewers=(NEWBIE,))
+
+        with caplog.at_level("INFO", logger="shannon.services.people"):
+            await service.request_review(thread_id=thread_for(threads, 99), discord_user_id=ALICE)
+
+        assert (
+            f"newbie was already asked to review on {payloads.OWNER}/{payloads.REPO}#7"
+            in caplog.messages
+        )
+
+
 class TestAnIssue:
     async def test_assigning_works_the_same_way(
         self,
@@ -292,6 +330,47 @@ class TestAnIssue:
         for the endpoint tells nobody anything they can act on."""
         with pytest.raises(WorkflowRefusedError, match="an issue has no reviewers"):
             await service.request_review(thread_id=thread_for(threads, 98), discord_user_id=ALICE)
+
+        assert github.people_calls == []
+
+    @pytest.mark.parametrize("command", ["request_review", "unrequest_review"])
+    async def test_a_review_is_refused_before_github_is_asked_anything(
+        self,
+        tracked,
+        linked,
+        service: ItemPeople,
+        github: FakeGitHubClient,
+        threads: FakeThreadGateway,
+        command: str,
+    ) -> None:
+        """The thread's row already says it is an issue. Asking who the member is spends a call
+        on GitHub's hourly budget, and reading the issue proves nothing new."""
+        issues_read = len(github.issue_calls)
+        commands = {
+            "request_review": service.request_review,
+            "unrequest_review": service.unrequest_review,
+        }
+
+        with pytest.raises(WorkflowRefusedError) as refused:
+            await commands[command](thread_id=thread_for(threads, 98), discord_user_id=ALICE)
+
+        assert str(refused.value) == (
+            f"{payloads.OWNER}/{payloads.REPO}#12 is an issue, and an issue has no reviewers. "
+            "Run /assign to put somebody on it instead."
+        )
+        assert github.login_calls == []
+        assert len(github.issue_calls) == issues_read
+
+    async def test_a_review_asked_by_somebody_unlinked_hears_what_the_thread_is(
+        self,
+        tracked,
+        service: ItemPeople,
+        github: FakeGitHubClient,
+        threads: FakeThreadGateway,
+    ) -> None:
+        """Linking would not help: an issue still takes no reviewer, so that is the refusal."""
+        with pytest.raises(WorkflowRefusedError, match="an issue has no reviewers"):
+            await service.request_review(thread_id=thread_for(threads, 98), discord_user_id=7777)
 
         assert github.people_calls == []
 
@@ -375,9 +454,14 @@ class TestWhatItRefuses:
         )
         await db_session.commit()
 
-        with pytest.raises(WorkflowRefusedError, match="board card"):
+        with pytest.raises(WorkflowRefusedError) as refused:
             await service.assign(thread_id=7777, discord_user_id=ALICE)
 
+        # The card is the subject: a repository is not a card, and a draft card is in none.
+        assert str(refused.value) == (
+            "This thread is a project board card, and a board card has nobody to put on it: "
+            "GitHub keeps assignees and reviewers on pull requests and issues."
+        )
         assert github.people_calls == []
 
     async def test_a_member_who_has_not_linked(
@@ -402,13 +486,16 @@ class TestWhatItRefuses:
         pr_event,
     ) -> None:
         """A stored name is not an identity. Unchecked, the write lands on whichever repository
-        holds that name now, which is somebody else's pull request."""
+        holds that name now, which is somebody else's pull request. The refusal says what to do
+        next, as /status does for the same thing."""
         snapshot = pr_event("opened")
         github.pull_requests[(REPO_FULL, 7)] = replace(
             snapshot, repository=replace(snapshot.repository, github_repo_id=999999)
         )
 
-        with pytest.raises(RepositoryMismatchError):
+        with pytest.raises(
+            RepositoryMismatchError, match="Register the repository again under its current name"
+        ):
             await service.assign(thread_id=thread_for(threads, 99), discord_user_id=ALICE)
 
         assert github.people_calls == []
@@ -499,6 +586,9 @@ class TestALoginThatMoved:
         await commands[command](thread_id=thread_for(threads, channel), discord_user_id=ALICE)
 
         assert [logins for _, _, logins in github.people_calls] == [("wanderer",)]
+        # Asked as the repository's installation: anonymous, the question shares one address's
+        # 60 calls an hour, and spending them stops renames being followed without a sound.
+        assert github.login_calls == [(999, payloads.OWNER)]
 
     async def test_a_row_from_before_the_id_column_uses_the_claim_as_made(
         self,
@@ -545,9 +635,9 @@ class TestALoginThatMoved:
         github: FakeGitHubClient,
         threads: FakeThreadGateway,
     ) -> None:
-        """Best effort, and this is the test that says so. The call is anonymous and sits on the
-        smaller of GitHub's two hourly budgets; spending it must not be able to refuse an
-        assignment that would have worked yesterday."""
+        """Best effort, and this is the test that says so. The call spends an hourly budget and
+        may need a token minted; failing at either must not be able to refuse an assignment
+        that would have worked yesterday."""
         github.login_error = GitHubUnavailableError("Could not reach GitHub")
 
         outcome = await service.assign(thread_id=thread_for(threads, 98), discord_user_id=ALICE)
@@ -597,7 +687,7 @@ class TestALoginThatMoved:
         """The ordinary case, which is almost every case. One question, no transaction."""
         await service.assign(thread_id=thread_for(threads, 98), discord_user_id=ALICE)
 
-        assert github.login_calls == [999]
+        assert github.login_calls == [(999, payloads.OWNER)]
         db_session.expunge_all()
         found = await UserLinkStore(db_session).account_for(guild_id=1, discord_user_id=ALICE)
         assert found == LinkedAccount(login="newbie", github_user_id=999)

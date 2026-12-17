@@ -25,7 +25,8 @@ from shannon.github import people
 from shannon.github.errors import GitHubUnavailableError
 from shannon.github.labels import PRIORITY_LABELS
 from shannon.github.projects import BoardColumn
-from shannon.services.workflow import NotAnItemThreadError, WorkflowOutcome
+from shannon.services.locating import NotAnItemThreadError
+from shannon.services.workflow import WorkflowOutcome
 from tests.fakes.discord_objects import FakeInteraction, FakeMember
 from tests.unit.commands.conftest import (
     FakeAccess,

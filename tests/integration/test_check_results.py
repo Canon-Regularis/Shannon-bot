@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from shannon.db.models import Repository, TrackedItem
 from shannon.db.stores.muted_members import MutedMemberStore
 from shannon.db.stores.user_links import UserLinkStore
+from shannon.discord_bot.errors import DiscordPermissionError
 from shannon.discord_bot.threads import Notify
 from shannon.domain.enums import ObjectType
 from shannon.domain.models import Actor, CheckRun, CommitRef
@@ -488,23 +489,32 @@ class TestWhenGitHubWillNotSayWhoPushed:
 
 class TestWhatItSaysNothingAbout:
     async def test_a_suite_with_a_job_still_running(
-        self, tracked: tuple[DeliveryClient, FakeGitHubClient], threads: FakeThreadGateway
+        self,
+        tracked: tuple[DeliveryClient, FakeGitHubClient],
+        threads: FakeThreadGateway,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         """Two apps report on one commit separately, so the first to finish must wait for the
         rest rather than announce a fraction of the answer.
 
-        The second assertion pins an ORDER rather than an outcome. A repository running two checks
-        apps refuses most of its suites right here, so the audience is worked out after this and
-        not before: the commonest delivery on this path must not pay for a GitHub read it has no
-        use for, nor be able to fail on one.
+        The read assertions pin an ORDER rather than an outcome. GitHub Actions makes one suite per
+        workflow, so most suites on a commit finish beside siblings still running and are refused
+        right here. The pull request and the audience are read after this and not before: the
+        commonest delivery on this path pays one GitHub read, the check runs, and cannot fail on
+        any other.
         """
         client, github = tracked
         github.check_runs[SHA] = [run(1, "Lint"), run(2, "Tests", "", status="in_progress")]
+        reads = len(github.pull_request_calls)
 
-        await a_suite(client)
+        with caplog.at_level("INFO", logger="shannon.services.checks"):
+            await a_suite(client)
 
         assert announced(threads) == []
+        assert github.pull_request_calls[reads:] == [], "a pending suite still read the PR"
         assert github.commit_list_calls == [], "a suite that said nothing still read the commits"
+        # With several repositories, a SHA alone cannot be traced back to where it ran.
+        assert f"{payloads.OWNER}/{payloads.REPO} at {SHA} still has Tests running" in caplog.text
 
     async def test_a_suite_for_a_commit_the_branch_has_moved_off(
         self, tracked: tuple[DeliveryClient, FakeGitHubClient], threads: FakeThreadGateway
@@ -698,6 +708,47 @@ class TestSayingItOnce:
         assert len(announced(threads)) == 2
         assert "Unsuccessful" in announced(threads)[0]
         assert "Unsuccessful" not in announced(threads)[1]
+
+
+class TestBeingOutOfTheServerWhenCIFinishes:
+    """An admin removes the bot and puts it back, and the last suite finishes in the window.
+
+    Discord answers for a thread it can no longer see exactly as it answers for one this bot may
+    not touch, and a permission is permanent. Nothing on this path asks Discord anything before
+    the post, and no later suite comes for the same commit, so a result dropped here is never said.
+    """
+
+    async def test_the_result_is_kept_and_said_once_the_bot_is_back(
+        self, tracked: tuple[DeliveryClient, FakeGitHubClient], threads: FakeThreadGateway
+    ) -> None:
+        client, _ = tracked
+        threads.removed_from.add(1)
+        threads.post_error = DiscordPermissionError("Missing Access")
+
+        await a_suite(client, delivery="cs-out", expect_retries=True)
+
+        assert (await client.attempts_of("cs-out"), await client.outcome_of("cs-out")) == (
+            1,
+            "pending",
+        ), "a few minutes out of the server lost the CI result for good"
+
+        threads.removed_from.clear()
+        threads.post_error = None
+        await client.drain()
+
+        assert len(announced(threads)) == 1, "the claim was not given back for the retry"
+
+    async def test_a_permission_it_was_never_given_still_fails_at_once(
+        self, tracked: tuple[DeliveryClient, FakeGitHubClient], threads: FakeThreadGateway
+    ) -> None:
+        """The other side. Waiting does not grant a permission, so sixteen attempts would be
+        spent on nothing."""
+        client, _ = tracked
+        threads.post_error = DiscordPermissionError("Missing Access")
+
+        await a_suite(client, delivery="cs-refused", expect_retries=True)
+
+        assert await client.outcome_of("cs-refused") == "failed"
 
 
 class TestTheAllowListTheLineCarries:

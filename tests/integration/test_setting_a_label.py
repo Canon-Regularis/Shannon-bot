@@ -13,10 +13,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.db.models import Repository, TrackedItem
 from shannon.domain.enums import ObjectType
+from shannon.services.locating import NotAnItemThreadError
 from shannon.services.sync.items import ItemSyncService
 from shannon.services.workflow import (
     ItemWorkflow,
-    NotAnItemThreadError,
     WorkflowRefusedError,
     build_item_workflow,
 )
@@ -269,10 +269,9 @@ class TestWhatElseItRefuses:
         """Refused before the labels are listed, so a stranger's taxonomy is never read back to
         whoever ran the command.
 
-        `WorkflowRefusedError` rather than `RepositoryMismatchError`, which is what the newer
-        services raise for the very same condition. This one inherits `ItemWorkflow._fetch`, which
-        predates that type. Both reach the reader as their own message, so nothing is wrong in
-        front of a user, but the guard now exists in three places under two names.
+        `WorkflowRefusedError` rather than the `RepositoryMismatchError` the people commands and
+        /regenerate raise for the very same condition, on purpose: the board poller reads this
+        type as final and writes the card off. The sentence is the same one, remedy included.
         """
         from dataclasses import replace
 
@@ -281,7 +280,9 @@ class TestWhatElseItRefuses:
             snapshot, repository=replace(snapshot.repository, github_repo_id=999999)
         )
 
-        with pytest.raises(WorkflowRefusedError, match="not the repository"):
+        with pytest.raises(
+            WorkflowRefusedError, match="Register the repository again under its current name"
+        ):
             await workflow.set_label(thread_id=thread_id, name="bug", adding=True)
 
         assert github.label_list_calls == []

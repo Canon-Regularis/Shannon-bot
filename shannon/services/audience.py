@@ -45,9 +45,10 @@ class Audience:
 def author_and_assignees(item: PullRequestSnapshot) -> tuple[Actor, ...]:
     """Who a pull request waits on once the reviewing is done.
 
-    Two callers and one answer: a CI result that did not pass, and every review asked for having
-    come back approving. Opposite news, same pair, because both are the moment a pull request
-    stops being the reviewers' problem and becomes its author's.
+    The approval round-up asks this directly: every review asked for has come back approving,
+    which is the moment a pull request stops being the reviewers' problem and becomes its
+    author's. `everyone_who_worked_on_it` builds on it for every CI result, pass or fail, and adds
+    whoever wrote the commits.
 
     Deduped by lowered login, because GitHub keeps the author and the assignee lists apart and
     somebody on both would otherwise be named twice in one sentence and rung twice for one event.

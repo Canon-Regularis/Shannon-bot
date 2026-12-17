@@ -21,9 +21,10 @@ from shannon.db.stores.user_links import UserLinkStore
 from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.threads import PostsToThread
 from shannon.domain.errors import ShannonError
+from shannon.services.locating import locate_item
+from shannon.services.stopping import StopSignal
 from shannon.services.transcripts.lines import Tagged, TranscriptLine
 from shannon.services.transcripts.publish import TranscriptPublisher
-from shannon.services.workflow import NotAnItemThreadError, locate
 
 logger = logging.getLogger(__name__)
 
@@ -115,12 +116,10 @@ class TranscriptFlusher:
         self._quiet_gap = quiet_gap
         self._tick = tick
         self._now = now
-        self._stopping = False
-        self._stopped = asyncio.Event()
+        self._stop = StopSignal()
 
     def stop(self) -> None:
-        self._stopping = True
-        self._stopped.set()
+        self._stop.stop()
 
     async def run_forever(self) -> None:
         """Publish what is ready until asked to stop.
@@ -128,20 +127,14 @@ class TranscriptFlusher:
         A failure is logged and waited out rather than ending the loop: a flusher that dies takes
         transcripts with it until a restart, and nothing else would say so.
         """
-        while not self._stopping:
+        while not self._stop.requested:
             try:
                 await self.flush_once()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("could not publish transcripts, carrying on")
-            await self._wait()
-
-    async def _wait(self) -> None:
-        try:
-            await asyncio.wait_for(self._stopped.wait(), timeout=self._tick.total_seconds())
-        except TimeoutError:
-            return
+            await self._stop.sleep(self._tick.total_seconds())
 
     async def flush_once(self) -> None:
         """One pass over every conversation with something waiting."""
@@ -152,7 +145,12 @@ class TranscriptFlusher:
             await ConversationStore(session).release_empty_claims()
         async with self._sessionmaker() as session:
             waiting = await ConversationStore(session).pending()
+        # Checked before each conversation, the way the worker hands back what it has not started.
+        # One not yet started holds no claim, so the next process takes it at once. Claimed after
+        # the stop, it is cut off mid-POST when the grace runs out, then held back and posted twice.
         for batch in waiting:
+            if self._stop.requested:
+                return
             try:
                 await self._one(batch)
             except asyncio.CancelledError:
@@ -215,36 +213,39 @@ class TranscriptFlusher:
         return claim if claimed else None
 
     async def _publish(self, batch: PendingBatch, claim: _Claim) -> None:
-        try:
-            found = await locate(self._sessionmaker, batch.discord_thread_id)
-        except NotAnItemThreadError:
-            # The item or its thread pointer has gone since the messages were captured, so
-            # nothing will ever make this batch sendable. Dropped rather than held.
+        # By the item's id, not the conversation's thread: a relocation moves the item to a new
+        # thread, and what was said in the old one is still the item's to publish.
+        found = await locate_item(self._sessionmaker, batch.tracked_item_id)
+        if found is None:
+            # The item was deleted after this pass claimed the batch, so nothing will ever make
+            # it sendable. Dropped rather than held.
             logger.info(
                 "conversation %s has no item any more, dropping what it was holding",
                 batch.conversation_id,
             )
-            await self._done(batch, claim)
+            await self._drop(batch, claim)
             return
 
-        lines = await self._lines(found.guild_id, batch.conversation_id, claim.through)
+        lines, read = await self._lines(found.guild_id, batch.conversation_id, claim.through)
         if not lines:
             # Everything claimed was deleted in Discord before it went out: what the delete
             # handler exists to produce.
-            await self._done(batch, claim)
+            await self._done(batch, claim, read)
             return
 
         try:
             await self._publisher.publish(found, lines, thread_id=batch.discord_thread_id)
         except ShannonError as error:
-            await self._failed(batch, claim, error)
+            await self._failed(batch, claim, error, dropped=len(lines))
             return
-        await self._done(batch, claim)
+        await self._done(batch, claim, read)
 
     async def _lines(
         self, guild_id: int, conversation_id: int, through: int
-    ) -> Sequence[TranscriptLine]:
+    ) -> tuple[Sequence[TranscriptLine], Sequence[int]]:
         """The claimed messages, with the GitHub account `/link` knows each named person by.
+
+        Also the ids of the rows read, which are the rows the batch may delete.
 
         One query for every login the batch needs: a lookup per line would run to hundreds for a
         forty-line batch of authors and everyone they tagged. An author renders as a link and
@@ -259,7 +260,7 @@ class TranscriptFlusher:
             logins = await UserLinkStore(session).logins_for(
                 guild_id=guild_id, discord_user_ids=wanted
             )
-            return [
+            lines = [
                 TranscriptLine(
                     author_display_name=message.author_display_name,
                     said_at=message.said_at,
@@ -272,26 +273,46 @@ class TranscriptFlusher:
                 )
                 for message, named in zip(held, tagged, strict=True)
             ]
+            return lines, [message.id for message in held]
 
-    async def _done(self, batch: PendingBatch, claim: _Claim) -> None:
-        """Drop the batch and let the claim go, in one transaction.
+    async def _done(self, batch: PendingBatch, claim: _Claim, read: Sequence[int]) -> None:
+        """Delete the rows this pass read and let the claim go, in one transaction.
 
         A process that dies between the comment landing on GitHub and this running leaves the rows
         and the claim, so the batch publishes twice once the claim reads as abandoned. Deliberate:
         a duplicate comment can be deleted, a silently missing chunk cannot be noticed.
 
         The rows go even when the claim has been taken over meanwhile, and only the release is
-        held to it (#268). They are this pass's batch, all at or before `claim.through`, so they
-        have been posted or dropped by now, and kept they would only be posted a second time.
+        held to it (#268). They are the rows this pass read, so they have been posted by now, and
+        kept they would only be posted a second time.
+
+        By the ids read, not everything up to `claim.through`. An id is taken at insert and seen at
+        commit, so a capture can commit a row below `through` after the read. That row was never
+        in the body, and it waits for the next batch.
+        """
+        async with self._sessionmaker() as session, session.begin():
+            await LoggedMessageStore(session).delete(batch.conversation_id, read)
+            await ConversationStore(session).release(batch.conversation_id, flush_id=claim.flush_id)
+
+    async def _drop(self, batch: PendingBatch, claim: _Claim) -> None:
+        """Delete everything the claim reaches and let it go, for a batch that will never go out.
+
+        Up to `claim.through`, because there may be no read to go by: a batch whose item is gone is
+        dropped before it is read.
         """
         async with self._sessionmaker() as session, session.begin():
             await LoggedMessageStore(session).delete_through(batch.conversation_id, claim.through)
             await ConversationStore(session).release(batch.conversation_id, flush_id=claim.flush_id)
 
-    async def _failed(self, batch: PendingBatch, claim: _Claim, error: ShannonError) -> None:
+    async def _failed(
+        self, batch: PendingBatch, claim: _Claim, error: ShannonError, *, dropped: int
+    ) -> None:
         """Count the failure, and give up on the batch once there have been enough of them.
 
         The claim is kept, so the retry waits out `FLUSH_RETRY_AFTER` rather than the next tick.
+
+        `dropped` is the number of lines this pass read, not `batch.count`. That counts everything
+        waiting, and what was said after the claim was taken is kept for the next batch.
         """
         async with self._sessionmaker() as session, session.begin():
             failures = await ConversationStore(session).note_failure(
@@ -320,8 +341,8 @@ class TranscriptFlusher:
 
         # The people whose words were captured are the only ones who will see that they were
         # not published.
-        await self._done(batch, claim)
-        with_reason = GAVE_UP.format(reason=error.message, count=batch.count)
+        await self._drop(batch, claim)
+        with_reason = GAVE_UP.format(reason=error.message, count=dropped)
         try:
             await self._threads.post(
                 thread_id=batch.discord_thread_id, panel=Panel.of_text(with_reason)
@@ -330,4 +351,5 @@ class TranscriptFlusher:
             logger.warning(
                 "could not say in thread %s that a transcript was dropped",
                 batch.discord_thread_id,
+                exc_info=True,
             )

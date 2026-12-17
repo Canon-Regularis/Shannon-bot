@@ -13,7 +13,8 @@ from shannon.domain.errors import (
 )
 from shannon.github import people
 from shannon.github.errors import GitHubNotFoundError, GitHubRateLimitError
-from shannon.services.sync.manual import ManualSyncOutcome, SyncFailedError
+from shannon.services.sync.items import SyncFailedError
+from shannon.services.sync.manual import ManualSyncOutcome
 from tests.fakes.discord_objects import (
     FakeGuildPermissions,
     FakeInteraction,

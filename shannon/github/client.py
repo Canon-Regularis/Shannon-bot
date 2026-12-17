@@ -166,7 +166,7 @@ class GitHubClient(
     knows GitHub is reached over HTTP.
     """
 
-    async def user_login(self, account_id: int) -> str | None: ...
+    async def user_login(self, account_id: int, owner: str = "") -> str | None: ...
 
     async def get_pull_request(self, owner: str, name: str, number: int) -> PullRequestSnapshot: ...
 
@@ -284,7 +284,7 @@ class HttpGitHubClient:
         found = payload.get("id")
         return found if isinstance(found, int) else None
 
-    async def user_login(self, account_id: int) -> str | None:
+    async def user_login(self, account_id: int, owner: str = "") -> str | None:
         """Which login this account answers to now, or None if GitHub has no such account.
 
         The inverse of the call above, and here for the reason that one stores an id at all: a
@@ -296,13 +296,13 @@ class HttpGitHubClient:
         what it interpolates and has a test standing behind it; this one cannot need one, which
         is worth saying rather than leaving as an omission a reader has to work out.
 
-        Anonymous, like the call above, because the endpoint is public. That puts it on the
-        hourly budget GitHub gives one address rather than the larger one it gives an
-        installation, so a caller that would make it often should pass an owner and authenticate
-        it instead.
+        The endpoint is public, but asked anonymously it sits on the 60 calls an hour GitHub
+        gives one address, which `user_id` spends too. So it is asked as the owner's
+        installation when given one. An owner with no installation, or a suspended one, has no
+        token, and the call goes out anonymous as before.
         """
         try:
-            payload = await self._get(f"/user/{account_id}")
+            payload = await self._get(f"/user/{account_id}", owner)
         except GitHubNotFoundError:
             return None
         found = payload.get("login")
@@ -526,8 +526,9 @@ class HttpGitHubClient:
         `write` and `triage` onto `read`, so these four are the whole ladder. A 404 means not a
         collaborator rather than an error.
 
-        The permission half of `collaborator_standing`, for the callers that only ever restrict
-        and so have no use for the account it names.
+        The permission half of `collaborator_standing`, for the callers that have no use for the
+        account it names: they ask about a login GitHub vouched for moments ago, or only explain
+        a refusal. A stored login is different, since GitHub may have handed it to somebody else.
         """
         return (await self.collaborator_standing(owner, name, login)).permission
 

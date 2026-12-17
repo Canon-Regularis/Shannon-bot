@@ -24,7 +24,6 @@ import asyncio
 import contextlib
 import dataclasses
 import re
-import selectors
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -40,6 +39,7 @@ from shannon.runtime.lifespan import CANCEL_GRACE_SECONDS, CLOSE_SECONDS, build_
 from shannon.runtime.supervision import ProcessTasks
 from shannon.services.sync.threads import CLAIM_GRACE_SECONDS
 from shannon.services.verification import GitHubIdentityVerification
+from tests.support.loops import SkippingLoop
 
 ROOT = Path(__file__).resolve().parents[2]
 COMPOSE_FILES = (ROOT / "docker-compose.yml", ROOT / "compose.prod.yaml")
@@ -139,31 +139,6 @@ def test_a_cancelled_loop_outlasts_the_claim_it_may_be_waiting_for() -> None:
     """A thread being opened gets `CLAIM_GRACE_SECONDS` to be attached to its item. Shutdown giving
     up first would abandon it with the thread in the channel and nothing pointing at it."""
     assert CANCEL_GRACE_SECONDS > CLAIM_GRACE_SECONDS
-
-
-class SkippingSelector(selectors.DefaultSelector):
-    """Moves the clock on instead of waiting, so a wait costs its own length and no time at all."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.now = 0.0
-
-    def select(self, timeout: float | None = None) -> list[tuple[selectors.SelectorKey, int]]:
-        if timeout is not None and timeout > 0:
-            self.now += timeout
-            timeout = 0
-        return super().select(timeout)
-
-
-class SkippingLoop(asyncio.SelectorEventLoop):
-    """An event loop on that clock: exact, so the shutdown's real limits can be added up."""
-
-    def __init__(self) -> None:
-        self.skipping = SkippingSelector()
-        super().__init__(self.skipping)
-
-    def time(self) -> float:
-        return self.skipping.now
 
 
 Ready = Callable[[], Awaitable[None]]

@@ -4,7 +4,7 @@ from typing import Any
 
 
 class InMemoryDeliveryQueue:
-    """DeliveryQueue backed by a list, for route tests that do not need a database."""
+    """`DeliveryInbox` backed by a list, for route tests that do not need a database."""
 
     def __init__(self) -> None:
         self.enqueued: list[tuple[str, str, dict[str, Any]]] = []

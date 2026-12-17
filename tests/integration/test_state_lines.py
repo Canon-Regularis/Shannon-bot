@@ -17,8 +17,9 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from shannon.db.models import MirroredNote, Repository, TrackedItem
-from shannon.discord_bot.errors import DiscordPermissionError
+from shannon.discord_bot.errors import DiscordGatewayError, DiscordPermissionError
 from shannon.discord_bot.formatting import format_state_change
+from shannon.domain.errors import PermanentError
 from shannon.domain.tracking import TrackedEvent, Tracking
 from shannon.github.webhooks.issues import parse_issue_event
 from shannon.github.webhooks.pull_request import parse_pull_request_event
@@ -129,6 +130,7 @@ async def handed_over_with_state_off(
             payload=payload,
             tracked_item_id=item_id,
             thread_id=threads.created[0].thread_id,
+            guild_id=1,
             arrived=arrived,
             shut_refused=refused,
             tracking=Tracking(off=frozenset({TrackedEvent.STATE})),
@@ -510,3 +512,30 @@ async def test_the_block_is_still_written_on_the_same_delivery(
     thread_id = threads.created[0].thread_id
     assert "**State:** Closed" in threads.metadata_of(thread_id), "the block did not keep up"
     assert markers(threads) == [SHUT]
+
+
+async def test_a_close_refused_while_the_bot_was_out_is_said_on_its_retry(
+    registered: Repository, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """An admin removes the bot and puts it back, and an issue closes in the window.
+
+    Discord answers for a thread it can no longer see as it does for a missing permission, which
+    is permanent and dropped on its first attempt. Nothing sends the header again, so the close
+    would go unsaid unless the refusal is told apart from an absence.
+    """
+    threads = FakeThreadGateway()
+    handle = issue_handler(db_sessionmaker, threads)
+    await handle("opened", payloads.issue_event("opened"), 900_001)
+    closing = payloads.issue_event("closed", **CLOSED)
+    threads.removed_from.add(registered.discord_guild_id)
+    threads.post_error = DiscordPermissionError("Missing Access")
+
+    with pytest.raises(DiscordGatewayError) as refused:
+        await handle("closed", closing, 900_002)
+    assert not isinstance(refused.value, PermanentError), "a few minutes out lost the line for good"
+
+    threads.removed_from.clear()
+    threads.post_error = None
+    await handle("closed", closing, 900_002)
+
+    assert markers(threads) == [SHUT], "the claim was never given back"

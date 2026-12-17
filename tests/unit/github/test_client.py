@@ -1496,6 +1496,30 @@ class TestAskingWhichLoginAnAccountAnswersTo:
 
         assert seen == ["/user/583231"]
 
+    @pytest.mark.parametrize(
+        ("owner", "sent"),
+        [
+            pytest.param("acme", "Bearer ghs_acme", id="installed"),
+            pytest.param("stranger", None, id="no-installation"),
+        ],
+    )
+    async def test_it_is_asked_as_the_installation_of_the_owner_given(
+        self, owner: str, sent: str | None
+    ) -> None:
+        """Issue #273. Anonymous, it shares the 60 calls an hour one address gets with /link,
+        and once those are spent renames stop being followed without a sound. An owner with no
+        installation has no token, so that call goes out anonymous as before."""
+        seen: list[str | None] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request.headers.get("Authorization"))
+            return httpx.Response(200, content=json.dumps({"login": "monalisa"}))
+
+        async with client_with(handler, tokens=FakeTokens(acme="ghs_acme")) as client:
+            await client.user_login(583231, owner=owner)
+
+        assert seen == [sent]
+
     @pytest.mark.parametrize("status", [401, 403, 500, 503])
     async def test_anything_else_github_says_is_raised_rather_than_answered(
         self, status: int

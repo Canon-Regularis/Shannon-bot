@@ -12,7 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from shannon.db.models import WebhookEvent
-from shannon.discord_bot.errors import DiscordPermissionError
+from shannon.discord_bot.errors import DiscordPermissionError, DiscordUnreachableError
 from shannon.domain.enums import DeliveryStatus
 from shannon.github.webhooks.events import WebhookOutcome
 from shannon.github.webhooks.router import EventRouter
@@ -886,6 +886,68 @@ class TestWhatGetsWrittenToLastError:
             select(WebhookEvent).where(WebhookEvent.github_delivery_id == "small")
         )
         assert event.last_error == "RuntimeError: the gateway said no"
+
+    async def test_a_timeout_is_named_without_a_dangling_colon(
+        self, queue: WebhookDeliveryQueue, db_session: AsyncSession
+    ) -> None:
+        """`asyncio.wait_for` raises a TimeoutError with no message, the commonest failure here."""
+
+        async def hang(action: str, payload: Any, arrived: int | None = None) -> WebhookOutcome:
+            await asyncio.sleep(60)
+            return WebhookOutcome.PROCESSED
+
+        await enqueue(queue, "slow")
+        await build_worker(queue, hang, delivery_timeout=timedelta(seconds=0.01)).run_once()
+
+        assert (await stored(db_session, "slow")).last_error == "TimeoutError"
+
+
+class TestWhatAFailureLeavesInTheLog:
+    """A handler bug is traced on its first failure and at the give-up, and not in between.
+
+    Without the traceback a bug read only as "KeyError: 'y'", sixteen times over two hours. An
+    expected failure, a ShannonError, says what it is in its message and gets no traceback.
+    """
+
+    SUBJECT = f"issues.opened {payloads.OWNER}/{payloads.REPO}#12"
+
+    async def _fail_three_times(
+        self, queue: WebhookDeliveryQueue, caplog: pytest.LogCaptureFixture, error: Exception
+    ) -> list[logging.LogRecord]:
+        async def raises(action: str, payload: Any, arrived: int | None = None) -> WebhookOutcome:
+            raise error
+
+        worker = build_worker(queue, raises, max_attempts=3, first_backoff=timedelta(seconds=-1))
+        await enqueue(queue, "delivery-a")
+        with caplog.at_level(logging.WARNING, logger="shannon.services.delivery.worker"):
+            for _ in range(3):
+                await worker.run_once()
+        return [r for r in caplog.records if r.name == "shannon.services.delivery.worker"]
+
+    async def test_a_bug_is_traced_on_the_first_attempt_and_at_the_give_up(
+        self, queue: WebhookDeliveryQueue, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        records = await self._fail_three_times(queue, caplog, KeyError("y"))
+
+        assert [r.getMessage() for r in records] == [
+            f"delivery delivery-a ({self.SUBJECT}) failed (attempt 1), retrying in -1s: "
+            "KeyError: 'y'",
+            f"delivery delivery-a ({self.SUBJECT}) failed (attempt 2), retrying in -2s: "
+            "KeyError: 'y'",
+            f"giving up on delivery delivery-a ({self.SUBJECT}) after 3 attempts: KeyError: 'y'",
+        ]
+        assert [r.levelno for r in records] == [logging.WARNING, logging.WARNING, logging.ERROR]
+        assert [r.exc_info is not None for r in records] == [True, False, True]
+
+    async def test_an_expected_failure_gets_no_traceback(
+        self, queue: WebhookDeliveryQueue, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        records = await self._fail_three_times(
+            queue, caplog, DiscordUnreachableError("the connection was reset")
+        )
+
+        assert len(records) == 3
+        assert all(r.exc_info is None for r in records)
 
 
 class TestWhatDrainPromises:

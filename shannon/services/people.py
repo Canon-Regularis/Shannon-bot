@@ -17,15 +17,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from shannon.db.stores.identities import ProvedAccount
 from shannon.db.stores.user_links import LinkedAccount, UserLinkStore
 from shannon.domain.enums import ActorRole, ObjectType
-from shannon.domain.errors import RepositoryMismatchError
 from shannon.domain.models import Fetcher, PullRequestSnapshot
 from shannon.github import people
 from shannon.github.errors import GitHubError
-from shannon.services.workflow import (
-    FoundItem,
-    WorkflowRefusedError,
-    locate,
-)
+from shannon.services.locating import FoundItem, locate
+from shannon.services.workflow import WorkflowRefusedError
 
 logger = logging.getLogger(__name__)
 
@@ -33,9 +29,12 @@ logger = logging.getLogger(__name__)
 class PutsPeopleOnItems(Protocol):
     """Changing who GitHub has on an item, asking whether it would take somebody, and why not.
 
-    The last two are separate questions and separate endpoints. One answers whether the write
-    would land, and only ever yes or no; the other answers what the account may do here, which is
-    what turns a refusal into something the person reading it can act on.
+    `can_be_assigned` and `permission_for` are separate questions and separate endpoints. One
+    answers whether the write would land, and only ever yes or no; the other answers what the
+    account may do here, which is what turns a refusal into something the person reading it can
+    act on.
+
+    `user_login` is the name an account id answers to now, so a stored link can follow a rename.
     """
 
     async def request_reviewers(
@@ -58,7 +57,7 @@ class PutsPeopleOnItems(Protocol):
 
     async def permission_for(self, owner: str, name: str, login: str) -> str: ...
 
-    async def user_login(self, account_id: int) -> str | None: ...
+    async def user_login(self, account_id: int, owner: str = "") -> str | None: ...
 
 
 class ProvesAccounts(Protocol):
@@ -103,11 +102,11 @@ class PeopleOutcome:
     added: bool
     # Whether anything was written. False when the item already read this way, which is not a
     # failure and is reported as an ordinary success that changed nothing (#147).
-    changed: bool = True
+    changed: bool
     # Whether GitHub has ever vouched that this Discord member holds this account. Carried out to
     # the reply rather than logged, because the person who needs to know is the one reading it:
     # an unproved link is one somebody typed, and this is the only place anybody finds out.
-    proved: bool = True
+    proved: bool
 
 
 class ItemPeople:
@@ -146,23 +145,27 @@ class ItemPeople:
         found = await locate(self._sessionmaker, thread_id)
         read = self._reads.get(found.object_type)
         if read is None:
+            # The card, not the repository, is the subject: a draft card is in no repository.
             raise WorkflowRefusedError(
-                f"{found.full_name} is a project board card, so there is nobody to put on it."
+                "This thread is a project board card, and a board card has nobody to put on it: "
+                "GitHub keeps assignees and reviewers on pull requests and issues."
+            )
+        if role is ActorRole.REVIEWER and found.object_type is ObjectType.ISSUE:
+            # The row is enough to say no. Asking GitHub first would spend a login lookup and an
+            # issue read on a command that cannot succeed.
+            raise WorkflowRefusedError(
+                f"{found.full_name}#{found.number} is an issue, and an issue has no reviewers. "
+                "Run /assign to put somebody on it instead."
             )
 
         acting = await self._acting_as(found, discord_user_id)
         login = acting.login
         snapshot = await read(found.owner, found.name, found.number)
-        _refuse_a_different_repository(found, snapshot.repository.github_repo_id)
+        found.refuse_a_different_repository(snapshot.repository.github_repo_id)
 
-        # The role has already chosen this branch; the `isinstance` only proves the item can
-        # hold a reviewer.
         if role is ActorRole.REVIEWER:
-            if not isinstance(snapshot, PullRequestSnapshot):
-                raise WorkflowRefusedError(
-                    f"{found.full_name}#{found.number} is an issue, and an issue has no reviewers. "
-                    "Run /assign to put somebody on it instead."
-                )
+            # Only narrows the type. The row picked the reader, and an issue was refused above.
+            assert isinstance(snapshot, PullRequestSnapshot)
             change = people.reviewer_change(login, snapshot, adding=adding)
         else:
             change = people.assignee_change(login, snapshot, adding=adding)
@@ -179,7 +182,9 @@ class ItemPeople:
             )
         else:
             await self._write(found, acting, role=role, adding=adding)
-            logger.info("%s %s on %s#%s", login, _said(role, adding), found.full_name, found.number)
+            logger.info(
+                "%s was %s on %s#%s", login, _said(role, adding), found.full_name, found.number
+            )
         return PeopleOutcome(
             login=login,
             # Off the snapshot rather than the row, which the rename guard above has just proved
@@ -245,15 +250,17 @@ class ItemPeople:
         Best effort, deliberately. A row stored before the id column has nothing to ask about and
         costs no call at all, and a GitHub that cannot be reached leaves the claim standing, which
         is exactly what all four of these commands did before this existed. The one thing it must
-        not do is turn a command that used to work into a failure: the call is anonymous, so it
-        sits on the smaller of GitHub's two hourly budgets, and running out of that is not a
-        reason to refuse to assign anybody.
+        not do is turn a command that used to work into a failure: a budget spent or a token
+        that cannot be minted is not a reason to refuse to assign anybody.
+
+        Asked as the repository's installation. Anonymous, it would share one address's 60 calls
+        an hour with /link, and renames would stop being followed once those ran out.
         """
         if claimed.github_user_id is None:
             return claimed.login
 
         try:
-            current = await self._github.user_login(claimed.github_user_id)
+            current = await self._github.user_login(claimed.github_user_id, owner=found.owner)
         except GitHubError as unreachable:
             logger.warning(
                 "could not ask GitHub what account %s answers to now, so %s stands: %s",
@@ -353,20 +360,5 @@ class ItemPeople:
 
 def _said(role: ActorRole, adding: bool) -> str:
     if role is ActorRole.REVIEWER:
-        return "was asked to review" if adding else "was taken off the reviewers"
-    return "was assigned" if adding else "was unassigned"
-
-
-def _refuse_a_different_repository(found: FoundItem, fetched: int) -> None:
-    """Refuse an answer that came from somebody else's repository.
-
-    The fetch addresses GitHub by the stored `owner/name`, and a name is not an identity: GitHub
-    frees one the moment a repository is renamed, transferred or deleted, so an unchecked write
-    puts a reviewer on a stranger's pull request. Copied in `ItemWorkflow._fetch` and
-    `sync/regenerate.py`.
-    """
-    if fetched != found.github_repo_id:
-        raise RepositoryMismatchError(
-            f"{found.full_name} is not the repository this server registered any more. "
-            "It has been renamed or replaced on GitHub, and somebody else holds that name now."
-        )
+        return "asked to review" if adding else "taken off the reviewers"
+    return "assigned" if adding else "unassigned"

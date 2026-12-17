@@ -7,9 +7,10 @@ not subscribe to. So it is asked of GitHub, twice, and only ever on an approval.
 
 Two refusals carry this file. A pull request with somebody still outstanding says nothing —
 GitHub empties `requested_reviewers` as people submit, so what is left is who has not answered.
-And a review that is not an approval says nothing and costs no GitHub calls at all, which is both
-what keeps the calls off the ordinary review and what stops the bot announcing agreement on a
-pull request nobody approved: every verdict in an empty mapping is an approval.
+And a review that is not an approval says nothing and costs no GitHub calls at all, which keeps
+the calls off the ordinary review. What stops the bot announcing agreement on a pull request
+nobody approved is the check that the verdicts are not empty: every verdict in an empty mapping
+is an approval.
 """
 
 from __future__ import annotations
@@ -24,7 +25,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from shannon.db.models import MirroredNote
+from shannon.discord_bot.errors import DiscordGatewayError, DiscordPermissionError
 from shannon.discord_bot.formatting import format_everyone_approved, format_review
+from shannon.domain.errors import PermanentError
 from shannon.domain.models import Actor, ReviewSnapshot
 from shannon.domain.tracking import TrackedEvent
 from shannon.github import mapping
@@ -398,6 +401,36 @@ class TestItSaysItOnce:
         assert len([body for body in said(threads) if HEADING in body]) == 2
 
 
+class TestBeingOutOfTheServerForTheRoundUp:
+    """The bot leaves the server between the mirrored approval and the round-up under it.
+
+    The refusal reads as a missing permission, which the worker drops on the first attempt, and
+    the approval that made the round complete is not sent again.
+    """
+
+    async def test_the_refusal_is_one_the_worker_retries(
+        self,
+        tracked: tuple[DeliveryClient, FakeGitHubClient],
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        threads: FakeThreadGateway,
+    ) -> None:
+        _, github = tracked
+        snapshot = parse_review_event("submitted", payloads.pull_request_review_event())
+        assert snapshot is not None
+        threads.removed_from.add(1)
+        threads.post_error = DiscordPermissionError("Missing Access")
+
+        with pytest.raises(DiscordGatewayError) as raised:
+            await line_over(db_sessionmaker, threads, github).after_a_review(snapshot)
+
+        assert not isinstance(raised.value, PermanentError), "the round-up is dropped for good"
+        async with db_sessionmaker() as session:
+            held = (await session.scalars(select(MirroredNote.note_key))).all()
+        assert not [key for key in held if key.startswith("approved:")], (
+            "a round-up that never reached the thread is recorded as said"
+        )
+
+
 class TestWhereItCannotFindTheItem:
     """Reachable only by calling the line directly. It runs after the mirror has posted, which
     has already proved the repository is registered and the item has a thread — but the two reads
@@ -477,6 +510,7 @@ class TestAThreadThatTurnedApprovalsOff:
                 payload=payloads.pull_request_event("review_request_removed"),
                 tracked_item_id=1,
                 thread_id=1,
+                guild_id=1,
                 arrived=1,
             )
         )
@@ -502,6 +536,7 @@ class TestTheOtherMomentItBecomesTrue:
             payload=payloads.pull_request_event(action),
             tracked_item_id=1,
             thread_id=1,
+            guild_id=1,
             arrived=1,
         )
 
@@ -571,6 +606,7 @@ class TestTheOtherMomentItBecomesTrue:
             payload=payloads.issue_event("opened"),
             tracked_item_id=1,
             thread_id=1,
+            guild_id=1,
             arrived=1,
         )
 

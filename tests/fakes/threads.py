@@ -259,16 +259,19 @@ class FakeThreadGateway:
 
     async def set_shut(self, *, thread_id: int, shut: bool) -> None:
         self.shut_calls.append((thread_id, shut))
-        if self.refuses_every_shut or self.lacks_manage_threads:
-            raise DiscordPermissionError("Discord will not let the bot close the thread")
-        if self.fail_next_shut:
-            self.fail_next_shut = False
-            raise DiscordGatewayError("Discord refused to close the thread")
+        # The real gateway's order. It looks the thread up first, so a deleted one is gone before
+        # anything is refused. A thread already as asked gets no edit, and only an edit can be
+        # refused.
         thread = self.threads.get(thread_id)
         if thread is None:
             raise ThreadNotFoundError(f"Thread {thread_id} is not reachable")
         if thread.locked == shut and thread.archived == shut:
             return
+        if self.refuses_every_shut or self.lacks_manage_threads:
+            raise DiscordPermissionError("Discord will not let the bot close the thread")
+        if self.fail_next_shut:
+            self.fail_next_shut = False
+            raise DiscordGatewayError("Discord refused to close the thread")
         # One edit setting both, the way the real gateway does it. Moving them together here is
         # what makes a test able to catch a caller that leaves a thread archived and unlocked,
         # which is the pairing that quietly reopens on the next reply.

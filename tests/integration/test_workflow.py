@@ -15,20 +15,21 @@ import pytest
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from shannon.commands._replies import words_for
 from shannon.db.models import Repository, TrackedItem
 from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.discord_bot.errors import DiscordGatewayError
 from shannon.domain.enums import Priority, Status, spoken
-from shannon.domain.errors import ItemNotReadyError
 from shannon.github.errors import GitHubUnavailableError
 from shannon.services import workflow as workflow_module
+from shannon.services.locating import NotAnItemThreadError
 from shannon.services.sync.items import ItemSyncService, SyncOutcome, build_item_sync
-from shannon.services.sync.one_at_a_time import ItemLock
+from shannon.services.sync.one_at_a_time import ItemBusyError, ItemLock
 from shannon.services.sync.policies import IssuePolicy, PullRequestPolicy
 from shannon.services.workflow import (
     ItemMovedError,
     ItemWorkflow,
-    NotAnItemThreadError,
+    WorkflowOutcome,
     WorkflowRefusedError,
     build_item_workflow,
 )
@@ -41,6 +42,7 @@ pytestmark = pytest.mark.integration
 
 REPO_KEY = (f"{payloads.OWNER}/{payloads.REPO}".lower(), 7)
 ISSUE_KEY = (f"{payloads.OWNER}/{payloads.REPO}".lower(), 12)
+FULL_NAME = f"{payloads.OWNER}/{payloads.REPO}"
 
 
 @pytest.fixture
@@ -214,7 +216,9 @@ class TestSettingAStatus:
     async def test_a_thread_that_belongs_to_nothing_is_refused(
         self, workflow: ItemWorkflow, registered: Repository
     ) -> None:
-        with pytest.raises(NotAnItemThreadError):
+        with pytest.raises(
+            NotAnItemThreadError, match="pull request or issue this bot is tracking"
+        ):
             await workflow.set_status(thread_id=424242, status=Status.IN_REVIEW)
 
 
@@ -502,7 +506,10 @@ class TestTheAwkwardOnes:
         db_sessionmaker: async_sessionmaker[AsyncSession],
     ) -> None:
         """GitHub is written before the stored copy, so the row can go in between. Deleted from
-        inside the label write, which is where that gap actually is."""
+        inside the label write, which is where that gap actually is.
+
+        The row is gone for good, so "still being set up, try again" was a promise a retry
+        could only break. The person is told the label landed and the thread did not change."""
         original = github.add_label
 
         async def unregister_mid_write(owner: str, name: str, number: int, label: str) -> None:
@@ -512,8 +519,15 @@ class TestTheAwkwardOnes:
 
         github.add_label = unregister_mid_write
 
-        with pytest.raises(ItemNotReadyError):
+        with pytest.raises(ItemMovedError) as refusal:
             await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+
+        said = (
+            f"{FULL_NAME}#7 stopped being tracked here while this was running. Its label on "
+            "GitHub was set; its thread was left alone."
+        )
+        assert refusal.value.message == said
+        assert words_for(refusal.value) == said, "the reply dropped what happened"
 
 
 class TestWhatAReviewFound:
@@ -967,35 +981,37 @@ class TestHoldingTheItemWhileItSetsTheLock:
         await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
 
         object_id = (await stored(db_session)).github_object_id
-        lock = ItemLock(db_sessionmaker)
-        reached = asyncio.Event()
-        answer: dict[str, bool] = {}
+        reached, release = asyncio.Event(), asyncio.Event()
         setting_it = threads.set_shut
 
         async def waits_inside(**kwargs):
+            # Parked until the test lets go, so the command is mid-lock for as long as the test
+            # needs and no longer: nothing here depends on one sleep outlasting another.
             reached.set()
-            await asyncio.sleep(0.5)
+            await release.wait()
             return await setting_it(**kwargs)
 
         threads.set_shut = waits_inside
 
-        async def anybody_else() -> None:
-            # Started from the test rather than from inside the command, so it asks for the item
-            # as a stranger would. A task made inside the command inherits what the command is
-            # already holding and would be let straight through, which is what reentrancy is for
-            # and not what is being asked here.
-            await reached.wait()
-            try:
-                await asyncio.wait_for(_takes_the_item(lock, object_id), timeout=0.25)
-                answer["blocked"] = False
-            except TimeoutError:
-                answer["blocked"] = True
+        command = asyncio.create_task(workflow.set_status(thread_id=thread_id, status=Status.DONE))
+        await asyncio.wait_for(reached.wait(), timeout=5)
 
-        watching = asyncio.create_task(anybody_else())
-        await workflow.set_status(thread_id=thread_id, status=Status.DONE)
-        await watching
+        # Asked from the test rather than from inside the command, so it asks for the item as a
+        # stranger would. A task made inside the command inherits what the command is already
+        # holding and would be let straight through, which is what reentrancy is for and not
+        # what is being asked here. The command cannot let go before `release`, so Postgres
+        # either turns the stranger away or hands it the item at once; the short wait only
+        # bounds the first answer.
+        with pytest.raises(ItemBusyError):
+            await _takes_the_item(ItemLock(db_sessionmaker, wait_for=0.2), object_id)
 
-        assert answer["blocked"] is True, "the command set the lock without holding the item"
+        release.set()
+        await command
+
+        # The same stranger is let in once the command is done, so what turned it away was the
+        # command's hold on this item.
+        await _takes_the_item(ItemLock(db_sessionmaker, wait_for=0.2), object_id)
+        assert threads.threads[thread_id].locked is True
 
     async def test_a_repeat_gives_up_when_the_item_moved_while_it_waited(
         self,
@@ -1061,6 +1077,11 @@ class TestHoldingTheItemWhileItSetsTheLock:
         assert spoken(Status.IN_REVIEW) in str(refusal.value), (
             f"it did not say where the item had gone: {refusal.value}"
         )
+        assert refusal.value.message == (
+            f"{FULL_NAME}#7 is {spoken(Status.IN_REVIEW)} now, not {spoken(Status.DONE)}: "
+            "somebody moved it while this was running, so its thread was left alone. Run this "
+            f"again if you still want it in {spoken(Status.DONE)}."
+        )
 
 
 async def _takes_the_item(lock: ItemLock, object_id: int) -> None:
@@ -1069,7 +1090,7 @@ async def _takes_the_item(lock: ItemLock, object_id: int) -> None:
 
 
 class TestAMergedPullRequestKeepsItsShutThread:
-    """The repeat branch decides the lock from the wanted status alone, and that was not enough.
+    """The repeat branch decided the lock from the wanted status alone, and that was not enough.
 
     `A closed issue cannot reach here asking to be unlocked` was the argument, and it covered issues
     only: the guard refuses any status but DONE for one. A pull request has no such guard. So a
@@ -1082,6 +1103,10 @@ class TestAMergedPullRequestKeepsItsShutThread:
     late; nothing has to come along to ask either. So the thread stayed open on merged work, with
     nothing due to shut it, and every later command answered that it was already where it was being
     put.
+
+    The first test puts a merged pull request exactly there: its row and its labels both read
+    IN_REVIEW, so `/status In review` has nothing to write and only the repeat branch decides the
+    lock. The second holds the same rule in the change half.
     """
 
     async def test_a_repeat_on_a_merged_pull_request_does_not_give_the_thread_back(
@@ -1094,7 +1119,14 @@ class TestAMergedPullRequestKeepsItsShutThread:
         pr_event,
     ) -> None:
         await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
-        merged = pr_event("closed", state="closed", merged=True, merged_at="2026-08-20T10:00:00Z")
+        # The merge keeps the labels the pull request has, status label included. A payload
+        # built fresh carries only the one it was built with, and then the command below has a
+        # label to write, takes the change half, and never asks the repeat half anything.
+        held = github.pull_requests[REPO_KEY].labels
+        merged = replace(
+            pr_event("closed", state="closed", merged=True, merged_at="2026-08-20T10:00:00Z"),
+            labels=held,
+        )
         # Merged on GitHub, which shuts the thread and leaves the status where it was. GitHub is
         # told as well as the sync, because the guard reads the item afresh rather than trusting
         # the row - a status is refused against what GitHub says now, not what a delivery said.
@@ -1102,11 +1134,37 @@ class TestAMergedPullRequestKeepsItsShutThread:
         await sync_service.sync(merged)
         assert threads.threads[thread_id].locked is True, "the merge did not shut the thread"
 
-        # The repeat: the labels already say IN_REVIEW and so does the row, so nothing is written
-        # and only the lock is reconsidered.
-        await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+        # The repeat: the labels already say IN_REVIEW and so does the row, so nothing is
+        # written and only the lock is reconsidered.
+        outcome = await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
 
+        assert outcome.changed is False, "this was meant to take the repeat half"
         assert threads.threads[thread_id].locked is True, "it unlocked merged work"
+        assert outcome.wanted_locked is True
+
+    async def test_moving_a_merged_pull_request_off_done_does_not_give_the_thread_back(
+        self,
+        workflow: ItemWorkflow,
+        thread_id: int,
+        threads: FakeThreadGateway,
+        sync_service: ItemSyncService,
+        github: FakeGitHubClient,
+        pr_event,
+    ) -> None:
+        """The same rule in the other half. The row reads DONE through the merge, so a move to
+        IN_REVIEW is a change, not a repeat, and that half decided from the status alone."""
+        await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+        await workflow.set_status(thread_id=thread_id, status=Status.DONE)
+        merged = pr_event("closed", state="closed", merged=True, merged_at="2026-08-20T10:00:00Z")
+        github.pull_requests[REPO_KEY] = merged
+        await sync_service.sync(merged)
+        assert threads.threads[thread_id].locked is True
+
+        outcome = await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+
+        assert outcome.changed is True, "this was meant to take the change half"
+        assert threads.threads[thread_id].locked is True, "it unlocked merged work"
+        assert outcome.wanted_locked is True
 
     async def test_a_reopened_pull_request_still_gets_its_thread_back(
         self,
@@ -1127,3 +1185,103 @@ class TestAMergedPullRequestKeepsItsShutThread:
         await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
 
         assert threads.threads[thread_id].locked is False, "the repeat never tried again"
+
+
+def answered(
+    *,
+    changed: bool,
+    locked: bool,
+    wanted_locked: bool,
+    lock_refused: bool = False,
+    lock_refusal_is_permanent: bool = False,
+) -> WorkflowOutcome:
+    """The whole outcome for the pull request `thread_id` mirrors, every field named."""
+    return WorkflowOutcome(
+        full_name=FULL_NAME,
+        number=7,
+        changed=changed,
+        locked=locked,
+        lock_refused=lock_refused,
+        wanted_locked=wanted_locked,
+        lock_refusal_is_permanent=lock_refusal_is_permanent,
+        board_has_no_column=False,
+        label="",
+    )
+
+
+class TestEveryFieldAStatusChangeAnswersWith:
+    """The whole outcome, for each way a status change can go. The reply reads some fields and the
+    board poller others, so one set wrong on one path is a wrong sentence or a card written off."""
+
+    async def test_a_repeat_at_done(self, workflow: ItemWorkflow, thread_id: int) -> None:
+        await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+        await workflow.set_status(thread_id=thread_id, status=Status.DONE)
+
+        outcome = await workflow.set_status(thread_id=thread_id, status=Status.DONE)
+
+        assert outcome == answered(changed=False, locked=True, wanted_locked=True)
+
+    async def test_a_repeat_short_of_done(self, workflow: ItemWorkflow, thread_id: int) -> None:
+        await workflow.set_status(thread_id=thread_id, status=Status.BACKLOG)
+
+        outcome = await workflow.set_status(thread_id=thread_id, status=Status.BACKLOG)
+
+        assert outcome == answered(changed=False, locked=False, wanted_locked=False)
+
+    async def test_a_repeat_whose_lock_no_permission_will_grant(
+        self, workflow: ItemWorkflow, thread_id: int, threads: FakeThreadGateway
+    ) -> None:
+        await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+        await workflow.set_status(thread_id=thread_id, status=Status.DONE)
+        # Opened behind the bot's back, so the repeat has a lock to ask for and Discord refuses it.
+        threads.threads[thread_id].locked = False
+        threads.threads[thread_id].archived = False
+        threads.refuses_every_shut = True
+
+        outcome = await workflow.set_status(thread_id=thread_id, status=Status.DONE)
+
+        assert outcome == answered(
+            changed=False,
+            locked=False,
+            wanted_locked=True,
+            lock_refused=True,
+            lock_refusal_is_permanent=True,
+        )
+
+    async def test_a_repeat_that_rebuilds_a_deleted_thread(
+        self, workflow: ItemWorkflow, thread_id: int, threads: FakeThreadGateway
+    ) -> None:
+        await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+        await workflow.set_status(thread_id=thread_id, status=Status.DONE)
+        threads.threads.pop(thread_id)
+
+        outcome = await workflow.set_status(thread_id=thread_id, status=Status.DONE)
+
+        assert outcome == answered(changed=False, locked=True, wanted_locked=True)
+        assert len(threads.threads) == 1, "no thread was rebuilt"
+
+    async def test_a_change_into_done(self, workflow: ItemWorkflow, thread_id: int) -> None:
+        await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+
+        outcome = await workflow.set_status(thread_id=thread_id, status=Status.DONE)
+
+        assert outcome == answered(changed=True, locked=True, wanted_locked=True)
+
+    async def test_a_change_out_of_done(self, workflow: ItemWorkflow, thread_id: int) -> None:
+        await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+        await workflow.set_status(thread_id=thread_id, status=Status.DONE)
+
+        outcome = await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+
+        assert outcome == answered(changed=True, locked=False, wanted_locked=False)
+
+    async def test_a_change_with_done_on_neither_side(
+        self, workflow: ItemWorkflow, thread_id: int, threads: FakeThreadGateway
+    ) -> None:
+        await workflow.set_status(thread_id=thread_id, status=Status.BACKLOG)
+        asked = list(threads.shut_calls)
+
+        outcome = await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+
+        assert outcome == answered(changed=True, locked=False, wanted_locked=False)
+        assert threads.shut_calls == asked, "a change with no Done in it asked Discord for a lock"
