@@ -82,7 +82,6 @@ Things deliberately not done, so they are not re-litigated:
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -120,6 +119,7 @@ from shannon.services.card_fates import (
     say_and_shut_again,
     shut_before_saying,
 )
+from shannon.services.stopping import StopSignal
 from shannon.services.sync.draft_cards import (
     ReadsBoards,
     forget_the_mirror,
@@ -210,8 +210,7 @@ class ProjectPoller:
         # used to put a warning in the log on every pass. Let go of once the board reads, so a
         # board that breaks again later is news again.
         self._unreadable: set[tuple[str, int]] = set()
-        self._stopping = False
-        self._stopped = asyncio.Event()
+        self._stop = StopSignal()
         # When each board that cannot be re-read cheaply may be read again, on `clock`, keyed like
         # `_unreadable`. Per board, so one board too big for a page slows itself and nobody else:
         # this was a single flag for the whole pass, and one big board put every small one in
@@ -239,17 +238,11 @@ class ProjectPoller:
 
     @property
     def stopping(self) -> bool:
-        """Whether this has been asked to stop, by a shutdown or by itself.
-
-        Public because stopping is no longer only something done to this from outside: the guard
-        below takes that decision on its own, so whether it did is a question worth being able to
-        ask rather than a flag the loop alone reads.
-        """
-        return self._stopping
+        """Whether this has been asked to stop."""
+        return self._stop.requested
 
     def stop(self) -> None:
-        self._stopping = True
-        self._stopped.set()
+        self._stop.stop()
 
     async def run_once(self) -> int:
         """Read every linked board and sync what moved, answering with how many cards that was.
@@ -902,7 +895,7 @@ class ProjectPoller:
         delivery worker does the same: a board that cannot be read this minute is usually
         readable the next, and a poller that dies takes the feature with it until a restart.
         """
-        while not self._stopping:
+        while not self._stop.requested:
             wait = self._interval
             try:
                 # A board too big to check cheaply is held back inside the pass, on a clock of
@@ -925,7 +918,9 @@ class ProjectPoller:
                 )
             except Exception:
                 logger.exception("could not read the project board, carrying on")
-            await self._wait(wait)
+            # Woken at once by a stop: a rate-limit wait (up to an hour) is far longer than the
+            # shutdown grace allows.
+            await self._stop.sleep(wait)
 
     def _note_what_a_recheck_costs(self, board: Board) -> None:
         """Record whether this board can be read again for a conditional request.
@@ -951,15 +946,6 @@ class ProjectPoller:
                 int(UNVALIDATED_POLL_SECONDS),
                 self._interval,
             )
-
-    async def _wait(self, seconds: float) -> None:
-        """Sleep, or wake at once if a stop arrives.
-
-        Waiting on the sleep alone would leave a shutdown sitting out the whole wait, and a
-        rate-limit wait (up to an hour) is far longer than the grace period allows.
-        """
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(self._stopped.wait(), timeout=seconds)
 
     async def _boards(self) -> Sequence[Board]:
         """Every board to read this pass, newest state of the database each time.

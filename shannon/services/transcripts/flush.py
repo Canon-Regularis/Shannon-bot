@@ -22,6 +22,7 @@ from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.threads import PostsToThread
 from shannon.domain.errors import ShannonError
 from shannon.services.locating import NotAnItemThreadError, locate
+from shannon.services.stopping import StopSignal
 from shannon.services.transcripts.lines import Tagged, TranscriptLine
 from shannon.services.transcripts.publish import TranscriptPublisher
 
@@ -115,12 +116,10 @@ class TranscriptFlusher:
         self._quiet_gap = quiet_gap
         self._tick = tick
         self._now = now
-        self._stopping = False
-        self._stopped = asyncio.Event()
+        self._stop = StopSignal()
 
     def stop(self) -> None:
-        self._stopping = True
-        self._stopped.set()
+        self._stop.stop()
 
     async def run_forever(self) -> None:
         """Publish what is ready until asked to stop.
@@ -128,20 +127,14 @@ class TranscriptFlusher:
         A failure is logged and waited out rather than ending the loop: a flusher that dies takes
         transcripts with it until a restart, and nothing else would say so.
         """
-        while not self._stopping:
+        while not self._stop.requested:
             try:
                 await self.flush_once()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("could not publish transcripts, carrying on")
-            await self._wait()
-
-    async def _wait(self) -> None:
-        try:
-            await asyncio.wait_for(self._stopped.wait(), timeout=self._tick.total_seconds())
-        except TimeoutError:
-            return
+            await self._stop.sleep(self._tick.total_seconds())
 
     async def flush_once(self) -> None:
         """One pass over every conversation with something waiting."""
