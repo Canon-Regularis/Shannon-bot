@@ -307,10 +307,10 @@ class _EveryAnnouncer:
 
     The same shape `_notifying` above gives the notifiers, and for the same reason: which lines a
     thread gets is a wiring decision, and the handler that runs them should not grow a parameter
-    for each. A third is a longer tuple here and no edit to `items.py`.
+    for each. Another line is a longer tuple here and no edit to `items.py`.
 
-    Order is not a behaviour. `labeled`/`unlabeled` and `closed`/`reopened` are disjoint, so at
-    most one of these ever has anything to say about a given delivery.
+    Order is not a behaviour today. Each line answers its own actions, which no other line
+    answers, so at most one of these has anything to say about a given delivery.
     """
 
     announcers: tuple[AnnouncesInThread, ...]

@@ -1,7 +1,7 @@
 """Announcing what landed on a pull request when somebody pushes.
 
-The only announcer that reads GitHub, and so the only one that can fail for a reason outside
-this process. It makes up to eleven calls and runs last in the chain for that reason.
+The announcer that reads GitHub the most: up to eleven calls on a push, each one a way to fail
+for a reason outside this process. It runs last in the chain for that reason.
 """
 
 from __future__ import annotations

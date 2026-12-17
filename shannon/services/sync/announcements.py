@@ -32,7 +32,7 @@ class Arrival:
     """One delivery that reached a thread, for whatever wants to say something about it.
 
     Not the queue's `Delivery`, which is the row this was read from. Both the payload and the
-    snapshot, because the two announcers need different halves: which label moved is named only
+    snapshot, because announcers need different halves: which label moved is named only
     at the top level of the raw delivery, and what a closed pull request did is reconciled once
     on the snapshot. The sync's outcome is deliberately absent, because the tag line posts on a
     superseded delivery on purpose and the state line asks the item's row instead.
@@ -64,8 +64,9 @@ class Arrival:
 class AnnouncesInThread(Protocol):
     """Saying one thing about a delivery, or saying nothing, which is the usual answer.
 
-    Each announcer holds its own gate: one reads the payload for a label, the other reads the row
-    to find out whether the item still agrees with what the delivery says about it.
+    Each announcer holds its own gate. Most check the delivery's action first, then read what
+    they need: the payload for a label, or the row to find out whether the item still agrees with
+    what the delivery says about it.
     """
 
     async def say(self, arrival: Arrival) -> None: ...

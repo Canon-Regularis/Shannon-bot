@@ -184,11 +184,12 @@ class EveryoneApprovedLine:
     Run after the review is mirrored rather than before, so the round-up sits under the approval
     it counts rather than above a message nobody has seen yet.
 
-    Not an announcer and not a notifier. `Arrival` wants a `TrackedSnapshot` and a review is not
-    one; `item_assignments.notified_at` answers once for the life of a row, and a reviewer asked
-    while the pull request was a draft has already spent theirs. The claim in `mirrored_notes` is
-    what makes this say a thing once, the same bargain the CI announcer and the draft switch both
-    struck for the same reason.
+    An announcer on the item route only, where `say` answers `review_request_removed`. On the
+    review route it cannot be one: `Arrival` wants a `TrackedSnapshot` and a review is not one.
+    Never a notifier: `item_assignments.notified_at` answers once for the life of a row, and a
+    reviewer asked while the pull request was a draft has already spent theirs. The claim in
+    `mirrored_notes` is what makes this say a thing once, the same bargain the CI announcer and
+    the draft switch both struck for the same reason.
 
     No staleness guard, deliberately, and the absence is the design. The draft switch needs one
     because it renders from the delivery's own snapshot; everything here is read from GitHub at
