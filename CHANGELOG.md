@@ -9131,3 +9131,26 @@ feature end to end rather than assuming a predecessor the file never recorded.
   failed jobs clears it, because a re-run attempt lists the jobs it carried over with the
   results they had. Checked against those past runs: the four runs read red, and the re-run
   and a normal run on main read green.
+
+## The layer order is checked in CI
+
+- **The import rule in ARCHITECTURE.md was kept by hand** (#203). Four tests held parts of it,
+  for `config.py`, `domain/`, `github/` and `services/`, and nothing checked the rest, so the
+  first import running up the layers would have landed without a word.
+- **`lint-imports` now checks it**, in the quality job and in the Nix shell, against five
+  contracts under `[tool.importlinter]` in `pyproject.toml`:
+  - Every package imports only the packages below it, directly or through another module, and
+    `api/` and `commands/` never import each other. The list is exhaustive, so a new top-level
+    module fails until it is given a place.
+  - `github/` never imports the database.
+  - FastAPI, Starlette and uvicorn are imported only by `api/`, `runtime/` and `main.py`.
+  - discord.py is imported only by `discord_bot/` and `commands/`.
+  - No command imports SQLAlchemy.
+- **The tree passed as it was**, with no exemption and no import changed. Each contract was
+  seen to fail on an import added to break it.
+- **The four tests stay.** They hold what a contract cannot say: that `domain/` imports only the
+  standard library, that httpx is the sign-in flow's alone, and that `sync/` never imports the
+  workflow.
+- **For whoever develops on it:** `import-linter` is a new dev dependency, and
+  `uv run lint-imports` joins the checks to run before a push. It leaves a
+  `.import_linter_cache/` folder, which ignores itself and which the image build leaves out.
