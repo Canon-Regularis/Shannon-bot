@@ -179,7 +179,9 @@ class ItemPeople:
             )
         else:
             await self._write(found, acting, role=role, adding=adding)
-            logger.info("%s %s on %s#%s", login, _said(role, adding), found.full_name, found.number)
+            logger.info(
+                "%s was %s on %s#%s", login, _said(role, adding), found.full_name, found.number
+            )
         return PeopleOutcome(
             login=login,
             # Off the snapshot rather than the row, which the rename guard above has just proved
@@ -353,5 +355,5 @@ class ItemPeople:
 
 def _said(role: ActorRole, adding: bool) -> str:
     if role is ActorRole.REVIEWER:
-        return "was asked to review" if adding else "was taken off the reviewers"
-    return "was assigned" if adding else "was unassigned"
+        return "asked to review" if adding else "taken off the reviewers"
+    return "assigned" if adding else "unassigned"

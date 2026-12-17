@@ -267,6 +267,43 @@ class TestAPullRequest:
         assert github.people_calls == [], "it asked GitHub for a review that had been asked for"
 
 
+class TestTheLogLine:
+    """Both lines say "was" once. The repeat used to read "newbie was already was assigned"."""
+
+    async def test_a_change_says_what_was_done(
+        self,
+        tracked,
+        linked,
+        service: ItemPeople,
+        threads: FakeThreadGateway,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        with caplog.at_level("INFO", logger="shannon.services.people"):
+            await service.assign(thread_id=thread_for(threads, 99), discord_user_id=ALICE)
+
+        assert f"newbie was assigned on {payloads.OWNER}/{payloads.REPO}#7" in caplog.messages
+
+    async def test_a_repeat_says_was_once(
+        self,
+        tracked,
+        linked,
+        service: ItemPeople,
+        github: FakeGitHubClient,
+        threads: FakeThreadGateway,
+        pr_event,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        github.pull_requests[(REPO_FULL, 7)] = replace(pr_event("opened"), reviewers=(NEWBIE,))
+
+        with caplog.at_level("INFO", logger="shannon.services.people"):
+            await service.request_review(thread_id=thread_for(threads, 99), discord_user_id=ALICE)
+
+        assert (
+            f"newbie was already asked to review on {payloads.OWNER}/{payloads.REPO}#7"
+            in caplog.messages
+        )
+
+
 class TestAnIssue:
     async def test_assigning_works_the_same_way(
         self,
