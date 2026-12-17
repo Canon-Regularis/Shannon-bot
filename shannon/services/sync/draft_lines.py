@@ -29,12 +29,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.discord_bot.panels import Panel
-from shannon.discord_bot.threads import PostsToThread
 from shannon.domain.models import Actor, PullRequestSnapshot
 from shannon.domain.tracking import TrackedEvent
 from shannon.github import mapping
 from shannon.services.audience import reachable
-from shannon.services.sync.announcements import Arrival, ClaimedLine
+from shannon.services.sync.announcements import Arrival, ClaimedLine, PostsAndKnowsItsServers
 from shannon.services.sync.shutting import KeepsThreadsShut
 from shannon.services.sync.staleness import is_superseded
 
@@ -85,7 +84,7 @@ class DraftSwitchLine:
     def __init__(
         self,
         sessionmaker: async_sessionmaker[AsyncSession],
-        threads: PostsToThread,
+        threads: PostsAndKnowsItsServers,
         *,
         half: Half,
         render: Renderer,

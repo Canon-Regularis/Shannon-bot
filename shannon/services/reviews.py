@@ -11,7 +11,6 @@ from shannon.db.stores.repositories import RepositoryStore
 from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.rich_text import as_note_text
-from shannon.discord_bot.threads import PostsToThread
 from shannon.domain.enums import ActorRole, ObjectType
 from shannon.domain.models import (
     Actor,
@@ -23,7 +22,7 @@ from shannon.domain.models import (
 from shannon.domain.tracking import TrackedEvent
 from shannon.services.audience import author_and_assignees, reachable
 from shannon.services.locating import in_its_thread
-from shannon.services.sync.announcements import Arrival, ClaimedLine
+from shannon.services.sync.announcements import Arrival, ClaimedLine, PostsAndKnowsItsServers
 from shannon.services.sync.shutting import KeepsThreadsShut
 
 logger = logging.getLogger(__name__)
@@ -200,7 +199,7 @@ class EveryoneApprovedLine:
     def __init__(
         self,
         sessionmaker: async_sessionmaker[AsyncSession],
-        threads: PostsToThread,
+        threads: PostsAndKnowsItsServers,
         *,
         github: ReadsAPullRequestAndItsReviews,
         render: RendersApproval,
@@ -333,4 +332,5 @@ class EveryoneApprovedLine:
                 roles=audience.roles,
             ),
             notify=audience.notify,
+            guild_id=found.guild_id,
         )

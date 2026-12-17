@@ -129,7 +129,7 @@ from shannon.services.registration import (
 from shannon.services.reminders.book import ReminderBook
 from shannon.services.reminders.send import ReminderSender, ShutsWhereItPosted
 from shannon.services.reviews import EveryoneApprovedLine, ReadsAPullRequestAndItsReviews
-from shannon.services.sync.announcements import AnnouncesInThread
+from shannon.services.sync.announcements import AnnouncesInThread, PostsAndKnowsItsServers
 from shannon.services.sync.commit_lines import CommitLine
 from shannon.services.sync.draft_cards import ReadsBoards
 from shannon.services.sync.draft_lines import DraftSwitchLine
@@ -217,6 +217,10 @@ IMPLEMENTATIONS: list[tuple[type[Any], type[Any]]] = [
     (MovesThreadsBetweenChannels, FakeThreadGateway),
     (RelocatesThreads, ThreadRelocation),
     (OpensAndShutsThreads, DiscordThreadGateway),
+    # Issue #273. A claimed line asks whether a refusal meant the bot was out of the server, so
+    # both sides are rows: every check and round-up test posts through the fake.
+    (PostsAndKnowsItsServers, DiscordThreadGateway),
+    (PostsAndKnowsItsServers, FakeThreadGateway),
     (GitHubClient, FakeGitHubClient),
     (GitHubClient, HttpGitHubClient),
     (LooksUpUsers, FakeGitHubClient),

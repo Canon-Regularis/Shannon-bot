@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from shannon.db.models import Repository, TrackedItem
 from shannon.db.stores.muted_members import MutedMemberStore
 from shannon.db.stores.user_links import UserLinkStore
+from shannon.discord_bot.errors import DiscordPermissionError
 from shannon.discord_bot.threads import Notify
 from shannon.domain.enums import ObjectType
 from shannon.domain.models import Actor, CheckRun, CommitRef
@@ -698,6 +699,47 @@ class TestSayingItOnce:
         assert len(announced(threads)) == 2
         assert "Unsuccessful" in announced(threads)[0]
         assert "Unsuccessful" not in announced(threads)[1]
+
+
+class TestBeingOutOfTheServerWhenCIFinishes:
+    """An admin removes the bot and puts it back, and the last suite finishes in the window.
+
+    Discord answers for a thread it can no longer see exactly as it answers for one this bot may
+    not touch, and a permission is permanent. Nothing on this path asks Discord anything before
+    the post, and no later suite comes for the same commit, so a result dropped here is never said.
+    """
+
+    async def test_the_result_is_kept_and_said_once_the_bot_is_back(
+        self, tracked: tuple[DeliveryClient, FakeGitHubClient], threads: FakeThreadGateway
+    ) -> None:
+        client, _ = tracked
+        threads.removed_from.add(1)
+        threads.post_error = DiscordPermissionError("Missing Access")
+
+        await a_suite(client, delivery="cs-out", expect_retries=True)
+
+        assert (await client.attempts_of("cs-out"), await client.outcome_of("cs-out")) == (
+            1,
+            "pending",
+        ), "a few minutes out of the server lost the CI result for good"
+
+        threads.removed_from.clear()
+        threads.post_error = None
+        await client.drain()
+
+        assert len(announced(threads)) == 1, "the claim was not given back for the retry"
+
+    async def test_a_permission_it_was_never_given_still_fails_at_once(
+        self, tracked: tuple[DeliveryClient, FakeGitHubClient], threads: FakeThreadGateway
+    ) -> None:
+        """The other side. Waiting does not grant a permission, so sixteen attempts would be
+        spent on nothing."""
+        client, _ = tracked
+        threads.post_error = DiscordPermissionError("Missing Access")
+
+        await a_suite(client, delivery="cs-refused", expect_retries=True)
+
+        assert await client.outcome_of("cs-refused") == "failed"
 
 
 class TestTheAllowListTheLineCarries:

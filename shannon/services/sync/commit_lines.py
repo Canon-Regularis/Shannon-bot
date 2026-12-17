@@ -12,7 +12,6 @@ from collections.abc import Callable
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.discord_bot.panels import Panel
-from shannon.discord_bot.threads import PostsToThread
 from shannon.domain.json import JsonObject
 from shannon.domain.models import (
     Actor,
@@ -25,7 +24,7 @@ from shannon.domain.models import (
 from shannon.domain.tracking import TrackedEvent
 from shannon.github import mapping
 from shannon.github.client import ReadsCommits
-from shannon.services.sync.announcements import Arrival, ClaimedLine
+from shannon.services.sync.announcements import Arrival, ClaimedLine, PostsAndKnowsItsServers
 from shannon.services.sync.shutting import KeepsThreadsShut
 
 logger = logging.getLogger(__name__)
@@ -65,7 +64,7 @@ class CommitLine:
     def __init__(
         self,
         sessionmaker: async_sessionmaker[AsyncSession],
-        threads: PostsToThread,
+        threads: PostsAndKnowsItsServers,
         github: ReadsCommits,
         *,
         render: Renderer,

@@ -15,7 +15,6 @@ from typing import Protocol
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.discord_bot.panels import Panel
-from shannon.discord_bot.threads import PostsToThread
 from shannon.domain.enums import ObjectType
 from shannon.domain.json import JsonObject
 from shannon.domain.models import (
@@ -30,7 +29,7 @@ from shannon.github.webhooks.checks import CheckSuiteEvent
 from shannon.github.webhooks.events import EventHandler, WebhookOutcome
 from shannon.services.audience import everyone_who_worked_on_it, reachable
 from shannon.services.locating import ItemInThread, in_its_thread
-from shannon.services.sync.announcements import ClaimedLine
+from shannon.services.sync.announcements import ClaimedLine, PostsAndKnowsItsServers
 from shannon.services.sync.shutting import KeepsThreadsShut
 
 logger = logging.getLogger(__name__)
@@ -91,7 +90,7 @@ class CheckSuiteAnnouncer:
     def __init__(
         self,
         sessionmaker: async_sessionmaker[AsyncSession],
-        threads: PostsToThread,
+        threads: PostsAndKnowsItsServers,
         github: ReadsChecksAndItems,
         *,
         render: Renders,
@@ -258,6 +257,7 @@ class CheckSuiteAnnouncer:
                 roles=audience.roles,
             ),
             notify=audience.notify,
+            guild_id=found.guild_id,
         )
         logger.info(
             "checks on %s#%s: %s of %s passed",

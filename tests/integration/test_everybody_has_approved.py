@@ -24,7 +24,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from shannon.db.models import MirroredNote
+from shannon.discord_bot.errors import DiscordGatewayError, DiscordPermissionError
 from shannon.discord_bot.formatting import format_everyone_approved, format_review
+from shannon.domain.errors import PermanentError
 from shannon.domain.models import Actor, ReviewSnapshot
 from shannon.domain.tracking import TrackedEvent
 from shannon.github import mapping
@@ -396,6 +398,36 @@ class TestItSaysItOnce:
         await handler("submitted", payloads.pull_request_review_event(id=999))
 
         assert len([body for body in said(threads) if HEADING in body]) == 2
+
+
+class TestBeingOutOfTheServerForTheRoundUp:
+    """The bot leaves the server between the mirrored approval and the round-up under it.
+
+    The refusal reads as a missing permission, which the worker drops on the first attempt, and
+    the approval that made the round complete is not sent again.
+    """
+
+    async def test_the_refusal_is_one_the_worker_retries(
+        self,
+        tracked: tuple[DeliveryClient, FakeGitHubClient],
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        threads: FakeThreadGateway,
+    ) -> None:
+        _, github = tracked
+        snapshot = parse_review_event("submitted", payloads.pull_request_review_event())
+        assert snapshot is not None
+        threads.removed_from.add(1)
+        threads.post_error = DiscordPermissionError("Missing Access")
+
+        with pytest.raises(DiscordGatewayError) as raised:
+            await line_over(db_sessionmaker, threads, github).after_a_review(snapshot)
+
+        assert not isinstance(raised.value, PermanentError), "the round-up is dropped for good"
+        async with db_sessionmaker() as session:
+            held = (await session.scalars(select(MirroredNote.note_key))).all()
+        assert not [key for key in held if key.startswith("approved:")], (
+            "a round-up that never reached the thread is recorded as said"
+        )
 
 
 class TestWhereItCannotFindTheItem:

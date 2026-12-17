@@ -15,8 +15,10 @@ from typing import Protocol
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.db.stores.mirrored_notes import MirroredNoteStore
+from shannon.discord_bot.errors import DiscordGatewayError
 from shannon.discord_bot.panels import Panel
-from shannon.discord_bot.threads import Notify, PostsToThread
+from shannon.discord_bot.threads import KnowsItsServers, Notify, PostsToThread
+from shannon.domain.errors import PermanentError
 from shannon.domain.json import JsonObject
 from shannon.domain.models import TrackedSnapshot
 from shannon.domain.tracking import Tracking
@@ -66,13 +68,17 @@ class AnnouncesInThread(Protocol):
     async def say(self, arrival: Arrival) -> None: ...
 
 
+class PostsAndKnowsItsServers(PostsToThread, KnowsItsServers, Protocol):
+    """Posting a line, and asking afterwards whether a refusal meant the bot was not there."""
+
+
 class ClaimedLine:
     """Posts one line into a thread, once, however many times its delivery is handled."""
 
     def __init__(
         self,
         sessionmaker: async_sessionmaker[AsyncSession],
-        threads: PostsToThread,
+        threads: PostsAndKnowsItsServers,
         shut_again: KeepsThreadsShut,
     ) -> None:
         self._sessionmaker = sessionmaker
@@ -87,6 +93,7 @@ class ClaimedLine:
         note_key: str,
         panel: Panel,
         notify: Notify = None,
+        guild_id: int | None = None,
     ) -> bool:
         """Claim the line, post it, and give the claim back if the post did not land.
 
@@ -94,6 +101,9 @@ class ClaimedLine:
         whose status could not be written is handled again from the top when its lease runs out.
         `notify` permits a notification rather than producing one, and `_person` still needs an
         account map to build a mention, so a renderer handed none cannot ping anybody.
+
+        `guild_id` is the server the thread is in. Without it a refusal cannot be checked against
+        an absence, so it stays as permanent as Discord made it.
 
         True once the line is posted and the thread shut again. False when the claim was already
         taken and nothing was sent, so a caller that logs what it said can stay quiet.
@@ -106,6 +116,18 @@ class ClaimedLine:
 
         try:
             await self._threads.post(thread_id=thread_id, panel=panel, notify=notify)
+        except PermanentError:
+            # A removed bot reads as a permission refusal: discord.py drops its threads from the
+            # cache, so a fetch answers as it does for a thread this bot may not touch. A
+            # permanent failure is dropped on its first attempt, and nothing sends these lines
+            # again, so telling the two apart keeps an absence its retries.
+            await self._hand_back(tracked_item_id, note_key)
+            if guild_id is None or self._threads.is_in(guild_id):
+                raise
+            raise DiscordGatewayError(
+                f"this bot is not in server {guild_id} at the moment, so {note_key} could not "
+                f"be posted in thread {thread_id}"
+            ) from None
         except BaseException:
             # Nothing was said, so the claim goes back or the retry reads it as already
             # announced and the line is lost. Cancellation counts as a failure: the worker puts a
