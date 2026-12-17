@@ -1,23 +1,31 @@
 from __future__ import annotations
 
 import logging
+from typing import TypedDict, Unpack
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
 
 from shannon.api.app import create_app
 from shannon.config import Settings
 from tests.fakes.liveness import FakeLiveness
 
 
-def client_with(liveness: object | None, **overrides: str) -> AsyncClient:
+class SettingsOverrides(TypedDict, total=False):
+    """The settings a test here may set. One left out keeps its default in `Settings`."""
+
+    build: str
+
+
+def client_with(liveness: object | None, **overrides: Unpack[SettingsOverrides]) -> AsyncClient:
     """Overrides passed through rather than named with defaults of their own.
 
     `build` has a default in `Settings` and giving this one to match would mean every test that
     reads it back is asserting the value written here. Which is what happened: changing the real
     default to an empty string went green.
     """
-    app = create_app(settings=Settings(github_webhook_secret="x", **overrides))
+    app = create_app(settings=Settings(github_webhook_secret=SecretStr("x"), **overrides))
     app.state.liveness = liveness
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
 

@@ -35,7 +35,9 @@ CLIENT_ID = "Iv23liAbCdEfGhIjKlMn"
 RSA_PRIVATE_KEY_KIND = "RSA PRIVATE KEY"
 
 
-def pem_of(key: object, *, password: bytes | None = None) -> str:
+def pem_of(
+    key: rsa.RSAPrivateKey | ed25519.Ed25519PrivateKey, *, password: bytes | None = None
+) -> str:
     encryption = (
         serialization.BestAvailableEncryption(password)
         if password is not None
@@ -84,14 +86,8 @@ def parts(token: str) -> tuple[dict, dict, bytes]:
     return json.loads(decode(header)), json.loads(decode(claims)), decode(signature)
 
 
-def signed(**overrides: object) -> str:
-    arguments: dict[str, object] = {
-        "client_id": CLIENT_ID,
-        "private_key_pem": PEM,
-        "now": NOW,
-    }
-    arguments.update(overrides)
-    return app_jwt(**arguments)
+def signed(*, client_id: str = CLIENT_ID, private_key_pem: str = PEM, now: datetime = NOW) -> str:
+    return app_jwt(client_id=client_id, private_key_pem=private_key_pem, now=now)
 
 
 class TestWhatGitHubChecks:

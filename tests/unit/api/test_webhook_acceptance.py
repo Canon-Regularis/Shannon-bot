@@ -6,8 +6,9 @@ import pytest
 from sqlalchemy.exc import TimeoutError as NoConnectionToSpare
 
 from shannon.domain.json import JsonObject
+from tests.fakes.handlers import RecordingHandler
 from tests.fakes.queues import InMemoryDeliveryQueue
-from tests.support.webhooks import RecordingHandler, build_client, post
+from tests.support.webhooks import build_client, post
 
 PR_OPENED = {"action": "opened", "number": 7}
 

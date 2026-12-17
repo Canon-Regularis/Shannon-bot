@@ -22,12 +22,12 @@ from shannon.github.errors import (
     GitHubUnavailableError,
 )
 from shannon.github.people import Standing
-from shannon.github.transport import MAX_PAGES, GitHubTransport, github_headers
+from shannon.github.transport import MAX_PAGES, GitHubTransport, SuppliesTokens, github_headers
 from tests.support import github_payloads as payloads
 
 
 def client_with(
-    handler: Callable[[httpx.Request], httpx.Response], *, tokens: object | None = None
+    handler: Callable[[httpx.Request], httpx.Response], *, tokens: SuppliesTokens | None = None
 ) -> HttpGitHubClient:
     """A client wired to a handler, otherwise built the way the real one is.
 
@@ -45,7 +45,7 @@ def client_with(
 
 
 def transport_with(
-    handler: Callable[[httpx.Request], httpx.Response], *, tokens: object | None = None
+    handler: Callable[[httpx.Request], httpx.Response], *, tokens: SuppliesTokens | None = None
 ) -> GitHubTransport:
     """The transport alone, wired the way `client_with` wires the client over it."""
     return GitHubTransport(
@@ -1659,7 +1659,7 @@ class TestComparingTwoCommits:
     """
 
     def compare(self, **overrides: object) -> dict[str, object]:
-        body = {
+        body: dict[str, object] = {
             "status": "ahead",
             "total_commits": 1,
             "commits": [
@@ -2049,7 +2049,10 @@ class TestReadingWhoTouchedAFile:
 
 class TestReadingOneCommitsNumbers:
     def commit(self, **overrides: object) -> dict[str, object]:
-        body = {"stats": {"additions": 42, "deletions": 7, "total": 49}, "files": [{}, {}, {}]}
+        body: dict[str, object] = {
+            "stats": {"additions": 42, "deletions": 7, "total": 49},
+            "files": [{}, {}, {}],
+        }
         body.update(overrides)
         return body
 
