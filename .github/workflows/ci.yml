@@ -56,7 +56,7 @@ jobs:
         # `needs`, so a tag repointed overnight is a tag repointed in the one place nothing else
         # is watching. The version it names is the same thing a reader wants from `@v5`, without
         # `@v5` being free to mean something else tomorrow.
-        uses: fkirc/skip-duplicate-actions@b974a9395958c231af965b70070979a577efa578  # v5.3.2
+        uses: fkirc/skip-duplicate-actions@68d9818f695f5790eaca026a4c1531c4985ccc4b  # v5.3.3
         with:
           github_token: ${{ github.token }}
           skip_after_successful_duplicate: "true"
@@ -427,7 +427,7 @@ jobs:
       # A commit rather than a tag, for the reason the duplicate check gives: somebody else's
       # code, which configures Nix with `github.token` so fetching nixpkgs is not on the shared
       # anonymous rate limit.
-      - uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9  # v32.0.0
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877  # v32.1.0
 
       # Evaluating is pure and the lock is the same on every leg, so one runner speaks for all
       # three systems, the fastest one. `--no-update-lock-file` because CI checks the lock that
