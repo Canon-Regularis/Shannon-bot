@@ -200,8 +200,10 @@ class ProjectPoller:
         self._polling = polling
         self._interval = interval
         self._may_set_status = may_set_status
-        # What the spacing of single-card reads is measured on. Monotonic, because a wall clock
-        # stepped back by an NTP correction would hold every question back for as long as it moved.
+        # What `_read_again_at` is measured on: when a big board, or one held by its own rate
+        # limit, may be read again. CardFates spaces its single-card reads on it too. Monotonic,
+        # because a wall clock stepped back by an NTP correction would hold a board back for as
+        # long as it moved.
         self._clock = clock
         self._fates = CardFates(sessionmaker, projects, threads, clock)
         # Boards already said to be unreadable, so the line is loud once and then DEBUG. This
@@ -220,7 +222,8 @@ class ProjectPoller:
         # small one in every server on the slow clock with it. Not in here: read every pass.
         self._read_again_at: dict[tuple[str, int], float] = {}
         # The boards already named in the log as too big to check cheaply, so the line is said
-        # once each rather than once a pass. Discarded again if a board shrinks back under a page.
+        # once each rather than once a pass, keyed like `_unreadable`. Discarded again if a board
+        # shrinks back under a page.
         self._expensive: set[tuple[str, int]] = set()
         # Boards already said to have no readable Status field. Nothing is written while it is
         # gone, so every pass refuses the same cards again: said once per board, not once per card
@@ -307,7 +310,7 @@ class ProjectPoller:
         # Before the read, so a big board stays on the slow clock when its read fails part-way:
         # the pages before the failure were paid for in full. Only a board a read has shown to be
         # big, not one that has never been read whole. A read that comes back sets it again.
-        if (board.board_owner, board.project_number) in self._expensive:
+        if key in self._expensive:
             self._read_again_at[key] = self._clock() + UNVALIDATED_POLL_SECONDS
         try:
             listed = await self._projects.list_board_items(board.board_owner, board.project_number)
@@ -1032,13 +1035,14 @@ class ProjectPoller:
         eighteen hundred an hour, and the thing worth knowing - that this board polls on a slower
         clock than the rest - does not change between passes.
         """
-        key = (board.board_owner, board.project_number)
-        if self._projects.can_recheck_cheaply(*key):
+        key = board_key(board)
+        # The owner as it was typed, not `key`'s: the adapter keeps its validators under that.
+        if self._projects.can_recheck_cheaply(board.board_owner, board.project_number):
             self._expensive.discard(key)
-            self._read_again_at.pop(board_key(board), None)
+            self._read_again_at.pop(key, None)
             return
 
-        self._read_again_at[board_key(board)] = self._clock() + UNVALIDATED_POLL_SECONDS
+        self._read_again_at[key] = self._clock() + UNVALIDATED_POLL_SECONDS
         if key not in self._expensive:
             self._expensive.add(key)
             logger.info(

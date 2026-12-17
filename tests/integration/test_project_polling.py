@@ -34,17 +34,13 @@ from shannon.github.errors import (
     GitHubRateLimitError,
     GitHubUnavailableError,
 )
-from shannon.github.projects import BoardColumn
+from shannon.github.projects import BoardColumn, BoardItem
 from shannon.services.card_fates import (
     ARCHIVED_CARD_RECHECK_SECONDS,
     CARD_READ_SPACING_SECONDS,
     MISSED_CARD_RECHECK_SECONDS,
 )
-from shannon.services.projects import (
-    UNVALIDATED_POLL_SECONDS,
-    BoardItem,
-    ProjectPoller,
-)
+from shannon.services.projects import UNVALIDATED_POLL_SECONDS, ProjectPoller
 from shannon.services.sync.items import SyncResult, build_item_sync
 from shannon.services.sync.policies import IssuePolicy, PullRequestPolicy, TicketPolicy
 from shannon.services.workflow import (

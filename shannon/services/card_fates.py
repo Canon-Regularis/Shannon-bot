@@ -171,7 +171,7 @@ class CardFates:
         # Issue #198, all three in memory: a restart costs a question or two, never a wrong answer.
         # When each tracked card was last asked about on its own, by tracked item id; the cards
         # GitHub has answered "no such card" for once, waiting on the second answer a deletion
-        # needs; and when each board last had a card asked about, by (owner casefolded, number).
+        # needs; and when each board last had a card asked about, by `board_key`.
         self._asked: dict[int, float] = {}
         self._gone_once: set[int] = set()
         self._card_read_at: dict[tuple[str, int], float] = {}
@@ -454,7 +454,7 @@ class CardFates:
         the poller holds this board alone. The rest of the pass still runs, because the listing
         already came back and what follows is Discord and the installation, not that budget.
         """
-        key = (board.board_owner.casefold(), board.project_number)
+        key = board_key(board)
         now = self._clock()
         last = self._card_read_at.get(key)
         if last is not None and now - last < CARD_READ_SPACING_SECONDS:
