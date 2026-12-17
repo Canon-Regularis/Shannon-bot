@@ -21,10 +21,10 @@ from shannon.domain.models import (
     Actor,
     CheckReport,
     CheckRun,
-    CommitRef,
     PullRequestSnapshot,
 )
 from shannon.domain.tracking import TrackedEvent
+from shannon.github.client import ReadsWhoWroteIt
 from shannon.github.webhooks.checks import CheckSuiteEvent
 from shannon.github.webhooks.events import EventHandler, WebhookOutcome
 from shannon.services.audience import everyone_who_worked_on_it, reachable
@@ -39,11 +39,11 @@ logger = logging.getLogger(__name__)
 FINISHED = "completed"
 
 
-class ReadsChecksAndItems(Protocol):
+class ReadsChecksAndItems(ReadsWhoWroteIt, Protocol):
     """The three reads a check result needs, and nothing that could write anything.
 
-    The third is the commits, and it sits here rather than behind a protocol of its own because
-    one object answers all three: a second handle on it would buy a name and nothing else.
+    One protocol rather than three handles, because one object answers all of them; the commits
+    are the shared `ReadsWhoWroteIt` role.
     """
 
     async def get_pull_request(self, owner: str, name: str, number: int) -> PullRequestSnapshot: ...
@@ -51,10 +51,6 @@ class ReadsChecksAndItems(Protocol):
     async def list_check_runs(
         self, owner: str, name: str, sha: str
     ) -> Sequence[CheckRun] | None: ...
-
-    async def list_pull_request_commits(
-        self, owner: str, name: str, number: int
-    ) -> Sequence[CommitRef] | None: ...
 
 
 class Renders(Protocol):
