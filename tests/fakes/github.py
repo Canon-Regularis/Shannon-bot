@@ -398,10 +398,16 @@ class FakeGitHubClient:
             raise self.write_error
         if self.error is not None:
             raise self.error
-        self.labels.setdefault(key, []).append(label)
+        # GitHub matches a label name without regard to case. A label the item has already is not
+        # added twice, and one the repository has goes on in the repository's spelling.
+        held = self.label_colours_by_repo.get(key[0])
+        known = [*(held or ()), *self.repo_labels.get(key[0], ())]
+        spelled = next((on for on in known if on.casefold() == label.casefold()), label)
+        on_item = self.labels.setdefault(key, [])
+        if not any(on.casefold() == label.casefold() for on in on_item):
+            on_item.append(spelled)
         # GitHub makes a label nobody defined, in its own grey, which is how the old ones got
         # their look. Only where the repository's labels are being kept at all.
-        held = self.label_colours_by_repo.get(key[0])
         if held is not None and not any(on.casefold() == label.casefold() for on in held):
             held[label] = "ededed"
         self._restate(key)
