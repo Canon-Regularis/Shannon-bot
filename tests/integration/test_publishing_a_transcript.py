@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -26,6 +26,7 @@ from shannon.db.models import (
     UserLink,
 )
 from shannon.db.stores.conversations import ConversationStore, PendingBatch
+from shannon.db.stores.logged_messages import LoggedMessageStore
 from shannon.db.stores.user_links import UserLinkStore
 from shannon.discord_bot.capture import CapturedMessage
 from shannon.github.errors import GitHubRateLimitError
@@ -246,6 +247,114 @@ class TestTheOrdinaryPath:
         assert "second" not in github.comments[0][2], "a message the body never carried"
         db_session.expire_all()
         assert await waiting(db_session) == 1, "the message that arrived mid-flush was deleted"
+
+
+async def took_its_id_first(
+    sessionmaker: async_sessionmaker[AsyncSession], session: AsyncSession
+) -> AsyncSession:
+    """A capture that has inserted its row and not yet committed it, in a session of its own.
+
+    Ids are handed out at insert and seen at commit, so this row's id is below anything captured
+    after it, while a read cannot see it yet.
+    """
+    held = sessionmaker()
+    held.add(
+        LoggedMessage(
+            conversation_id=(await conversation(session)).id,
+            discord_message_id=499,
+            discord_author_id=ALICE,
+            author_display_name="alice",
+            content="said first, committed last",
+            said_at=AT,
+        )
+    )
+    await held.flush()
+    return held
+
+
+def commits_once_the_batch_is_read(
+    held: AsyncSession, monkeypatch: pytest.MonkeyPatch, *, before: Callable[[], Awaitable[None]]
+) -> None:
+    """Let the held capture commit between the flush reading its batch and deleting it."""
+    read = LoggedMessageStore.through
+
+    async def read_then_the_late_one_commits(
+        store: LoggedMessageStore, conversation_id: int, through_id: int
+    ) -> Sequence[LoggedMessage]:
+        await before()
+        found = await read(store, conversation_id, through_id)
+        await held.commit()
+        return found
+
+    monkeypatch.setattr(LoggedMessageStore, "through", read_then_the_late_one_commits)
+
+
+class TestAMessageThatCommitsLate:
+    """A capture that took the lower id and committed after the flush read its batch.
+
+    Captures run side by side, so the read can miss a row below the claim's watermark. Deleting
+    up to that watermark would lose it with nothing saying so.
+    """
+
+    async def test_it_is_left_for_the_next_batch_and_then_published(
+        self,
+        log: ConversationLog,
+        flusher: TranscriptFlusher,
+        logging_thread: int,
+        github: FakeGitHubClient,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        clock: list[datetime],
+    ) -> None:
+        held = await took_its_id_first(db_sessionmaker, db_session)
+        async with held:
+            await say(log, logging_thread, "said second, committed first")
+            clock[0] = AT + QUIET
+
+            async def nothing_else() -> None:
+                return None
+
+            commits_once_the_batch_is_read(held, monkeypatch, before=nothing_else)
+            await flusher.flush_once()
+
+        assert "said second, committed first" in github.comments[0][2]
+        assert "said first, committed last" not in github.comments[0][2]
+        db_session.expire_all()
+        assert await waiting(db_session) == 1, "a message that committed late was deleted unread"
+
+        monkeypatch.undo()
+        await flusher.flush_once()
+
+        assert "said first, committed last" in github.comments[1][2]
+
+    async def test_it_outlives_a_batch_deleted_in_discord(
+        self,
+        log: ConversationLog,
+        flusher: TranscriptFlusher,
+        logging_thread: int,
+        github: FakeGitHubClient,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        clock: list[datetime],
+    ) -> None:
+        """The batch it would have joined reads as empty, and that is no reason to delete it."""
+        held = await took_its_id_first(db_sessionmaker, db_session)
+        async with held:
+            await say(log, logging_thread, "said second, deleted in Discord")
+            clock[0] = AT + QUIET
+
+            async def deleted_in_discord() -> None:
+                await log.forget([500])
+
+            commits_once_the_batch_is_read(held, monkeypatch, before=deleted_in_discord)
+            await flusher.flush_once()
+
+        assert github.comments == []
+        db_session.expire_all()
+        assert await waiting(db_session) == 1, "a message that committed late was deleted unread"
+        assert (await conversation(db_session)).flush_id is None, "the claim was stranded"
 
 
 class TestWhoSaidIt:
@@ -853,8 +962,8 @@ class TestClaimsThatCannotBeActedOn:
         posting a comment with a heading and nothing under it.
         """
 
-        async def nothing(*_: object, **__: object) -> list[object]:
-            return []
+        async def nothing(*_: object, **__: object) -> tuple[list[object], list[int]]:
+            return [], []
 
         monkeypatch.setattr(flusher, "_lines", nothing)
         await say(log, logging_thread, "one")

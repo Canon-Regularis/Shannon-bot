@@ -218,14 +218,14 @@ class TranscriptFlusher:
                 "conversation %s has no item any more, dropping what it was holding",
                 batch.conversation_id,
             )
-            await self._done(batch, claim)
+            await self._drop(batch, claim)
             return
 
-        lines = await self._lines(found.guild_id, batch.conversation_id, claim.through)
+        lines, read = await self._lines(found.guild_id, batch.conversation_id, claim.through)
         if not lines:
             # Everything claimed was deleted in Discord before it went out: what the delete
             # handler exists to produce.
-            await self._done(batch, claim)
+            await self._done(batch, claim, read)
             return
 
         try:
@@ -233,12 +233,14 @@ class TranscriptFlusher:
         except ShannonError as error:
             await self._failed(batch, claim, error)
             return
-        await self._done(batch, claim)
+        await self._done(batch, claim, read)
 
     async def _lines(
         self, guild_id: int, conversation_id: int, through: int
-    ) -> Sequence[TranscriptLine]:
+    ) -> tuple[Sequence[TranscriptLine], Sequence[int]]:
         """The claimed messages, with the GitHub account `/link` knows each named person by.
+
+        Also the ids of the rows read, which are the rows the batch may delete.
 
         One query for every login the batch needs: a lookup per line would run to hundreds for a
         forty-line batch of authors and everyone they tagged. An author renders as a link and
@@ -253,7 +255,7 @@ class TranscriptFlusher:
             logins = await UserLinkStore(session).logins_for(
                 guild_id=guild_id, discord_user_ids=wanted
             )
-            return [
+            lines = [
                 TranscriptLine(
                     author_display_name=message.author_display_name,
                     said_at=message.said_at,
@@ -266,17 +268,32 @@ class TranscriptFlusher:
                 )
                 for message, named in zip(held, tagged, strict=True)
             ]
+            return lines, [message.id for message in held]
 
-    async def _done(self, batch: PendingBatch, claim: _Claim) -> None:
-        """Drop the batch and let the claim go, in one transaction.
+    async def _done(self, batch: PendingBatch, claim: _Claim, read: Sequence[int]) -> None:
+        """Delete the rows this pass read and let the claim go, in one transaction.
 
         A process that dies between the comment landing on GitHub and this running leaves the rows
         and the claim, so the batch publishes twice once the claim reads as abandoned. Deliberate:
         a duplicate comment can be deleted, a silently missing chunk cannot be noticed.
 
         The rows go even when the claim has been taken over meanwhile, and only the release is
-        held to it (#268). They are this pass's batch, all at or before `claim.through`, so they
-        have been posted or dropped by now, and kept they would only be posted a second time.
+        held to it (#268). They are the rows this pass read, so they have been posted by now, and
+        kept they would only be posted a second time.
+
+        By the ids read, not everything up to `claim.through`. An id is taken at insert and seen at
+        commit, so a capture can commit a row below `through` after the read. That row was never
+        in the body, and it waits for the next batch.
+        """
+        async with self._sessionmaker() as session, session.begin():
+            await LoggedMessageStore(session).delete(batch.conversation_id, read)
+            await ConversationStore(session).release(batch.conversation_id, flush_id=claim.flush_id)
+
+    async def _drop(self, batch: PendingBatch, claim: _Claim) -> None:
+        """Delete everything the claim reaches and let it go, for a batch that will never go out.
+
+        Up to `claim.through`, because there may be no read to go by: a batch whose item is gone is
+        dropped before it is read.
         """
         async with self._sessionmaker() as session, session.begin():
             await LoggedMessageStore(session).delete_through(batch.conversation_id, claim.through)
@@ -314,7 +331,7 @@ class TranscriptFlusher:
 
         # The people whose words were captured are the only ones who will see that they were
         # not published.
-        await self._done(batch, claim)
+        await self._drop(batch, claim)
         with_reason = GAVE_UP.format(reason=error.message, count=batch.count)
         try:
             await self._threads.post(

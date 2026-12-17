@@ -80,8 +80,22 @@ class LoggedMessageStore:
         )
         return list(found)
 
+    async def delete(self, conversation_id: int, ids: Sequence[int]) -> None:
+        """Drop the rows a published batch was read from, by row id, and nothing else."""
+        if not ids:
+            return
+        await self._session.execute(
+            delete(LoggedMessage).where(
+                LoggedMessage.conversation_id == conversation_id,
+                LoggedMessage.id.in_(ids),
+            )
+        )
+
     async def delete_through(self, conversation_id: int, through_id: int) -> None:
-        """Drop the batch that has been published, and nothing that arrived after it."""
+        """Drop everything a claim reaches, for a batch that is given up on rather than published.
+
+        Nothing that arrived after the claim goes with it.
+        """
         await self._session.execute(
             delete(LoggedMessage).where(
                 LoggedMessage.conversation_id == conversation_id,
