@@ -210,6 +210,9 @@ class ProjectPoller:
         # used to put a warning in the log on every pass. Let go of once the board reads, so a
         # board that breaks again later is news again.
         self._unreadable: set[tuple[str, int]] = set()
+        # Boards already said to have failed some other way, kept apart from `_unreadable` so a
+        # new kind of failure on a board already said to be unreadable is still news.
+        self._failed: set[tuple[str, int]] = set()
         self._stop = StopSignal()
         # When each board too big to re-read cheaply, or held by its own rate limit, may be read
         # again, on `clock`, keyed like `_unreadable`. Per board, so one board slows itself and
@@ -263,8 +266,36 @@ class ProjectPoller:
             # its time comes. See `UNVALIDATED_POLL_SECONDS` and `_hold`.
             if self._clock() < self._read_again_at.get(board_key(board), 0.0):
                 continue
-            moved += await self._poll(board)
+            try:
+                moved += await self._poll(board)
+            except GitHubRateLimitError:
+                # The App installation's limit, from moving a card: every board's, not this
+                # one's, so only the loop can wait it out.
+                raise
+            except ShannonError as error:
+                # One board's GitHub or Discord failure is that board's. Boards are read oldest
+                # first, so a board that keeps failing used to end every pass before the others
+                # were read. Anything else, such as the database, is every board's, and the loop
+                # says it once a pass.
+                self._say_a_board_failed(board, error)
+            else:
+                self._failed.discard(board_key(board))
         return moved
+
+    def _say_a_board_failed(self, board: Board, error: ShannonError) -> None:
+        """Loud once per board, then DEBUG, for the reason `_unreadable` gives."""
+        key = board_key(board)
+        level = logging.WARNING if key not in self._failed else logging.DEBUG
+        self._failed.add(key)
+        logger.log(
+            level,
+            "could not finish reading board %s belonging to %r for %s, carrying on with the "
+            "other boards: %s",
+            board.project_number,
+            board.board_owner,
+            board.snapshot.full_name,
+            error.message,
+        )
 
     async def _poll(self, board: Board) -> int:
         """One board: read it, and sync the cards that have moved since the last read."""

@@ -358,6 +358,65 @@ class TestABoardAndMoreThanOneServer:
 
         assert sorted(board.reads) == [("Canon-Regularis", PROJECT), ("other", 77)]
 
+    @pytest.fixture
+    async def two_boards(self, db_session: AsyncSession, registered: Repository) -> FakeBoard:
+        """Two servers' boards, the older repository's read first, so the other is only reached
+        past it."""
+        other = await register_repository(
+            db_session, guild_id=2, channel_id=500, github_repo_id=999, repo_name="other/repo"
+        )
+        registered.project_number = PROJECT
+        other.project_number = 77
+        await db_session.commit()
+        return FakeBoard()
+
+    async def test_one_boards_failure_leaves_the_boards_after_it_read(
+        self,
+        board_channel: None,
+        poller_for,
+        two_boards: FakeBoard,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A failure that keeps hitting one board, such as a big board's listing timing out, used
+        to end every pass at that board. It is read first every pass, so the boards after it were
+        never read, and the loop's traceback named none of them."""
+        two_boards.errors = {("Canon-Regularis", PROJECT): GitHubUnavailableError("Server Error")}
+        poller = poller_for(two_boards)
+
+        with caplog.at_level(logging.DEBUG, logger=POLLER):
+            for _ in range(3):
+                await poller.run_once()
+
+        assert two_boards.reads.count(("other", 77)) == 3, "the boards after it were not read"
+        warned = logged(caplog, logging.WARNING)
+        assert len(warned) == 1, "a board that keeps failing was loud on every pass"
+        assert f"board {PROJECT} belonging to 'Canon-Regularis'" in warned[0]
+        assert REPO_FULL.split("/")[1] in warned[0].lower(), "it did not name the repository"
+        assert "Server Error" in warned[0], "it did not say what went wrong"
+        assert len(logged(caplog, logging.DEBUG)) == 2
+        assert "Traceback" not in caplog.text
+
+    async def test_a_board_that_reads_again_is_news_when_it_fails_again(
+        self,
+        board_channel: None,
+        poller_for,
+        two_boards: FakeBoard,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Once per failure, not once per process."""
+        failing = ("Canon-Regularis", PROJECT)
+        poller = poller_for(two_boards)
+
+        with caplog.at_level(logging.WARNING, logger=POLLER):
+            two_boards.errors = {failing: GitHubUnavailableError("Server Error")}
+            await poller.run_once()
+            two_boards.errors = {}
+            await poller.run_once()
+            two_boards.errors = {failing: GitHubUnavailableError("Server Error again")}
+            await poller.run_once()
+
+        assert len(logged(caplog, logging.WARNING)) == 2
+
 
 class TestNotDoingWorkTwice:
     """A board answers with everything every time. Most of a poll is deciding to do nothing."""
