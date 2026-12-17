@@ -3949,6 +3949,25 @@ class TestACardTheReadMissed:
         assert (row.github_state, row.discord_thread_id) == ("open", draft_thread)
         assert "could not ask GitHub about card" in caplog.text
 
+    async def test_a_question_github_could_not_answer_waits_its_turn_again(
+        self, draft_thread: int, poller_for
+    ) -> None:
+        """Counted as asked before the answer, so a GitHub that is down is not asked on every
+        pass the spacing allows."""
+        clock = Clock()
+        board = FakeBoard()
+        board.card_error = GitHubUnavailableError("Server Error")
+        poller = poller_for(board, clock=clock)
+        await poller.run_once()
+
+        clock.advance(CARD_READ_SPACING_SECONDS)
+        await poller.run_once()
+        assert len(board.card_reads) == 1, "a failed question was asked again before its wait"
+
+        clock.advance(MISSED_CARD_RECHECK_SECONDS - CARD_READ_SPACING_SECONDS)
+        await poller.run_once()
+        assert len(board.card_reads) == 2
+
     async def test_a_refusal_is_not_a_deletion(
         self, draft_thread: int, poller_for, db_session: AsyncSession
     ) -> None:
@@ -4065,6 +4084,56 @@ class TestOnlyThisBoardsCardsAreAskedAbout:
         assert board.card_reads == [("acme", PROJECT, CARD)]
 
 
+class BoardsApart(FakeBoard):
+    """Each board lists only its own cards. `FakeBoard` lists the same ones on every board."""
+
+    def __init__(self, boards: dict[tuple[str, int], list[BoardItem]]) -> None:
+        super().__init__()
+        self.boards = boards
+
+    async def list_board_items(self, owner: str, project_number: int) -> Sequence[BoardItem]:
+        self.reads.append((owner, project_number))
+        return list(self.boards.get((owner, project_number), []))
+
+
+class TestEachBoardSpacesItsOwnQuestions:
+    """The spacing is against the linker's budget, and each board is read under whoever linked it,
+    so one board's question never makes another board wait."""
+
+    async def test_two_boards_are_both_asked_in_one_pass(
+        self,
+        registered: Repository,
+        board_channel: None,
+        poller_for,
+        db_session: AsyncSession,
+    ) -> None:
+        other = await register_repository(
+            db_session, guild_id=2, channel_id=500, github_repo_id=999, repo_name="other/repo"
+        )
+        await map_channel(db_session, other, ObjectType.TICKET, channel_id=TICKET_CHANNEL + 1)
+        await link_board(db_session, other, project_number=PROJECT + 1)
+        on_other = f"https://github.com/users/other/projects/{PROJECT + 1}"
+        other_card = replace(card(item_id=CARD + 1), html_url=on_other)
+        await poller_for(
+            BoardsApart(
+                {
+                    (payloads.OWNER, PROJECT): [card(item_id=CARD)],
+                    ("other", PROJECT + 1): [other_card],
+                }
+            )
+        ).run_once()
+        assert await thread_of(db_session, CARD) is not None
+        assert await thread_of(db_session, CARD + 1) is not None
+        board = FakeBoard()
+
+        await poller_for(board, clock=Clock()).run_once()
+
+        assert sorted(board.card_reads) == [
+            (payloads.OWNER, PROJECT, CARD),
+            ("other", PROJECT + 1, CARD + 1),
+        ]
+
+
 class TestABotOutOfItsServer:
     """Discord refuses a bot that has been removed exactly as it refuses a missing permission, and
     that refusal is written off - so while the bot is out, nothing is tried, and nothing is
@@ -4129,6 +4198,29 @@ class TestABotOutOfItsServer:
         await poller_for(FakeBoard(card(item_id=CARD, archived=True))).run_once()
 
         assert threads.shut_calls == []
+
+    async def test_a_missing_card_is_not_asked_about_or_let_go(
+        self, draft_thread: int, poller_for, threads: FakeThreadGateway, db_session: AsyncSession
+    ) -> None:
+        """Two answers of "no such card" would let its thread go, and the shut that goes with it
+        is one Discord would refuse and the poller would write off."""
+        threads.removed_from = {1}
+        board = FakeBoard()
+        poller = poller_for(board, clock=Hourly())
+        for _ in range(3):
+            await poller.run_once()
+
+        assert board.card_reads == []
+        assert threads.shut_calls == []
+        assert said_in(threads, draft_thread) == []
+        row = await ticket(db_session)
+        assert row is not None
+        assert (row.github_state, row.discord_thread_id) == ("open", draft_thread)
+
+        threads.removed_from = set()
+        await poller.run_once()
+
+        assert board.card_reads == [(payloads.OWNER, PROJECT, CARD)]
 
 
 class TestKeepingACardsBoardPage:
