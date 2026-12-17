@@ -71,7 +71,7 @@ class ManualSync:
 
     async def _confirm_same_repository(
         self, registered: _Registered, ref: RepositoryRef, *, guild_id: int
-    ) -> str:
+    ) -> None:
         """Settle a link that names a different repository against the id rather than the name.
 
         GitHub keeps a repository's numeric id across a rename, and the stored name only catches
@@ -100,7 +100,6 @@ class ManualSync:
                     private=named.private,
                     owner_id=named.owner_id,
                 )
-        return named.full_name
 
     async def sync_link(self, *, guild_id: int, link: str) -> ManualSyncOutcome:
         """Fetch an item by link and mirror it into this guild's Discord channel.
@@ -119,9 +118,8 @@ class ManualSync:
         if registered is None:
             raise NotRegisteredError("This server has no repository yet. Run /register first.")
 
-        full_name = registered.full_name
-        if full_name.lower() != ref.full_name.lower():
-            full_name = await self._confirm_same_repository(registered, ref, guild_id=guild_id)
+        if registered.full_name.lower() != ref.full_name.lower():
+            await self._confirm_same_repository(registered, ref, guild_id=guild_id)
 
         if ref.number is None:
             # The link parsers guarantee a number, so this is a contract breach rather than
@@ -155,7 +153,9 @@ class ManualSync:
             thread_id=result.thread_id,
             created=result.created,
             number=snapshot.number,
-            full_name=full_name,
+            # Off the snapshot rather than the row: the sync has just followed any rename, so the
+            # stored name may be the old one.
+            full_name=snapshot.repository.full_name,
         )
 
 

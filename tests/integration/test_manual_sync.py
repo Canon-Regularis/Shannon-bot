@@ -293,6 +293,26 @@ class TestARenamedRepository:
         assert outcome.thread_id is not None
         assert outcome.full_name == "Canon-Regularis/Shannon"
 
+    async def test_a_link_under_the_old_name_is_answered_with_the_new_one(
+        self,
+        registered: Repository,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        sync_service: ItemSyncService,
+    ) -> None:
+        """The old name matches the stale row, and GitHub redirects the fetch to the new one.
+
+        The sync follows the rename, so the reply must not name a path GitHub has freed.
+        """
+        moved = replace(REPO, name="Shannon", html_url="https://github.com/Canon-Regularis/Shannon")
+        github = FakeGitHubClient(
+            pull_requests={("canon-regularis/shannon-bot", 7): replace(SNAPSHOT, repository=moved)}
+        )
+        service = build_pull_request_sync(db_sessionmaker, github, sync_service)
+
+        outcome = await service.sync_link(guild_id=1, link=LINK)
+
+        assert outcome.full_name == "Canon-Regularis/Shannon"
+
     async def test_the_stored_name_is_brought_up_to_date(
         self,
         registered: Repository,
