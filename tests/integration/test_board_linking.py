@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.db.models import Repository, TrackedItem
 from shannon.db.stores.repositories import RepositoryStore
+from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.domain.enums import ObjectType
 from shannon.domain.errors import NotRegisteredError
 from shannon.github.errors import GitHubUnavailableError, NoStatusFieldError
@@ -175,6 +176,34 @@ class WrittenWhileOpening(FakeProjects):
                 project_owner=self._owner,
                 linked_by=self._linked_by,
             )
+        return await super().get_board(owner, project_number, token=token)
+
+
+class RelinkedAndPolledWhileOpening(FakeProjects):
+    """A board that opens - and, while it is being opened, another link moves the repository to
+    board 77 and commits, and a poll of 77 then pairs an item with one of its cards."""
+
+    def __init__(
+        self, sessionmaker: async_sessionmaker[AsyncSession], *, item_id: int, card_id: int
+    ) -> None:
+        super().__init__(PROJECT)
+        self._sessionmaker = sessionmaker
+        self._item_id = item_id
+        self._card_id = card_id
+
+    async def get_board(
+        self, owner: str, project_number: int, *, token: str
+    ) -> ProjectListing | None:
+        async with self._sessionmaker() as session, session.begin():
+            repositories = RepositoryStore(session)
+            repository = await repositories.get_by_guild(1)
+            assert repository is not None
+            await TrackedItemStore(session).forget_the_board(repository.id)
+            await repositories.set_board(
+                repository, project_number=77, project_owner=None, linked_by=OTHER
+            )
+        async with self._sessionmaker() as session, session.begin():
+            await TrackedItemStore(session).remember_cards({self._item_id: self._card_id})
         return await super().get_board(owner, project_number, token=token)
 
 
@@ -601,9 +630,9 @@ class TestTheRepositoryMovingWhileTheBoardOpens:
         registered: Repository,
         db_session: AsyncSession,
     ) -> None:
-        """Asked after the UPDATE rather than before it, because only the UPDATE waits for a move
-        still in flight to commit. Asked before, the name would read as it was, and the link would
-        land on the moved row."""
+        """Asked of the row as the lock reads it, because only the lock waits for a move still in
+        flight to commit. Asked of the first read, the name would read as it was, and the link
+        would land on the moved row."""
         repository_id = registered.id
         projects = MovingWhileOpening(db_sessionmaker, to="someone-else/Shannon-bot", owner_id=8)
         linking = asyncio.create_task(
@@ -1221,6 +1250,30 @@ class TestRelinkingForgetsTheOldBoardsCards:
             await service.assign(guild_id=1, project_number=PROJECT, typed_owner="", acting=LINKER)
 
         assert (await self.stored(db_session, item_id)).project_item_id == 999999
+
+    async def test_a_board_linked_meanwhile_is_what_a_relink_replaces(
+        self,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        authorisations: BoardCredentials,
+        registered: Repository,
+        db_session: AsyncSession,
+    ) -> None:
+        """Issue #273. The row is read before GitHub is asked, and another link can commit in
+        between. Decided from that first read, a relink of the board the row USED to have looked
+        like a relink of the same board, and kept the cards a poll of the other board had paired
+        meanwhile."""
+        registered.project_number = PROJECT
+        registered.project_linked_by = LINKER
+        await db_session.commit()
+        item_id = await self.carded(db_session, registered)
+        projects = RelinkedAndPolledWhileOpening(db_sessionmaker, item_id=item_id, card_id=7777)
+
+        link = await linking_with(projects, db_sessionmaker, authorisations).assign(
+            guild_id=1, project_number=PROJECT, typed_owner="", acting=LINKER
+        )
+
+        assert (await self.stored(db_session, item_id)).project_item_id is None
+        assert link.replaced == 77
 
 
 class _CountingSessions:
