@@ -8884,3 +8884,235 @@ feature end to end rather than assuming a predecessor the file never recorded.
     the budget test holds below `stop_grace_period`, less uvicorn's ten seconds for open
     requests, which come before it, to within half a second.
   - The runtime tests ran twenty times in a row, all green.
+
+## The services module, held to the checklist
+
+- **`shannon/services/` was checked against the same checklist** (#273). An audit kept 88 of 107
+  findings, a few of them one finding seen from two places. Forty-six were defects or wasted
+  calls, and each is fixed in its own commit, below. The rest were moves, smaller refactors,
+  comments that had stopped being true, and behaviour no test pinned.
+- **What services do is pinned first.** What following a card off the board says, and what the
+  poller remembers between passes. How the worker, the poller, the flusher and the sender stop.
+  Every field a status change answers with, and what a repeated status asks of the board. The
+  stand-ins now answer in the order Discord and GitHub do: a thread is looked up before a refusal,
+  and a label the item already holds in another case is not added again.
+- **Moves.** No reply or log text changed in a move.
+  - Which item a thread is (`locate`, `FoundItem`) moved out of the workflow into
+    `services/locating.py`, beside the reverse question: which thread an item is in.
+  - Following a draft card off its board is `CardFates` in `services/card_fates.py`. Its lines
+    still log under `shannon.services.projects`, so the poller reads as one stream.
+  - The worker, the poller, the flusher and the sender each kept their own stop flag and wait, and
+    two kept their own race against Discord. They share `StopSignal` in `services/stopping.py`.
+  - `ItemKind` is one type where there were two, and `SyncFailedError` is in
+    `services/sync/items.py`. `/regenerate` refuses a board card with the thread error from
+    `locating`, in the same words, so the sync no longer imports the workflow.
+  - A status change is two halves, a repeat and a change, and putting a status back has one
+    handler.
+- **Workflow.**
+  - A merged pull request moved off Done with `/status` had its thread opened again, until the next
+    delivery shut it. This is the second copy of a fix from "Four things the board and the commands
+    disagreed about" (b7b6e85). That fix covered a status the item already had. A change to a new
+    status still decided the lock from the status alone. Both halves now ask one rule.
+  - `/priority High` on an item carrying both `HIGH` and `priority: High` took both off and put
+    nothing back. The label it already carries now stays.
+  - An item untracked while its status was being changed was told it was still being set up, and
+    to try again, which could never work. The reply now says it stopped being tracked, that its
+    label on GitHub was set, and that its thread was left alone.
+- **People and relocation.**
+  - A repository renamed away, whose old name somebody else now holds, is refused in one sentence
+    everywhere, and every copy says what to do: register it again under its current name.
+  - `/set_channel` did not check that either. It fetched by the stored name, and the sync could
+    write into the server that registered the name's new holder. It now refuses. A move whose sync
+    wrote nothing, because the delivery was stale, counted as moved while the thread stayed put. It
+    now counts as failed, and the next run tries it again.
+  - On a board card, `/assign`, `/request_review`, their opposites and `/regenerate` named the
+    repository as if the card were in it. They now name the thread.
+  - An issue thread is refused a reviewer before GitHub is asked, not after an issue read.
+  - Following a renamed GitHub account asked GitHub anonymously, on the 60 calls an hour one
+    address gets, which `/link` spends too. It now asks as the repository's installation.
+- **Transcripts and the worker.**
+  - Deleting a thread stopped its conversation only while an item still pointed at that thread.
+    After a relocation none does, so the conversation in the old thread ran on. Deleting a thread
+    now stops its conversations and drops what they hold, stopped ones included. Deleting its
+    channel does not yet: see "Left for later".
+  - A relocated item's transcript was dropped. The flusher found the item through the
+    conversation's thread, which the relocation had moved on from. It now finds it by the item's id,
+    so what was said in the old thread is published. Only a deleted item still drops a batch.
+  - A message that committed just after the flusher read its batch could be deleted unpublished.
+    The flusher now deletes only the rows it read.
+  - The give-up notice counted every message waiting, including ones said after the batch was
+    claimed, which are kept for the next batch. It now counts what was dropped.
+  - A stop now ends a flush pass between conversations. A conversation claimed after the stop could
+    be cut off mid-post and posted twice.
+  - `/log_conversation` in a relocated item's new thread posted its notice and was then refused,
+    because the conversation in the old thread was still open. It now refuses first and names the
+    old thread. `/stop_conversation` there now takes the old thread out of what is captured, not
+    the new one.
+  - The worker logs a traceback for a failure that is not one of this project's errors, on the
+    first attempt and at the give-up. A timeout with no message reads `TimeoutError`, where a
+    colon and nothing after it made it look cut off.
+  - The two transcript notices that could not be posted now log why.
+- **Board poller.**
+  - A rate limit on one board's read held every board in every server, for up to an hour. Each
+    board is read with its linker's grant, so that limit is one person's. Only that board is held
+    now. A rate limit on moving a card is the App's, so it still holds every board.
+  - One board's GitHub or Discord failure ended the pass. Boards are read oldest first, so a board
+    that kept failing stopped every board after it. The failure is now logged, loud once and then
+    at DEBUG, and the pass goes on to the next board.
+  - A board too big for one page left its 60-second clock when a read failed part-way, and was
+    read whole every 2 seconds after that. It now stays on the slow clock.
+  - A board whose Status field cannot be read logged a line for every card on every pass. It now
+    says so once per board, and the line per card is DEBUG.
+  - One `board_state` read a pass, where there were two. "Four things the board and the commands
+    disagreed about" added the second for the hand-over, which can use the first: nothing the pass
+    writes reaches the rows it looks up. A hand-over or a deleted card whose thread was let go of
+    elsewhere first no longer logs, shuts or tells that thread.
+- **Announcements.**
+  - A ping whose claim could not be given back left no trace, and the person was recorded as told
+    and never rung. It is now an ERROR naming the rows to clear. A line's claim that could not
+    be given back now logs the database's own error too.
+  - A draft switch logged "telling ..." for a retried delivery that posted nothing.
+  - A refusal while the bot is out of a server was dropped for good. Discord answers a removed bot
+    as if it lacked a permission, and a permanent error is never retried. The CI result, the
+    approval round-up and the label, state, draft and commit lines now ask whether the bot is still
+    in the server, and are retried when it is not, as notes and item threads already were.
+    `SyncResult` and `Arrival` carry the thread's server (`guild_id`) for this.
+  - A comment that was posted, but whose message id could not be written down, failed the
+    delivery. The retry found the claim spent and stopped, so the thread the post had reopened
+    stayed open. It is now a warning, and the thread is shut again as usual.
+  - A CI result reads the check runs before the pull request. Most suites on a commit finish while
+    sibling suites still run, and the check runs alone refuse those, so they no longer pay for a
+    pull request read. The price: a finished suite whose pull request has moved on, or closed, now
+    pays for the check-runs listing too. A suite both superseded and still running now logs "still
+    has ... running", not "has moved off".
+- **Other sync.**
+  - `/pr` with a link under a repository's old name could answer with that old name. It now uses
+    the name GitHub gave with the item.
+  - A link with no number was refused only after the rename check, which asks GitHub and can write
+    the new name. It is now refused straight after the parse.
+  - `/refresh` logged every failed card on a board as the same `repo#number`, the board's own
+    number. It now names the card by its title and board.
+  - A thread that opened after the wait for it gave up left only the ERROR that said it might be
+    lost, and a late failure reached asyncio's "Task exception was never retrieved". Each now has a
+    line of its own.
+  - The "review requested again" lines name the pull request and the role, and the `/track` audit
+    line names the member as `discord:<id>`, like every other service line.
+- **Identity and access.**
+  - A sign-in on GitHub Enterprise asked github.com who had signed in, and sent it the Enterprise
+    token. It now asks `SHANNON_GITHUB_API_URL`, with the headers every other request carries.
+  - GitHub not answering during a sign-in was a 500. It is now a refusal that says to try the
+    command in Discord again.
+  - Under `SHANNON_REQUIRE_PROVED_LINKS`, a proof made before links went through Discord still
+    counted. A forwarded link once signed in whoever clicked it, so such a proof may name somebody
+    else's account. It no longer counts there, and the reply asks for `/link` once more.
+  - A proved login that GitHub has since given to another account was judged by that account's
+    access. It is now refused, and the reply asks for `/link` again.
+  - Losing a `/register` race to another server's registration of the same repository said this
+    server had been registered. It now says one of the two was, and a second run says which.
+- **Boards.**
+  - `/board link` decided what it replaced from a read taken before asking GitHub, so a board
+    linked in between kept the cards a poll had paired with it. It now locks the row before
+    deciding. `/board unlink` locks it too, so the grant it forgets and its reply come from what a
+    link in flight committed. Both lock the board's cards first, in id order, and the row after
+    them, which is the order a sync takes its item and then a renamed repository's row. The other
+    way round, a link racing a sync that follows a rename was a deadlock.
+  - `/unregister` deleted the repository row before it reached the items, the opposite order to a
+    sync, so the two could deadlock. It now locks the items first.
+  - Linking or unlinking a board rewrote every item row of the repository and moved each one's
+    `updated_at`, which `/refresh` orders by. Only rows with a card or a column to clear are written
+    now, so the `/refresh` order survives a board change.
+  - A stored board secret that was not ASCII, or did not decrypt to UTF-8, raised. It now reads as
+    absent, with the warning a row under an old key gets.
+  - A granted board token stays out of `repr`, so a stray `%r` or a traceback cannot print it.
+  - `/board show` reads the linker's grant once when the linker is the one asking.
+- **Smaller refactors.** Every per-board memory in the poller is keyed by `board_key`. Only the
+  poller's protocol asks what another read of a board would cost. One helper turns a stale
+  delivery away. `LabelsItems` asks only for the two label writes the workflow makes, and
+  `PeopleOutcome` has no defaults. The check announcer builds on the shared `ReadsWhoWroteIt`.
+  Registration checks admin against the one ladder in `shannon.github.people`. The board picker
+  finds a bare number's owner through `board_owner`. The two ends of a push are narrowed, not
+  asserted. The identity App is a required keyword, like the other two. A table says which kinds
+  each `/refresh` scope covers, and a test holds it whole. The link-sync builders are
+  `build_pull_request_link_sync` and `build_issue_link_sync`, so neither reads as the item sync.
+- **Comments.** They now say that a quoted board key is accepted, that two servers linking one
+  board at once can leave it shared, and that a compare lists the newest 250 commits. A sync says
+  what it answers, raises and steps over, and that `ItemLock`, not the row lock, makes two syncs of
+  one item take turns. The lock comments follow `PullRequestPolicy.shut`. The announcer docs no
+  longer say there are two, or that only one reads GitHub, and the sync package's docstring names
+  every module in it. The people, audience, round-up and transcript comments say what the code
+  does now.
+- **A correction.** "A conversation in a thread, published to the item" says the README covers
+  how relocating an item leaves a conversation armed against the old thread. The README does not
+  cover it. The limit still holds: that conversation goes on capturing the old thread until it is
+  stopped or the thread is deleted.
+- **For whoever deploys it.**
+  - No new setting, and no migration.
+  - With `SHANNON_REQUIRE_PROVED_LINKS` on, a member whose proof was made before migration `0039`
+    is refused changes on GitHub until they run `/link` again.
+  - Sign-in now works on GitHub Enterprise, through the `SHANNON_GITHUB_API_URL` it already needs.
+  - A relocated item's transcript is now published, where it was dropped.
+  - An announcement refused while the bot is out of a server is retried on the worker's backoff,
+    where it was dropped at once.
+  - The poller holds a rate-limited board on its own, and the others go on being read.
+  - Linking or unlinking a board no longer reorders `/refresh`.
+  - These log lines changed:
+    - "%s was already %s on %s#%s" read "was already was assigned", and the same for its three
+      siblings. It says "was" once now.
+    - "%s turned %s %s in thread %s" is now "discord:%s turned %s %s in thread %s".
+    - "review requested again from %s" is now "review requested again on %s#%s from %s (%s)", and
+      the same for its out-of-date twin.
+    - "could not %s %s#%s on a refresh: %s" and "an unexpected failure trying to %s %s#%s on a
+      refresh" name a card as "the card %r on board %s of %s".
+    - "GitHub listed no checks on %s", "%s still has %s running, so its checks are not announced
+      yet" and "nothing ran on %s, so nothing is said about it" now give the repository first, as
+      "%s at %s".
+    - "GitHub's rate limit is spent, waiting %ss before reading the board again" now ends "before
+      reading any board again". A board's own read no longer reaches it.
+    - A board's own GitHub or Discord failure was "could not read the project board, carrying on",
+      with a traceback. It is now "could not finish reading board %s belonging to %r for %s,
+      carrying on with the other boards: %s".
+    - "gave up waiting for a thread to be attached to tracked item %s; if one was opened it is in
+      the channel with nothing pointing at it" now ends "a later line says how the claim ended, and
+      without one any thread opened is in the channel with nothing pointing at it".
+    - "not forgetting that card %s was in %r ..." is DEBUG, not INFO.
+    - The worker's retry and give-up lines carry a traceback for a failure that is not one of this
+      project's errors, on the first attempt and at the give-up.
+    - New: "GitHub's rate limit is spent for board %s belonging to %r for %s, read with its
+      linker's authorisation; not reading that board again for %ss. Other boards carry on".
+    - New: "nothing on board %s belonging to %r for %s has a column, which is what a Status field
+      that cannot be read looks like; the columns its cards were last seen in are kept until it
+      reads again".
+    - New: "thread %s was attached to tracked item %s after all" and "a thread being opened for
+      tracked item %s failed after the wait for it was given up: %s".
+    - New: "could not give back the %s ping for %s on tracked item %s, so they are recorded as
+      told and never will be; clear notified_at on those item_assignments rows to have it said".
+    - New: "could not record which message the note %s on %s#%s (tracked item %s) went out as, so
+      an edit to it cannot be shown".
+    - New: "github could not be reached for a sign-in: %s".
+    - New, as the reason in a retry line: "this bot is not in server %s at the moment, so %s could
+      not be posted in thread %s"; and in `/set_channel`'s failure line, "%s#%s could not be moved
+      just now. Its thread stays where it was."
+- **Left for later.**
+  - A capture that commits late, below the claim of a batch that is given up on, is deleted with
+    that batch but not counted in the notice. It needs a race, and the flusher never read that
+    message.
+  - Deleting a channel stops conversations by item, not by thread, because a conversation does not
+    record its channel. That goes wrong both ways after a relocation. An item moved out of the
+    channel leaves the conversation in its old thread there open, and what it holds is still
+    published. An item moved into the channel has the conversation in its old thread, in another
+    channel, stopped and its waiting messages dropped, though that thread still stands.
+  - The warning for a board secret that cannot be read still blames
+    `SHANNON_BOARD_CREDENTIAL_KEY`, even for a corrupted row.
+  - Two servers linking one board at the same moment can still leave it shared. The comments say
+    so now; an advisory lock around the check would close it.
+  - `FakeThreadGateway.archive` raises its set error before it looks the thread up, where the real
+    gateway looks first and returns early for a thread already archived. Its `set_shut` ignores
+    `refuses_every_lookup`.
+- **Tests.**
+  - Each fix has a test that fails on the old code.
+  - Characterisation tests came first, for card fates, how the four loops stop, and what a status
+    change answers with and asks of the board. A stop is proven to wake a loop already parked in
+    its wait, and the item lock is proven held by an event, not a race of timers.
+  - A guard on what `services/` imports, and on `db/` and `discord_bot/` never importing it.
+  - The conformance table has a row for every role services declare.
+  - Eleven test files leave both "not clean yet" lists.
