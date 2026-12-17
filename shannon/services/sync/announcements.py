@@ -87,19 +87,22 @@ class ClaimedLine:
         note_key: str,
         panel: Panel,
         notify: Notify = None,
-    ) -> None:
+    ) -> bool:
         """Claim the line, post it, and give the claim back if the post did not land.
 
         Claimed before the post, not recorded after it: the queue is at-least-once, and a delivery
         whose status could not be written is handled again from the top when its lease runs out.
         `notify` permits a notification rather than producing one, and `_person` still needs an
         account map to build a mention, so a renderer handed none cannot ping anybody.
+
+        True once the line is posted and the thread shut again. False when the claim was already
+        taken and nothing was sent, so a caller that logs what it said can stay quiet.
         """
         if not await self._claim(tracked_item_id, note_key):
             logger.info(
                 "%s has already been announced on tracked item %s", note_key, tracked_item_id
             )
-            return
+            return False
 
         try:
             await self._threads.post(thread_id=thread_id, panel=panel, notify=notify)
@@ -115,6 +118,7 @@ class ClaimedLine:
         # one. The closing header lands here a moment after the sync shut the thread it is
         # describing, so without this the thread the header calls closed is open.
         await self._shut_again.again(tracked_item_id=tracked_item_id, thread_id=thread_id)
+        return True
 
     async def _claim(self, tracked_item_id: int, note_key: str) -> bool:
         async with self._sessionmaker() as session, session.begin():

@@ -14,6 +14,7 @@ of that, and the filter is exactly what was missing.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import pytest
@@ -610,6 +611,31 @@ class TestWhenItIsSaid:
             .where(MirroredNote.note_key == "ready:900002")
         )
         assert held == 1, "the claim that makes it say it once was not taken"
+
+    async def test_a_repeated_delivery_logs_the_telling_once(
+        self,
+        registered: Repository,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The retry posts nothing, so a second "telling" line would claim a message that was
+        never sent, right after the line saying it was already announced."""
+        threads = FakeThreadGateway()
+        handle = handler(db_sessionmaker, threads)
+        await handle("opened", payloads.pull_request_event("opened"), 900_001)
+        marked = ready()
+
+        with caplog.at_level(logging.INFO, logger="shannon.services.sync.draft_lines"):
+            await handle("ready_for_review", marked, 900_002)
+            await handle("ready_for_review", marked, 900_002)
+
+        telling = [
+            record
+            for record in caplog.records
+            if record.name == "shannon.services.sync.draft_lines"
+            and "telling" in record.getMessage()
+        ]
+        assert len(telling) == 1
 
     async def test_a_second_trip_through_draft_says_it_again(
         self, registered: Repository, db_sessionmaker: async_sessionmaker[AsyncSession]

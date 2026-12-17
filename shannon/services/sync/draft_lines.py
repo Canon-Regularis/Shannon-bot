@@ -159,7 +159,7 @@ class DraftSwitchLine:
                 teams=teams if self._half.rings_roles else (),
             )
 
-        await self._line.say_once(
+        posted = await self._line.say_once(
             tracked_item_id=arrival.tracked_item_id,
             thread_id=arrival.thread_id,
             # Keyed on the delivery, like every other announcer, and on the half as well so the
@@ -176,14 +176,16 @@ class DraftSwitchLine:
             ),
             notify=audience.notify,
         )
-        logger.info(
-            "%s#%s: %s, telling %s and %s",
-            snapshot.repository.full_name,
-            snapshot.number,
-            self._half.action,
-            [person.login for person in people],
-            [team.login for team in teams],
-        )
+        # A retried delivery finds the claim taken and posts nothing, so it told nobody.
+        if posted:
+            logger.info(
+                "%s#%s: %s, telling %s and %s",
+                snapshot.repository.full_name,
+                snapshot.number,
+                self._half.action,
+                [person.login for person in people],
+                [team.login for team in teams],
+            )
 
 
 def _thrown(arrival: Arrival, half: Half) -> PullRequestSnapshot | None:
