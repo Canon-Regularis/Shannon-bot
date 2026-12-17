@@ -1,4 +1,4 @@
-"""Moving an item through the workflow: its status and its priority.
+"""Moving an item through the workflow: its status, its priority and its other labels.
 
 GitHub is written first and Discord second, which the requirements ask for and which is also the
 only order that can be recovered from. The labels are the record; the stored status and the
@@ -198,10 +198,11 @@ class LabelsItems(Protocol):
 
 
 class ItemWorkflow:
-    """Backs the status and priority commands.
+    """Backs `/status`, `/priority`, `/label`, `/unlabel` and the board poller's moves.
 
-    Every one of them is the same three steps with a different label: read the item as GitHub
-    has it, put the labels right there, then bring the stored copy and the thread into line.
+    Every write is the same three steps with a different label: read the item as GitHub has it,
+    put the labels right there, then bring the stored copy and the thread into line. It also
+    fills the label picker of `/label` and `/unlabel` with the labels the repository has.
     """
 
     def __init__(
@@ -328,20 +329,24 @@ class ItemWorkflow:
         # is what gets it a second go.
         #
         # Both directions, and it used to be only one. Leaving DONE has to give the thread
-        # back, and a refused unlock had nothing anywhere to try it again: the row already
-        # says the new status, so the branch below never touches the lock either, and
-        # `PullRequestPolicy.locked` returns None so no sync, webhook or `/pr` ever unlocks a
-        # pull request's thread. One 503 shut a reopened pull request against the discussion
-        # it had just been reopened for, permanently, while every later command answered that
-        # it was already where it was being put.
+        # back, and a refused unlock had nothing to try it again soon: the row already says
+        # the new status, so `_change_status` would not touch the lock either. A status
+        # command's render is told to leave the lock alone, so apart from this branch only a
+        # later sync gives a pull request's thread back, where `PullRequestPolicy.shut` answers
+        # False for an open one off DONE: a delivery, `/pr`, `/priority` or `/label`. Nothing
+        # says one is coming. One 503 left a reopened pull request shut against the discussion
+        # it had just been reopened for, while every later status command answered that it was
+        # already where it was being put.
         #
-        # A closed issue cannot reach here asking to be unlocked: the guard above refuses any
-        # status but DONE for one. That argument covered issues and only issues, and a pull
-        # request has no such guard - so a MERGED one, whose thread the webhook shut on the
-        # merge and whose row can still read IN_REVIEW because `PullRequestPolicy.status_for`
-        # leaves the status alone, reached here asking for a status that is not DONE and had
-        # its thread handed back. Nothing shuts it again: `locked` answers None on every sync
-        # and `shut_for_state` wants a DONE the row does not hold.
+        # A closed issue cannot reach here asking to be unlocked: `_refuse_conflicting_status`
+        # refuses any status but DONE for one. That argument covered issues and only issues,
+        # and a pull request has no such guard - so a MERGED one, whose thread the webhook shut
+        # on the merge and whose row can still read IN_REVIEW because
+        # `PullRequestPolicy.status_for` leaves the status alone, reached here asking for a
+        # status that is not DONE and had its thread handed back. Running the command again
+        # handed it back again. Only a later render shut it: a sync, where
+        # `PullRequestPolicy.shut` answers True for a closed one, or a status command that
+        # moved it. A merged pull request may never get either.
         #
         # So the state of the ITEM decides too, not the status alone. A reopened pull request
         # is not closed, so the case this branch exists for - a refused unlock on something
@@ -363,11 +368,12 @@ class ItemWorkflow:
                 # and decides from what that gave back.
                 #
                 # Touching the lock anyway is not a stale write that rights itself. Locking
-                # shuts a thread against a state the row no longer holds, and for a pull
-                # request nothing lifts one: `PullRequestPolicy.locked` answers None on every
-                # sync and `shut_for_state` wants a DONE the row has moved off, so no
-                # webhook, sync or `/pr` reopens it. Unlocking is no safer, because the
-                # writer that moved it may have shut the thread on purpose a moment ago.
+                # shuts a thread against a state the row no longer holds. For an open pull
+                # request off DONE it stays shut until a later sync, where
+                # `PullRequestPolicy.shut` answers False, or until somebody asks for the
+                # status the row now holds, which repeats and reaches the lock below. Nothing
+                # tells anybody either is needed. Unlocking is no safer, because the writer
+                # that moved it may have shut the thread on purpose a moment ago.
                 #
                 # Raised rather than answered, and raised as its own kind. Answering with
                 # an outcome was indistinguishable from the ordinary repeat that had nothing
@@ -452,11 +458,13 @@ class ItemWorkflow:
 
             # Touched only when DONE is on one side of the move or the other, so an ordinary
             # status change still costs no Discord call. Moving an OPEN pull request out of DONE
-            # has to give the thread back: `PullRequestPolicy.shut` leaves an open one at DONE
-            # alone, so the lock `/status Done` takes is lifted by nothing else. The commands to
-            # move it back are all allowed and all reported success, and left the thread shut
-            # against the discussion they had just reopened. A closed one keeps its thread
-            # shut, for the reason `_wants_lock` gives.
+            # has to give the thread back here: the render above was told to leave the lifting
+            # to this. Otherwise the lock `/status Done` took waits for a later sync, where
+            # `PullRequestPolicy.shut` answers False, or for the same command run again, which
+            # `_repeat_status` retries the lock for. Nothing tells anybody either is needed. The
+            # commands to move it back are all allowed and all reported success, and left the
+            # thread shut against the discussion they had just reopened. A closed one keeps its
+            # thread shut, for the reason `_wants_lock` gives.
             wants_lock = _wants_lock(wanted, snapshot)
             touched = wanted is Status.DONE or previous is Status.DONE
             lock = (
@@ -1091,10 +1099,9 @@ class ItemWorkflow:
         `/status In review` from two reviewers, or from a reviewer and the board poller. The one
         that was not finishing the item read a status that was not DONE yet, so it never asked
         for the thread back, while `/status Done` locked it last. The item was left reading
-        IN_REVIEW with its thread shut, both users were told their command had worked, and
-        nothing lifted it: `PullRequestPolicy.locked` returns None, so no webhook or sync ever
-        unlocks a pull request, and `/status Done` is refused for being exactly what the race
-        made it.
+        IN_REVIEW with its thread shut, and both users were told their command had worked. It
+        stayed shut until a later sync of the pull request, where `PullRequestPolicy.shut` answers
+        False, or until somebody ran `/status In review` again, which nothing told them to do.
         """
         async with self._sessionmaker() as session, session.begin():
             item = await TrackedItemStore(session).get_by_id(found.tracked_item_id, lock=True)
@@ -1113,8 +1120,8 @@ class ItemWorkflow:
     async def _write_the_lock_down(self, tracked_item_id: int, thread_id: int, lock: _Lock) -> None:
         """Tell the row what this command just made the thread, so the sync path stops asking.
 
-        These commands own the lock on a pull request: nothing else takes one, and the sync is
-        told to leave it alone on this path so a refusal reaches the person who ran the command
+        These commands own the lock on an open pull request: no payload asks for one, and the sync
+        is told to leave it alone on this path so a refusal reaches the person who ran the command
         rather than failing everything before it. The row is how the two halves agree. Without
         this it never hears, so it goes on reading a finished pull request as one whose thread
         has not been shut: every later delivery asks Discord to shut a thread already shut, and

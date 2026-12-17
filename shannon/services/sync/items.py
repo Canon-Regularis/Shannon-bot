@@ -142,11 +142,20 @@ class SyncsItems(Protocol):
 
         `settles_the_lock` is False for a caller that takes the lock itself afterwards.
 
-        Only `/status Done` and the commands beside it do, and they own it: they decide the status
-        the lock follows from, they report a refusal to the person who ran them rather than
-        failing everything before it, and they lock the thread the render actually wrote to. A
-        second attempt from in here would take the refusal away from them and fail the command
+        Only `/status Done` and the commands beside it do. The flag hands them two things:
+        lifting a lock, and the shut decided from the row for a pull request at DONE. They decide
+        the status the lock follows from, they report a refusal to the person who ran them rather
+        than failing everything before it, and they lock the thread the render actually wrote to.
+        A second attempt from in here would take the refusal away from them and fail the command
         for something they were built to survive.
+
+        Two shuts still run whatever the flag says: the one a closed item's payload asks for, and
+        the one a stale answer finds still owed. A closed item moved between two statuses that
+        are not DONE gets no lock from the caller, which touches it only when DONE is on one side
+        of the move, so the sync's is the only one. The one owed on a stale answer follows the
+        row, which the caller has just written. Where the caller does lock as well, its lock is a
+        second attempt, and a bad moment on the sync's fails the command like any other failed
+        render.
         """
         ...
 
@@ -398,14 +407,16 @@ class ItemSyncService:
         # open thread. Not because the bot cannot write to a locked one, which it can and which
         # `test_a_locked_thread_still_accepts_metadata_updates` pins: because a reader arriving
         # mid-sync should never find a thread locked against a state it has not been given yet.
-        # `settles_the_lock` gates this as well as the shut at the end, and the two are the same
-        # promise read in both directions. A caller that says it will take the lock itself owns
-        # both halves of it: `/status Done` and the commands beside it decide the status the lock
-        # follows from and report a refusal to the person who ran them. Reaching in here to give
-        # a thread back would take that refusal away from them, and worse, it fails the command
-        # outright, because a transient refusal is not caught below. Nothing noticed until a
-        # pull request started answering False on every open delivery; before that this branch
-        # was reached only by an issue, and a command may not put an open issue anywhere.
+        # `settles_the_lock` gates this as well as `shut_by_the_row` at the end, and the two are
+        # the same promise read in both directions. The shut a closed payload asks for is not
+        # gated, for the reason `SyncsItems.sync` gives. A caller that says it will take the lock
+        # itself owns both of those: `/status Done` and the commands beside it decide
+        # the status the lock follows from and report a refusal to the person who ran them.
+        # Reaching in here to give a thread back would take that refusal away from them, and
+        # worse, it fails the command outright, because a transient refusal is not caught below.
+        # Nothing noticed until `PullRequestPolicy.shut` started answering False for an open one
+        # off DONE; before that this branch was reached only by an issue, and a command may not
+        # put an open issue anywhere.
         if settles_the_lock and wants_shut is False and state.thread_id is not None:
             # A thread that has been deleted is rebuilt by the write below, and a new thread is
             # never locked. Letting this raise instead would stop the rebuild ever running: an
@@ -475,18 +486,18 @@ class ItemSyncService:
         )
 
         # Or a thread has just been opened, and one this bot opens belongs in the state the item
-        # is in. For a pull request the payload cannot say what that is: its lock is taken by
-        # `/status Done` alone and lives in the row. So a finished pull request whose thread
-        # somebody deleted came back with a replacement anybody could post in, above a block
-        # reading DONE, and nothing here ever shut one, because `PullRequestPolicy.locked`
-        # answers None for every snapshot and both calls that could have are skipped on that.
-        # Running `/status Done` again does restore it, and nothing tells anybody to.
+        # is in. For an open pull request the payload cannot say what that is: its lock is taken
+        # by `/status Done` alone and lives in the row. So a pull request finished that way whose
+        # thread somebody deleted came back with a replacement anybody could post in, above a
+        # block reading DONE, and nothing here ever shut one, because `PullRequestPolicy.shut`
+        # answers None for an open one at DONE and both calls that could have are skipped on
+        # that. Running `/status Done` again does restore it, and nothing tells anybody to.
         #
-        # The policy is asked rather than read off `locked` answering None, which a ticket does
+        # The policy is asked rather than read off `shut` answering None, which a ticket does
         # too and for the opposite reason. A card in the Done column is DONE on the row because
         # the board says so and nobody shut its thread; shutting a replacement would invent a
         # lock the original never had, and nothing would ever take it off again, which is the
-        # thread nobody can answer in that `TicketPolicy.locked` refuses to make.
+        # thread nobody can answer in that `TicketPolicy.shut` refuses to make.
         #
         # Decided from what the row remembers rather than from whether this attempt was the one
         # that opened the thread. That was true for exactly one delivery attempt, and three
@@ -495,8 +506,9 @@ class ItemSyncService:
         # written to. Any of them and the retry found the thread already there, asked for
         # nothing, and recorded the delivery handled, which left the replacement open for good.
         #
-        # An ordinary delivery for a finished pull request still costs no Discord call, because
-        # the row says the thread is already shut. That is what answering None was protecting.
+        # An ordinary delivery for an open pull request at DONE still costs no Discord call,
+        # because the row says the thread is already shut. That is what answering None was
+        # protecting.
         #
         # `written.created` as well as the row, because the row was read before the write and a
         # thread opened since is not the thread it was describing. `claim_thread` clears the
