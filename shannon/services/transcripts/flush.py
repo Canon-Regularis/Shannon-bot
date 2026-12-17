@@ -21,7 +21,7 @@ from shannon.db.stores.user_links import UserLinkStore
 from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.threads import PostsToThread
 from shannon.domain.errors import ShannonError
-from shannon.services.locating import NotAnItemThreadError, locate
+from shannon.services.locating import locate_item
 from shannon.services.stopping import StopSignal
 from shannon.services.transcripts.lines import Tagged, TranscriptLine
 from shannon.services.transcripts.publish import TranscriptPublisher
@@ -208,11 +208,12 @@ class TranscriptFlusher:
         return claim if claimed else None
 
     async def _publish(self, batch: PendingBatch, claim: _Claim) -> None:
-        try:
-            found = await locate(self._sessionmaker, batch.discord_thread_id)
-        except NotAnItemThreadError:
-            # The item or its thread pointer has gone since the messages were captured, so
-            # nothing will ever make this batch sendable. Dropped rather than held.
+        # By the item's id, not the conversation's thread: a relocation moves the item to a new
+        # thread, and what was said in the old one is still the item's to publish.
+        found = await locate_item(self._sessionmaker, batch.tracked_item_id)
+        if found is None:
+            # The item was deleted after this pass claimed the batch, so nothing will ever make
+            # it sendable. Dropped rather than held.
             logger.info(
                 "conversation %s has no item any more, dropping what it was holding",
                 batch.conversation_id,

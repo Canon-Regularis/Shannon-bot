@@ -10,6 +10,7 @@ keeping the rows at all.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 
@@ -17,8 +18,14 @@ import pytest
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from shannon.db.models import LoggedConversation, LoggedMessage, Repository, UserLink
-from shannon.db.stores.conversations import ConversationStore
+from shannon.db.models import (
+    LoggedConversation,
+    LoggedMessage,
+    Repository,
+    TrackedItem,
+    UserLink,
+)
+from shannon.db.stores.conversations import ConversationStore, PendingBatch
 from shannon.db.stores.user_links import UserLinkStore
 from shannon.discord_bot.capture import CapturedMessage
 from shannon.github.errors import GitHubRateLimitError
@@ -595,31 +602,69 @@ class TestWhenGitHubSaysNo:
         assert log.is_logging(logging_thread) is True
 
 
-class TestWhenTheItemHasGone:
-    async def test_the_batch_is_dropped_rather_than_held_for_ever(
+class TestWhenTheItemHasMovedOrGone:
+    async def test_a_relocated_item_still_gets_what_its_old_thread_said(
         self,
         log: ConversationLog,
         flusher: TranscriptFlusher,
         logging_thread: int,
+        registered: Repository,
         github: FakeGitHubClient,
         db_session: AsyncSession,
         clock: list[datetime],
     ) -> None:
-        """Nothing will ever make it sendable, so holding it would mean retrying for ever."""
-        await say(log, logging_thread, "one")
-        item = await db_session.scalar(select(LoggedConversation))
-        assert item is not None
+        """A /set_channel mid-batch moves the item's pointer, not the conversation. The words
+        were said in the old thread, so the comment links there."""
+        await say(log, logging_thread, "said before the move")
         await db_session.execute(
-            update(LoggedConversation)
-            .where(LoggedConversation.id == item.id)
-            .values(discord_thread_id=999999)
+            update(TrackedItem)
+            .where(TrackedItem.discord_thread_id == logging_thread)
+            .values(discord_thread_id=888888)
         )
         await db_session.commit()
         clock[0] = AT + QUIET
 
         await flusher.flush_once()
 
+        assert len(github.comments) == 1
+        where, number, body = github.comments[0]
+        assert (where, number) == (FULL_NAME, 7)
+        assert "said before the move" in body
+        assert f"/channels/{registered.discord_guild_id}/{logging_thread}" in body
+        db_session.expire_all()
+        assert await waiting(db_session) == 0
+
+    async def test_an_item_deleted_mid_flush_drops_the_batch(
+        self,
+        log: ConversationLog,
+        flusher: TranscriptFlusher,
+        logging_thread: int,
+        github: FakeGitHubClient,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        clock: list[datetime],
+    ) -> None:
+        """A narrow race: the item row goes after the pass claimed the batch. Nothing will
+        ever make it sendable, so holding it would mean retrying for ever."""
+        take = flusher._take
+
+        async def take_then_delete_the_item(batch: PendingBatch, now: datetime) -> object:
+            claim = await take(batch, now)
+            async with db_sessionmaker() as session, session.begin():
+                await session.execute(delete(TrackedItem))
+            return claim
+
+        monkeypatch.setattr(flusher, "_take", take_then_delete_the_item)
+        await say(log, logging_thread, "one")
+        clock[0] = AT + QUIET
+
+        with caplog.at_level(logging.INFO, logger="shannon.services.transcripts.flush"):
+            await flusher.flush_once()
+
         assert github.comments == []
+        assert "has no item any more, dropping what it was holding" in caplog.text
         db_session.expire_all()
         assert await waiting(db_session) == 0
 

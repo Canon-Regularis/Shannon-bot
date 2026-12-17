@@ -7,7 +7,8 @@ copy here is what the next caller reuses, rather than writing another.
 
 Thread to item is `locate`, asked first by every command run inside a thread: the workflow
 commands, the people commands, `/regenerate` and the conversation log. It belongs to no single
-service, so it is not kept in any one of them.
+service, so it is not kept in any one of them. `locate_item` gives the same answer from the
+item's id, for the transcript flusher, whose conversation can outlive the thread it began in.
 
 What is NOT here is anything a caller does with the answer. The note mirror goes on to resolve
 the mentions in a body and the others do not; that part stays where it is, because sharing it
@@ -127,17 +128,33 @@ async def locate(sessionmaker: async_sessionmaker[AsyncSession], thread_id: int)
     relationship, and an async session cannot load one on attribute access.
     """
     async with sessionmaker() as session:
-        item = await TrackedItemStore(session).get_by_thread(thread_id)
-        repository = (
-            await RepositoryStore(session).get_by_id(item.repository_id)
-            if item is not None
-            else None
+        found = await _found(session, await TrackedItemStore(session).get_by_thread(thread_id))
+    if found is None:
+        raise NotAnItemThreadError(
+            "Run this inside the thread of a pull request or issue this bot is tracking."
         )
-        if item is None or repository is None:
-            raise NotAnItemThreadError(
-                "Run this inside the thread of a pull request or issue this bot is tracking."
-            )
-        return FoundItem.of(item, repository)
+    return found
+
+
+async def locate_item(
+    sessionmaker: async_sessionmaker[AsyncSession], tracked_item_id: int
+) -> FoundItem | None:
+    """The item behind an id, or None where it has been deleted.
+
+    For a caller that kept the item's id, not the thread it was in. A relocation moves the item
+    to a new thread, so a thread asked about afterwards matches nothing, while the id does.
+    """
+    async with sessionmaker() as session:
+        return await _found(session, await TrackedItemStore(session).get_by_id(tracked_item_id))
+
+
+async def _found(session: AsyncSession, item: TrackedItem | None) -> FoundItem | None:
+    repository = (
+        await RepositoryStore(session).get_by_id(item.repository_id) if item is not None else None
+    )
+    if item is None or repository is None:
+        return None
+    return FoundItem.of(item, repository)
 
 
 @dataclass(frozen=True, slots=True)
