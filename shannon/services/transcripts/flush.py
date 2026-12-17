@@ -351,4 +351,5 @@ class TranscriptFlusher:
             logger.warning(
                 "could not say in thread %s that a transcript was dropped",
                 batch.discord_thread_id,
+                exc_info=True,
             )

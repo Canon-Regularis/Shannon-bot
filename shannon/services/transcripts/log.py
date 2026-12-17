@@ -157,7 +157,9 @@ class ConversationLog:
         try:
             await self._threads.post(thread_id=thread_id, panel=Panel.of_text(STOPPED))
         except Exception:
-            logger.warning("could not say in thread %s that logging stopped", thread_id)
+            logger.warning(
+                "could not say in thread %s that logging stopped", thread_id, exc_info=True
+            )
         return found.full_name, found.number
 
     async def capture(self, message: CapturedMessage) -> None:

@@ -1065,7 +1065,9 @@ async def test_a_thread_that_will_not_take_the_give_up_notice(
             await flusher.flush_once()
             clock[0] = clock[0] + FLUSH_RETRY_AFTER
 
-    assert "could not say in thread" in caplog.text
+    [record] = [r for r in caplog.records if "could not say in thread" in r.getMessage()]
+    assert record.exc_info is not None, "the warning dropped why the notice failed"
+    assert record.exc_info[1] is threads.post_error
     db_session.expire_all()
     assert await waiting(db_session) == 0
 

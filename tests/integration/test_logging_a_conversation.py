@@ -175,6 +175,24 @@ class TestTurningItOff:
         assert await log.stop(thread_id=thread_id, by=LATER) == ITEM
         assert log.is_logging(thread_id) is False
 
+    async def test_a_notice_that_could_not_be_posted_says_why(
+        self,
+        log: ConversationLog,
+        thread_id: int,
+        threads: FakeThreadGateway,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A lost permission, a deleted thread and a bug would otherwise read the same."""
+        await log.start(thread_id=thread_id, by=WHO)
+        threads.post_error = RuntimeError("Discord said no")
+
+        with caplog.at_level("WARNING", logger="shannon.services.transcripts.log"):
+            await log.stop(thread_id=thread_id, by=LATER)
+
+        [record] = [r for r in caplog.records if "could not say in thread" in r.getMessage()]
+        assert record.exc_info is not None, "the warning dropped why the notice failed"
+        assert record.exc_info[1] is threads.post_error
+
     async def test_it_can_be_logged_again_afterwards(
         self, log: ConversationLog, thread_id: int
     ) -> None:
