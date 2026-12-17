@@ -232,6 +232,7 @@ CI runs these checks. Run them yourself before every push:
 uv run ruff check . && uv run ruff format --check .
 uv run mypy
 uv run pyright
+uv run lint-imports                            # the layer order, see ARCHITECTURE.md
 uv run pytest -q --cov                         # needs SHANNON_TEST_DATABASE_URL, see above
 SHANNON_TEST_DATABASE_URL= uv run pytest -q    # the suite with the integration tier skipped
 ```

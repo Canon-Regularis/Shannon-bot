@@ -89,9 +89,10 @@ an adapter.
 
 ### The import rule
 
-The rule is mostly kept by hand. Four tests check `config.py`, `domain/`, `github/` and `services/`,
-and nothing checks the other layers. #203 is a draft issue that proposes a checker for all of them.
-These things hold it:
+CI checks the layer order with `lint-imports`, against the contracts under `[tool.importlinter]` in
+[pyproject.toml](pyproject.toml) (#203). They hold the order above, keep `api/` and `commands/`
+apart, keep `github/` off the database, and keep FastAPI, discord.py and SQLAlchemy in their
+layers. Four tests hold what a contract cannot say. These things hold it:
 
 - `domain/` imports nothing but the standard library and itself. This lets the unit tests run with
   no database and no network. A test checks it

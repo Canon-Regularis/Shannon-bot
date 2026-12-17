@@ -386,6 +386,7 @@ CI runs these checks:
 uv run ruff check . && uv run ruff format --check .
 uv run mypy                          # strict on shannon, relaxed on tests
 uv run pyright                       # the engine behind Pylance, so the editor agrees
+uv run lint-imports                  # the layer order in ARCHITECTURE.md
 uv run pytest -q --cov
 ```
 
