@@ -9,13 +9,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
-from types import SimpleNamespace
 
 import aiohttp
 import discord
 import pytest
 from discord import app_commands
 
+from shannon.discord_bot.capture import CapturedMessage
 from shannon.discord_bot.client import ShannonBot, build_intents
 from shannon.discord_bot.responses import refused
 from tests.fakes.discord_objects import FakeAuthor, FakeChannel, FakeInteraction, a_message
@@ -31,7 +31,7 @@ def a_command(name: str) -> app_commands.Command:
 
 @pytest.fixture
 def bot() -> ShannonBot:
-    return ShannonBot(explain_error=str)
+    return ShannonBot(explain_error=lambda error: refused(str(error)))
 
 
 async def test_every_installed_command_reaches_the_tree(
@@ -130,7 +130,7 @@ class TestWhatTheGatewayIsAskedFor:
     def test_the_client_does_not_chunk_every_server_before_it_is_ready(self) -> None:
         """discord.py reads `members` as a request to chunk, so this follows from the first
         test rather than being set anywhere. Pinned because it is the expensive half."""
-        client = ShannonBot(explain_error=lambda error: "no")
+        client = ShannonBot(explain_error=lambda error: refused("no"))
 
         assert client._connection._chunk_guilds is False
 
@@ -138,7 +138,7 @@ class TestWhatTheGatewayIsAskedFor:
         """What makes `message_content` affordable where `members` was not, and the claim
         `build_intents` now rests its case on. Chunking is what delays READY, and READY is what
         the delivery worker waits for before it writes anything."""
-        client = ShannonBot(explain_error=lambda error: "no", capture_messages=True)
+        client = ShannonBot(explain_error=lambda error: refused("no"), capture_messages=True)
 
         assert client._connection._chunk_guilds is False
 
@@ -156,10 +156,10 @@ class TestWhetherDiscordCanBeReached:
     """
 
     async def test_a_client_that_has_never_connected_is_down(self) -> None:
-        assert ShannonBot(explain_error=lambda error: "no").gateway_is_up() is False
+        assert ShannonBot(explain_error=lambda error: refused("no")).gateway_is_up() is False
 
     async def test_it_comes_up_when_the_cache_is_filled(self) -> None:
-        bot = ShannonBot(explain_error=lambda error: "no")
+        bot = ShannonBot(explain_error=lambda error: refused("no"))
         _pretend_the_cache_is_filled(bot)
 
         await bot.on_ready()
@@ -168,7 +168,7 @@ class TestWhetherDiscordCanBeReached:
 
     async def test_it_goes_down_when_the_connection_does(self) -> None:
         """The half `is_ready` cannot answer."""
-        bot = ShannonBot(explain_error=lambda error: "no")
+        bot = ShannonBot(explain_error=lambda error: refused("no"))
         _pretend_the_cache_is_filled(bot)
         await bot.on_ready()
 
@@ -180,7 +180,7 @@ class TestWhetherDiscordCanBeReached:
     async def test_it_comes_back_on_a_resumed_session(self) -> None:
         """A reconnection that resumes sends this and no READY, so watching only for READY would
         leave a gateway that is up reading as down until something forced a fresh session."""
-        bot = ShannonBot(explain_error=lambda error: "no")
+        bot = ShannonBot(explain_error=lambda error: refused("no"))
         _pretend_the_cache_is_filled(bot)
         await bot.on_ready()
         await bot.on_disconnect()
@@ -201,7 +201,7 @@ class TestBeingToldAChannelHasGone:
 
     async def test_the_channel_is_passed_on(self) -> None:
         gone: list[int] = []
-        bot = ShannonBot(explain_error=lambda error: "no")
+        bot = ShannonBot(explain_error=lambda error: refused("no"))
         bot.tell_when_a_channel_goes(lambda channel_id: _record(gone, channel_id))
 
         await bot.on_guild_channel_delete(_channel(4242))
@@ -209,7 +209,9 @@ class TestBeingToldAChannelHasGone:
         assert gone == [4242]
 
     async def test_nothing_wired_in_is_not_an_error(self) -> None:
-        await ShannonBot(explain_error=lambda error: "no").on_guild_channel_delete(_channel(1))
+        await ShannonBot(explain_error=lambda error: refused("no")).on_guild_channel_delete(
+            _channel(1)
+        )
 
     async def test_a_failure_letting_go_does_not_reach_discord(
         self, caplog: pytest.LogCaptureFixture
@@ -220,7 +222,7 @@ class TestBeingToldAChannelHasGone:
         async def refuses(channel_id: int) -> None:
             raise RuntimeError("the database went away")
 
-        bot = ShannonBot(explain_error=lambda error: "no")
+        bot = ShannonBot(explain_error=lambda error: refused("no"))
         bot.tell_when_a_channel_goes(refuses)
 
         with caplog.at_level("WARNING", logger="shannon.discord_bot.client"):
@@ -246,7 +248,7 @@ class TestBeingToldAChannelHasGone:
             await released.wait()
             now -= 1
 
-        bot = ShannonBot(explain_error=lambda error: "no")
+        bot = ShannonBot(explain_error=lambda error: refused("no"))
         bot.tell_when_a_channel_goes(slowly)
 
         letting_go = [
@@ -263,7 +265,7 @@ class TestBeingToldAChannelHasGone:
 
 class TestTheBackstopItself:
     async def test_discord_going_away_mid_reply_is_one_line_not_a_raise(
-        self, caplog: pytest.LogCaptureFixture
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Issue #269. discord.py re-raises a dropped connection raw rather than as one of its
         own errors. Raised from here it was a stray-task traceback; swallowed, nothing would say
@@ -274,10 +276,15 @@ class TestTheBackstopItself:
         async def disconnected(*_args: object, **_kwargs: object) -> None:
             raise aiohttp.ServerDisconnectedError()
 
-        interaction.response.send_message = disconnected
+        monkeypatch.setattr(interaction.response, "send_message", disconnected)
 
         with caplog.at_level("WARNING", logger="shannon.discord_bot.client"):
-            await bot.tree.on_error(interaction, app_commands.AppCommandError("boom"))
+            # discord.Interaction is a concrete class, so no stand-in can be typed as one, and
+            # this is discord.py's own handler, whose signature cannot be changed to accept it.
+            await bot.tree.on_error(
+                interaction,  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
+                app_commands.AppCommandError("boom"),
+            )
 
         [warning] = [r for r in caplog.records if r.levelname == "WARNING"]
         assert "could not reach Discord to answer the failed slash command" in warning.getMessage()
@@ -285,9 +292,15 @@ class TestTheBackstopItself:
         assert warning.exc_info is None
 
 
-def _channel(channel_id: int):
+class _GoneChannel(discord.abc.GuildChannel):
     """Enough of a Discord channel for the listener, which reads one attribute."""
-    return SimpleNamespace(id=channel_id)
+
+    def __init__(self, channel_id: int) -> None:
+        self.id = channel_id
+
+
+def _channel(channel_id: int) -> discord.abc.GuildChannel:
+    return _GoneChannel(channel_id)
 
 
 def _pretend_the_cache_is_filled(bot: ShannonBot) -> None:
@@ -308,7 +321,7 @@ class TestBeingToldAThreadHasGone:
 
     async def test_the_id_is_passed_on(self) -> None:
         gone: list[int] = []
-        bot = ShannonBot(explain_error=lambda error: "no")
+        bot = ShannonBot(explain_error=lambda error: refused("no"))
         bot.tell_when_a_thread_goes(lambda thread_id: _record(gone, thread_id))
 
         await bot.on_raw_thread_delete(_deleted(4242))
@@ -317,7 +330,9 @@ class TestBeingToldAThreadHasGone:
 
     async def test_nothing_wired_in_is_not_an_error(self) -> None:
         """The client is built before the thing that owns the rows exists."""
-        await ShannonBot(explain_error=lambda error: "no").on_raw_thread_delete(_deleted(4242))
+        await ShannonBot(explain_error=lambda error: refused("no")).on_raw_thread_delete(
+            _deleted(4242)
+        )
 
     async def test_a_failure_letting_go_does_not_reach_discord(
         self, caplog: pytest.LogCaptureFixture
@@ -330,7 +345,7 @@ class TestBeingToldAThreadHasGone:
         async def refuses(thread_id: int) -> None:
             raise TimeoutError
 
-        bot = ShannonBot(explain_error=lambda error: "no")
+        bot = ShannonBot(explain_error=lambda error: refused("no"))
         bot.tell_when_a_thread_goes(refuses)
 
         with caplog.at_level("WARNING", logger="shannon.discord_bot.client"):
@@ -364,7 +379,7 @@ class TestBeingToldAThreadHasGone:
             await released.wait()
             now -= 1
 
-        bot = ShannonBot(explain_error=lambda error: "no")
+        bot = ShannonBot(explain_error=lambda error: refused("no"))
         bot.tell_when_a_thread_goes(slowly)
 
         letting_go = [asyncio.create_task(bot.on_raw_thread_delete(_deleted(n))) for n in range(50)]
@@ -412,6 +427,7 @@ async def test_a_per_message_allow_list_still_cannot_reach_everyone(bot: Shannon
     """
     one_message = discord.AllowedMentions(users=[discord.Object(id=555)])
 
+    assert bot.allowed_mentions is not None
     merged = bot.allowed_mentions.merge(one_message).to_dict()
 
     assert "everyone" not in merged["parse"]
@@ -430,7 +446,7 @@ class RecordingCapture:
         self.armed = armed if armed is not None else {THREAD}
         self.error = error
         self.asked: list[int] = []
-        self.awaited: list[object] = []
+        self.awaited: list[CapturedMessage] = []
         self.said_nothing: list[int] = []
         self.forgotten: list[list[int]] = []
 
@@ -441,7 +457,7 @@ class RecordingCapture:
     def nothing_to_capture(self, thread_id: int) -> None:
         self.said_nothing.append(thread_id)
 
-    async def capture(self, message: object) -> None:
+    async def capture(self, message: CapturedMessage) -> None:
         self.awaited.append(message)
         if self.error is not None:
             raise self.error

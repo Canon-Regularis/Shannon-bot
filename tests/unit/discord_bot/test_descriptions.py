@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime
+from typing import TypedDict
 
 import pytest
 
@@ -38,7 +39,22 @@ REPO = RepositorySnapshot(
     name="Shannon-bot",
     html_url="https://github.com/Canon-Regularis/Shannon-bot",
 )
-COMMON = {
+
+
+class Common(TypedDict):
+    """The fields a pull request and an issue share, typed so each is checked against both."""
+
+    repository: RepositorySnapshot
+    github_object_id: int
+    number: int
+    title: str
+    html_url: str
+    state: str
+    author: Actor
+    updated_at: datetime
+
+
+COMMON: Common = {
     "repository": REPO,
     "github_object_id": 100,
     "number": 79,
@@ -68,8 +84,12 @@ def block(body: str, snapshot: PullRequestSnapshot | IssueSnapshot = PULL_REQUES
     Trimmed here rather than raw, because trimming moved out of the renderer and into the panel
     when the block became a card: the renderer says everything and the send decides what fits.
     """
-    render = format_issue if isinstance(snapshot, IssueSnapshot) else format_pull_request
-    card = render(replace(snapshot, body=body), status=Status.NOT_REVIEWED, priority=Priority.UNSET)
+    shown = replace(snapshot, body=body)
+    card = (
+        format_issue(shown, status=Status.NOT_REVIEWED, priority=Priority.UNSET)
+        if isinstance(shown, IssueSnapshot)
+        else format_pull_request(shown, status=Status.NOT_REVIEWED, priority=Priority.UNSET)
+    )
     return card.trimmed().text
 
 
@@ -79,8 +99,12 @@ def described(
     snapshot: PullRequestSnapshot | IssueSnapshot = PULL_REQUEST,
 ) -> str:
     """What stands under the label once the names the server knows are swapped in. Issue #259."""
-    render = format_issue if isinstance(snapshot, IssueSnapshot) else format_pull_request
-    card = render(replace(snapshot, body=body), status=Status.NOT_REVIEWED, mentions=mentions)
+    shown = replace(snapshot, body=body)
+    card = (
+        format_issue(shown, status=Status.NOT_REVIEWED, mentions=mentions)
+        if isinstance(shown, IssueSnapshot)
+        else format_pull_request(shown, status=Status.NOT_REVIEWED, mentions=mentions)
+    )
     return card.trimmed().text.split(f"{LABEL}\n")[1]
 
 
