@@ -19,12 +19,9 @@ from shannon.domain.errors import (
     NotRegisteredError,
     RepositoryMismatchError,
 )
+from shannon.github import people
 
 logger = logging.getLogger(__name__)
-
-# The only permission that may unbind. GitHub folds `maintain` into `write` and `triage` into
-# `read` before answering, so this is the whole of the admin tier.
-ADMIN = "admin"
 
 
 class ReadsPermissions(Protocol):
@@ -75,7 +72,7 @@ class RepositoryUnregistrationService:
 
         owner, _, name = stored.repo_name.partition("/")
         permission = await self._github.permission_for(owner, name, login)
-        if permission != ADMIN:
+        if permission != people.ADMIN:
             logger.info(
                 "refusing to unregister %s for github:%s, who has %r",
                 stored.repo_name,
