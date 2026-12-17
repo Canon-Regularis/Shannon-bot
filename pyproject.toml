@@ -259,7 +259,8 @@ ignore_errors = true
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
 include = ["shannon", "tests"]
-# The same ratchet, in pyright's dialect. The two lists differ because the two tools do.
+# The same ratchet, in pyright's dialect. Every file mypy exempts is exempt here too, and
+# tests/unit/test_the_checker_exemption_lists.py holds the two lists to that.
 ignore = [
     # Not on this list because it is old. It is here because `FakeInteraction` cannot satisfy
     # `discord.Interaction`, which is a concrete generic class, so every command test in the
@@ -271,20 +272,23 @@ ignore = [
     # `InteractionResponse`, pyright compares the descriptor itself when matching a protocol
     # and reports `is_done` as absent. A read-only property member and a plain attribute member
     # both fail the same way, so nothing that has to call `reply()` can be typed this way.
-    "tests/unit/commands/test_people_commands.py",
-    "tests/unit/commands/test_label_commands.py",
-    "tests/unit/commands/test_conversation_commands.py",
     "tests/unit/commands/test_command_errors.py",
+    "tests/unit/commands/test_label_commands.py",
     "tests/unit/commands/test_link_team_command.py",
     "tests/unit/commands/test_mentions_command.py",
     "tests/unit/commands/test_refresh_command.py",
+    "tests/unit/commands/test_workflow_commands.py",
+    "tests/unit/discord_bot/test_responses.py",
+    # Exempt from pyright only. mypy passes these because their helpers have no return annotation,
+    # which mypy reads as `Any` and pyright infers, so only pyright sees the `FakeInteraction`.
+    # mypy still checks the rest of each file, so it keeps gating them.
+    "tests/unit/commands/test_conversation_commands.py",
+    "tests/unit/commands/test_people_commands.py",
     "tests/unit/commands/test_regenerate_command.py",
     "tests/unit/commands/test_register_command.py",
     "tests/unit/commands/test_set_channel_command.py",
     "tests/unit/commands/test_sync_link_command.py",
     "tests/unit/commands/test_unregister_command.py",
-    "tests/unit/commands/test_workflow_commands.py",
-    "tests/unit/discord_bot/test_responses.py",
 ]
 
 # Pyright honours per-rule overrides in an execution environment but NOT `typeCheckingMode`, so
