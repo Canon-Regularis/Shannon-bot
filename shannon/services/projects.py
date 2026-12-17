@@ -173,7 +173,16 @@ class MovesStatus(Protocol):
 
 
 class ReadsBoardsAndCards(ReadsBoards, ReadsOneCard, Protocol):
-    """Everything the poller asks GitHub about a board: its listing, and a card it leaves out."""
+    """Everything the poller asks GitHub about a board: its listing, what another read of it would
+    cost, and a card it leaves out."""
+
+    def can_recheck_cheaply(self, owner: str, project_number: int) -> bool:
+        """Whether another read of this board would cost a conditional request or the whole body.
+
+        The poller reads a board over and over, so it has to care what each read costs. `/refresh`
+        reads a board once, because somebody asked, and never asks this.
+        """
+        ...
 
 
 class ProjectPoller:

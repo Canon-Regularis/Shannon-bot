@@ -33,21 +33,12 @@ logger = logging.getLogger(__name__)
 class ReadsBoards(Protocol):
     """Listing what is on a project board, archived cards included and marked.
 
-    All `/refresh` asks of GitHub. The poller asks one thing more - a card the listing has stopped
-    showing, read on its own (issue #198) - and declares that where it consumes it.
+    All `/refresh` asks of GitHub. The poller asks two things more - a card the listing has stopped
+    showing, read on its own (issue #198), and what another read of a board would cost - and
+    declares them where it consumes them.
     """
 
     async def list_board_items(self, owner: str, project_number: int) -> Sequence[BoardItem]: ...
-
-    def can_recheck_cheaply(self, owner: str, project_number: int) -> bool:
-        """Whether another read of this board would cost a conditional request or the whole body.
-
-        Here rather than on a protocol of the poller's own because it is a fact about the reader's
-        last answer, and the poller is the only caller that acts on it: `/refresh` reads a board
-        once because somebody asked it to, where the poller reads one over and over and has to
-        care what each read costs.
-        """
-        ...
 
 
 def snapshot_of(

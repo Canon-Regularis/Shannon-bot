@@ -322,8 +322,8 @@ IMPLEMENTATIONS: list[tuple[type[Any], type[Any]]] = [
     # so a fake that drifts narrower than the protocol would be found by whichever caller
     # happened to use the missing method rather than here.
     (ReadsBoards, FakeBoard),
-    # Issue #198. The poller asks one thing more than `/refresh` does - a card the listing left
-    # out, read on its own - and the fake it is tested against has to answer that too.
+    # Issue #198. The poller asks more than `/refresh` does - a card the listing left out, read on
+    # its own, and what another read of a board would cost - and its fake has to answer both.
     (ReadsBoardsAndCards, HttpProjectBoards),
     (ReadsBoardsAndCards, FakeBoard),
     # Missing until #271: the three other protocols the board client is wired behind. Real side
