@@ -1119,6 +1119,30 @@ class TestAMergedPullRequestKeepsItsShutThread:
 
         assert threads.threads[thread_id].locked is True, "it unlocked merged work"
 
+    async def test_moving_a_merged_pull_request_off_done_does_not_give_the_thread_back(
+        self,
+        workflow: ItemWorkflow,
+        thread_id: int,
+        threads: FakeThreadGateway,
+        sync_service: ItemSyncService,
+        github: FakeGitHubClient,
+        pr_event,
+    ) -> None:
+        """The same rule in the other half. The row reads DONE through the merge, so a move to
+        IN_REVIEW is a change, not a repeat, and that half decided from the status alone."""
+        await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+        await workflow.set_status(thread_id=thread_id, status=Status.DONE)
+        merged = pr_event("closed", state="closed", merged=True, merged_at="2026-08-20T10:00:00Z")
+        github.pull_requests[REPO_KEY] = merged
+        await sync_service.sync(merged)
+        assert threads.threads[thread_id].locked is True
+
+        outcome = await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+
+        assert outcome.changed is True, "this was meant to take the change half"
+        assert threads.threads[thread_id].locked is True, "it unlocked merged work"
+        assert outcome.wanted_locked is True
+
     async def test_a_reopened_pull_request_still_gets_its_thread_back(
         self,
         workflow: ItemWorkflow,

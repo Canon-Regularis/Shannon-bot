@@ -341,7 +341,7 @@ class ItemWorkflow:
         # So the state of the ITEM decides too, not the status alone. A reopened pull request
         # is not closed, so the case this branch exists for - a refused unlock on something
         # reopened - still gets its second go.
-        wants_lock = wanted is Status.DONE or snapshot.closed
+        wants_lock = _wants_lock(wanted, snapshot)
         # Held across the lock this sets, because this is a Discord call the sync path never
         # makes and so never covered. An event for the same item can be in its own Discord
         # phase right now, and locking is the step where interleaving shows: it is last on
@@ -446,14 +446,14 @@ class ItemWorkflow:
                 raise
 
             # Touched only when DONE is on one side of the move or the other, so an ordinary
-            # status change still costs no Discord call. Moving OUT of DONE has to give the
-            # thread back: `PullRequestPolicy.locked` returns None on every sync, so the lock
-            # `/status Done` takes is the only one a pull request ever gets and nothing else was
-            # ever going to lift it. The commands to move it back are all allowed and all
-            # reported success, and left the thread shut against the discussion they had just
-            # reopened.
-            wants_lock = wanted is Status.DONE
-            touched = wants_lock or previous is Status.DONE
+            # status change still costs no Discord call. Moving an OPEN pull request out of DONE
+            # has to give the thread back: `PullRequestPolicy.shut` leaves an open one at DONE
+            # alone, so the lock `/status Done` takes is lifted by nothing else. The commands to
+            # move it back are all allowed and all reported success, and left the thread shut
+            # against the discussion they had just reopened. A closed one keeps its thread
+            # shut, for the reason `_wants_lock` gives.
+            wants_lock = _wants_lock(wanted, snapshot)
+            touched = wanted is Status.DONE or previous is Status.DONE
             lock = (
                 await self._set_lock(written or thread_id, wants_lock, guild_id=found.guild_id)
                 if touched
@@ -1210,6 +1210,17 @@ class ItemWorkflow:
                 written.value,
                 exc_info=True,
             )
+
+
+def _wants_lock(wanted: Status, snapshot: TrackedSnapshot) -> bool:
+    """Whether the item's thread belongs shut once it is at `wanted`.
+
+    The item's state counts, not the status alone. A merged pull request can be moved off DONE,
+    and its thread stays shut: the sync shuts a closed pull request's thread, so opening it again
+    only left merged work open until the next delivery. Both halves of `set_status` ask here,
+    because the rule was once written twice and one copy missed this.
+    """
+    return wanted is Status.DONE or snapshot.closed
 
 
 def _outcome(
