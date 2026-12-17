@@ -698,7 +698,7 @@ class ItemSyncService:
         return False
 
     async def _record(
-        self, snapshot: TrackedSnapshot, arrived: int | None = None
+        self, snapshot: TrackedSnapshot, arrived: int | None
     ) -> _SyncState | SyncResult:
         """The database half, in one transaction: work out where this goes, then write it.
 
@@ -712,7 +712,7 @@ class ItemSyncService:
             return await self._write(session, snapshot, placement, arrived)
 
     async def _resolve(
-        self, session: AsyncSession, snapshot: TrackedSnapshot, arrived: int | None = None
+        self, session: AsyncSession, snapshot: TrackedSnapshot, arrived: int | None
     ) -> _Placement | SyncResult:
         """Find the repository, the channel and the item, or give a reason there is no work."""
         object_type = self._policy.object_type
@@ -769,23 +769,7 @@ class ItemSyncService:
         # `item is not None` is what `superseded` already implies; it is written out because the
         # checker cannot carry that through the local, and everything read below is the row.
         if item is not None and superseded and item.discord_thread_id is not None:
-            logger.info(
-                "ignoring a stale %s.%s for %s#%s",
-                object_type.value,
-                snapshot.action,
-                snapshot.repository.full_name,
-                snapshot.number,
-            )
-            return SyncResult(
-                outcome=SyncOutcome.STALE,
-                tracked_item_id=item.id,
-                thread_id=item.discord_thread_id,
-                guild_id=repository.discord_guild_id,
-                message_id=item.discord_message_id,
-                # A superseded delivery is still announced - a tag line says what happened, not
-                # what is - so it carries the thread's choice as much as a current one does.
-                tracking=Tracking.of(item.tracking),
-            )
+            return self._stale(item, snapshot, repository)
 
         return _Placement(
             repository=repository,
@@ -794,12 +778,44 @@ class ItemSyncService:
             superseded=superseded,
         )
 
+    def _stale(
+        self,
+        item: TrackedItem,
+        snapshot: TrackedSnapshot,
+        repository: Repository,
+        *,
+        why: str = "",
+    ) -> SyncResult:
+        """Turn away a delivery older than what the item already shows.
+
+        Both stale checks answer through here, so a field added to the answer reaches both. The
+        checks stay at their call sites, because each decides `superseded` at a different moment.
+        """
+        logger.info(
+            "ignoring a stale %s.%s for %s#%s%s",
+            self._policy.object_type.value,
+            snapshot.action,
+            snapshot.repository.full_name,
+            snapshot.number,
+            why,
+        )
+        return SyncResult(
+            outcome=SyncOutcome.STALE,
+            tracked_item_id=item.id,
+            thread_id=item.discord_thread_id,
+            guild_id=repository.discord_guild_id,
+            message_id=item.discord_message_id,
+            # A superseded delivery is still announced - a tag line says what happened, not what
+            # is - so it carries the thread's choice as much as a current one does.
+            tracking=Tracking.of(item.tracking),
+        )
+
     async def _write(
         self,
         session: AsyncSession,
         snapshot: TrackedSnapshot,
         placement: _Placement,
-        arrived: int | None = None,
+        arrived: int | None,
     ) -> _SyncState | SyncResult:
         """Bring the stored item in line with the snapshot, and render what Discord will show."""
         object_type = self._policy.object_type
@@ -841,20 +857,8 @@ class ItemSyncService:
                 applied=item.last_delivery_id,
             )
             if superseded and item.discord_thread_id is not None:
-                logger.info(
-                    "ignoring a stale %s.%s for %s#%s, another sync created it first",
-                    object_type.value,
-                    snapshot.action,
-                    snapshot.repository.full_name,
-                    snapshot.number,
-                )
-                return SyncResult(
-                    outcome=SyncOutcome.STALE,
-                    tracked_item_id=item.id,
-                    thread_id=item.discord_thread_id,
-                    guild_id=placement.repository.discord_guild_id,
-                    message_id=item.discord_message_id,
-                    tracking=Tracking.of(item.tracking),
+                return self._stale(
+                    item, snapshot, placement.repository, why=", another sync created it first"
                 )
 
         # Only once the delivery is known to be current. Every payload carries the repository's
