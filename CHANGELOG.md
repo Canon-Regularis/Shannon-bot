@@ -9195,3 +9195,14 @@ feature end to end rather than assuming a predecessor the file never recorded.
 - **For whoever develops on it:** `typing-extensions` is now a named dev dependency. It was
   already installed; a test now imports `get_protocol_members` from it, which `typing` only has
   from Python 3.13.
+
+## The two type-checker exemption lists agree
+
+- **mypy and pyright each list the test files they do not check yet**, and the lists had drifted
+  apart (#206). Six files mypy skipped and pyright checked were fixed for both by #205. Seven
+  command tests are still on pyright's list only.
+- **Those seven stay checked by mypy, and `pyproject.toml` now says why.** Their helpers have no
+  return annotation, so mypy reads the `FakeInteraction` they build as `Any` and lets it pass,
+  while pyright infers the type and does not. Both checkers find the rest of each file clean.
+- **A new test holds the rule:** every file exempt from mypy is exempt from pyright too, and every
+  listed file exists. No file was added to or taken off either list.
