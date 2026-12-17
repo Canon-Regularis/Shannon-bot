@@ -8,9 +8,10 @@ from typing import Any, ClassVar
 import httpx
 import pytest
 from pydantic import SecretStr
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from shannon.config import Settings
-from shannon.container import build_container
+from shannon.container import Container, build_container
 from shannon.discord_bot.permissions import MemberTiers
 from shannon.github.transport import GitHubTransport
 from shannon.services.sync.shutting import KeepsThreadsShut
@@ -20,6 +21,8 @@ from tests.fakes.github import ClosingGitHub, FakeGitHubClient
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
 from tests.support.credentials import BOARD_KEY
+
+NOWHERE = "postgresql+asyncpg://nobody:nobody@127.0.0.1:1/nothing"
 
 
 class _Closeable:
@@ -32,20 +35,24 @@ class _Closeable:
         self.closed = True
 
 
-class DisposableEngine:
+class DisposableEngine(AsyncEngine):
+    """A real engine, so that whatever the wiring asks of one is there, and never connected to:
+    building one opens nothing. Only disposing of it is caught, to see that it happened."""
+
     def __init__(self) -> None:
+        super().__init__(create_async_engine(NOWHERE).sync_engine)
         self.disposed = False
 
-    async def dispose(self) -> None:
+    async def dispose(self, close: bool = True) -> None:
         self.disposed = True
 
 
 def container_with(
     engine: DisposableEngine, github: FakeGitHubClient, settings: Settings | None = None
-):
+) -> Container:
     return build_container(
         threads=FakeThreadGateway(),
-        settings=settings or Settings(github_webhook_secret="x"),
+        settings=settings or Settings(github_webhook_secret=SecretStr("x")),
         engine=engine,
         github=github,
     )
@@ -203,7 +210,7 @@ class TestTheOneCredentialTheAppCannotReplace:
         """Which is every deployment that does not use one, so none of the three board settings is
         one more thing everybody has to create."""
         container = container_with(
-            DisposableEngine(), FakeGitHubClient(), Settings(github_webhook_secret="s")
+            DisposableEngine(), FakeGitHubClient(), Settings(github_webhook_secret=SecretStr("s"))
         )
 
         assert container.poller is not None
@@ -216,7 +223,7 @@ class TestTheOneCredentialTheAppCannotReplace:
             DisposableEngine(),
             FakeGitHubClient(),
             Settings(
-                github_webhook_secret="s",
+                github_webhook_secret=SecretStr("s"),
                 github_board_client_id="Ov23liBoard",
                 github_board_client_secret=SecretStr("board-shh"),
                 board_credential_key=SecretStr(BOARD_KEY),
@@ -245,12 +252,12 @@ class TestSayingWhenNoAppIsConfigured:
                 DisposableEngine(),
                 FakeGitHubClient(),
                 Settings(
-                    github_webhook_secret="s",
+                    github_webhook_secret=SecretStr("s"),
                     github_app_client_id="Iv23liAbC",
                     # Any non-empty value will do: the container only asks whether a key is set.
                     # A string shaped like a PEM header would be indistinguishable to a secret
                     # scanner from one somebody had committed by accident.
-                    github_app_private_key="placeholder-github-app-private-key",
+                    github_app_private_key=SecretStr("placeholder-github-app-private-key"),
                 ),
             )
 
@@ -270,7 +277,7 @@ class TestSayingWhenDiscordSignInIsMissing:
             return container_with(
                 DisposableEngine(),
                 FakeGitHubClient(),
-                Settings(github_webhook_secret="x", **settings),
+                Settings(github_webhook_secret=SecretStr("x"), **settings),
             )
 
     def test_an_app_sign_in_without_discord_is_said_at_boot(
@@ -371,7 +378,10 @@ class TestAnEnterpriseDeployment:
         container = container_with(
             DisposableEngine(),
             FakeGitHubClient(),
-            Settings(github_webhook_secret="x", github_api_url="https://ghe.example.com/api/v3"),
+            Settings(
+                github_webhook_secret=SecretStr("x"),
+                github_api_url="https://ghe.example.com/api/v3",
+            ),
         )
         assert container.verification is not None
 
@@ -388,7 +398,7 @@ class TestTheBoardLinksSecondQuestion:
         threads = FakeThreadGateway()
         container = build_container(
             threads=threads,
-            settings=Settings(github_webhook_secret="x"),
+            settings=Settings(github_webhook_secret=SecretStr("x")),
             engine=DisposableEngine(),
             github=FakeGitHubClient(),
         )
@@ -417,7 +427,9 @@ class TestGitHubStandingInForARole:
     ) -> Any:
         with caplog.at_level(logging.ERROR, logger="shannon.container"):
             return container_with(
-                DisposableEngine(), github, Settings(github_webhook_secret="x", **settings)
+                DisposableEngine(),
+                github,
+                Settings(github_webhook_secret=SecretStr("x"), **settings),
             )
 
     def gate_of(self, container: Any) -> Any:
@@ -493,7 +505,7 @@ class TestTheReminderSender:
         threads = FakeThreadGateway()
         container = build_container(
             threads=threads,
-            settings=Settings(github_webhook_secret="x"),
+            settings=Settings(github_webhook_secret=SecretStr("x")),
             engine=DisposableEngine(),
             github=FakeGitHubClient(),
         )
@@ -507,7 +519,7 @@ class TestTheReminderSender:
         container = container_with(
             DisposableEngine(),
             FakeGitHubClient(),
-            Settings(github_webhook_secret="x", reminder_tick_seconds=7.5),
+            Settings(github_webhook_secret=SecretStr("x"), reminder_tick_seconds=7.5),
         )
 
         assert container.reminders._tick == timedelta(seconds=7.5)
@@ -534,7 +546,7 @@ class TestWhatTurningOffCardWritesTurnsOff:
         return container_with(
             DisposableEngine(),
             FakeGitHubClient(),
-            Settings(github_webhook_secret="s", board_may_move_cards=may_move),
+            Settings(github_webhook_secret=SecretStr("s"), board_may_move_cards=may_move),
         )
 
     def board_of(self, container: object) -> Any:
@@ -593,7 +605,9 @@ class TestABoardWithNoTokenToReadItWith:
             container_with(
                 DisposableEngine(),
                 FakeGitHubClient(),
-                Settings(github_webhook_secret="x", github_board_client_id="Ov23liBoard"),
+                Settings(
+                    github_webhook_secret=SecretStr("x"), github_board_client_id="Ov23liBoard"
+                ),
             )
 
         assert "SHANNON_BOARD_CREDENTIAL_KEY" in caplog.text
@@ -604,7 +618,9 @@ class TestABoardWithNoTokenToReadItWith:
             container_with(
                 DisposableEngine(),
                 FakeGitHubClient(),
-                Settings(github_webhook_secret="x", board_credential_key=SecretStr(BOARD_KEY)),
+                Settings(
+                    github_webhook_secret=SecretStr("x"), board_credential_key=SecretStr(BOARD_KEY)
+                ),
             )
 
         assert "SHANNON_GITHUB_BOARD_CLIENT_ID" in caplog.text
@@ -616,7 +632,7 @@ class TestABoardWithNoTokenToReadItWith:
                 DisposableEngine(),
                 FakeGitHubClient(),
                 Settings(
-                    github_webhook_secret="x",
+                    github_webhook_secret=SecretStr("x"),
                     github_board_client_id="Ov23liBoard",
                     github_board_client_secret=SecretStr("board-shh"),
                     board_credential_key=SecretStr(BOARD_KEY),

@@ -4,7 +4,7 @@ import json
 import logging
 
 import pytest
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from shannon.config import Settings, get_settings
 
@@ -45,15 +45,15 @@ LEAKS = (
 @pytest.fixture
 def settings() -> Settings:
     return Settings(
-        discord_token=BOT_TOKEN,
-        github_webhook_secret=WEBHOOK_SECRET,
-        github_app_private_key=APP_KEY,
-        github_app_client_secret=APP_SECRET,
-        github_app_webhook_secret=APP_WEBHOOK_SECRET,
-        github_board_client_secret=BOARD_SECRET,
-        board_credential_key=BOARD_KEY,
-        discord_client_secret=DISCORD_SECRET,
-        database_url=DATABASE_URL,
+        discord_token=SecretStr(BOT_TOKEN),
+        github_webhook_secret=SecretStr(WEBHOOK_SECRET),
+        github_app_private_key=SecretStr(APP_KEY),
+        github_app_client_secret=SecretStr(APP_SECRET),
+        github_app_webhook_secret=SecretStr(APP_WEBHOOK_SECRET),
+        github_board_client_secret=SecretStr(BOARD_SECRET),
+        board_credential_key=SecretStr(BOARD_KEY),
+        discord_client_secret=SecretStr(DISCORD_SECRET),
+        database_url=SecretStr(DATABASE_URL),
     )
 
 
@@ -123,7 +123,7 @@ def test_an_unset_secret_reads_as_empty() -> None:
     # SecretStr defines __len__, so an empty one is falsy. Worth pinning down, because the
     # startup path and the webhook route both branch on a credential being absent.
     assert not bare.discord_token
-    assert Settings(discord_token=BOT_TOKEN).discord_token
+    assert Settings(discord_token=SecretStr(BOT_TOKEN)).discord_token
 
 
 def test_credentials_come_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -204,7 +204,7 @@ def test_nothing_stamped_by_the_build_is_offered_to_fill_in() -> None:
 
 def test_no_credential_reaches_the_api_response_model() -> None:
     """The settings object lives on app.state, so anything that serialises it must stay safe."""
-    payload = json.loads(Settings(discord_token=BOT_TOKEN).model_dump_json())
+    payload = json.loads(Settings(discord_token=SecretStr(BOT_TOKEN)).model_dump_json())
 
     assert payload["discord_token"] == "**********"
 

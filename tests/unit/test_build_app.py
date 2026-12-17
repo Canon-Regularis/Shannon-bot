@@ -13,23 +13,23 @@ from __future__ import annotations
 
 import logging
 import runpy
-from types import SimpleNamespace
 
 import discord
 import pytest
 import uvicorn
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
 
 import shannon.main
 from shannon.api.access_log import ACCESS_LOGGER, StripOAuthQuery
 from shannon.config import Settings
 from shannon.container import Container
 from shannon.db.session import POOL_TIMEOUT_SECONDS
-from shannon.discord_bot.client import ShannonBot
+from shannon.discord_bot.client import ExplainError, ShannonBot
 from shannon.main import HTTP_GRACE_SECONDS, build_app, configure_logging, run
 
-SETTINGS = Settings(github_webhook_secret="x")
+SETTINGS = Settings(github_webhook_secret=SecretStr("x"))
 
 
 @pytest.fixture
@@ -76,6 +76,13 @@ def test_the_settings_it_was_given_are_the_ones_it_uses(app: FastAPI) -> None:
     assert app.state.settings is SETTINGS
 
 
+class _GoneChannel(discord.abc.GuildChannel):
+    """Enough of a Discord channel for the listener, which reads one attribute."""
+
+    def __init__(self, channel_id: int) -> None:
+        self.id = channel_id
+
+
 class TestTheThreadDeleteListener:
     """The one piece of assembly that has no other way of showing itself.
 
@@ -99,10 +106,10 @@ class TestTheThreadDeleteListener:
         """
         built: list[ShannonBot] = []
         letting_go: list[int] = []
-        real = shannon.main.ShannonBot
+        real = ShannonBot
 
-        def remember(**kwargs: object) -> ShannonBot:
-            bot = real(**kwargs)
+        def remember(*, explain_error: ExplainError, capture_messages: bool = False) -> ShannonBot:
+            bot = real(explain_error=explain_error, capture_messages=capture_messages)
             built.append(bot)
             return bot
 
@@ -126,10 +133,10 @@ class TestTheThreadDeleteListener:
         a thread deleted with its channel only while discord.py still has it cached."""
         built: list[ShannonBot] = []
         letting_go: list[int] = []
-        real = shannon.main.ShannonBot
+        real = ShannonBot
 
-        def remember(**kwargs: object) -> ShannonBot:
-            bot = real(**kwargs)
+        def remember(*, explain_error: ExplainError, capture_messages: bool = False) -> ShannonBot:
+            bot = real(explain_error=explain_error, capture_messages=capture_messages)
             built.append(bot)
             return bot
 
@@ -142,7 +149,7 @@ class TestTheThreadDeleteListener:
         build_app(SETTINGS)
 
         assert len(built) == 1, "build_app made no bot"
-        await built[0].on_guild_channel_delete(SimpleNamespace(id=99))
+        await built[0].on_guild_channel_delete(_GoneChannel(99))
 
         assert letting_go == [99], "a deleted channel never reached the container"
 

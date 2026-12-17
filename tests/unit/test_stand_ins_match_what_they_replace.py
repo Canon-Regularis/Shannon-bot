@@ -12,9 +12,13 @@ Signatures are compared as well as names: a fake taking `thread` where the real 
 from __future__ import annotations
 
 import inspect
-from typing import Any, Protocol
+from typing import Any
 
 import pytest
+
+# `typing` has this from 3.13 on, and 3.12 is still supported. Before it, the only way in was
+# `__protocol_attrs__`, which no stub declares, so neither checker could follow it.
+from typing_extensions import get_protocol_members
 
 from shannon.api.dependencies import EventIntake
 from shannon.api.routes.health import Liveness
@@ -463,9 +467,9 @@ def describe(protocol: type[Any], implementation: type[Any]) -> str:
     ("protocol", "implementation"), IMPLEMENTATIONS, ids=lambda value: value.__name__
 )
 class TestNothingIsNarrowerThanWhatItReplaces:
-    def test_every_member_exists(self, protocol: type[Protocol], implementation: type[Any]) -> None:
+    def test_every_member_exists(self, protocol: type[object], implementation: type[Any]) -> None:
         missing = sorted(
-            name for name in protocol.__protocol_attrs__ if not hasattr(implementation, name)
+            name for name in get_protocol_members(protocol) if not hasattr(implementation, name)
         )
 
         assert not missing, (
@@ -474,10 +478,10 @@ class TestNothingIsNarrowerThanWhatItReplaces:
         )
 
     def test_every_member_takes_the_same_arguments(
-        self, protocol: type[Protocol], implementation: type[Any]
+        self, protocol: type[object], implementation: type[Any]
     ) -> None:
         differences = []
-        for name in sorted(protocol.__protocol_attrs__):
+        for name in sorted(get_protocol_members(protocol)):
             promised = parameters_of(getattr(protocol, name, None))
             real = parameters_of(getattr(implementation, name, None))
             # None on either side means there is nothing to compare: a property, an attribute, or

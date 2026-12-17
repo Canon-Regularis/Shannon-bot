@@ -12,6 +12,7 @@ as a value that was set, and pydantic takes it, so nothing before this notices.
 from __future__ import annotations
 
 import pytest
+from pydantic import SecretStr
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.pool import NullPool
 
@@ -35,7 +36,9 @@ def test_it_shows_the_shape_a_working_one_has() -> None:
 
 def test_the_default_still_builds() -> None:
     """Connecting to nothing, which is the point: an engine opens no socket until it is used."""
-    engine = build_engine(Settings(github_webhook_secret="x").database_url.get_secret_value())
+    engine = build_engine(
+        Settings(github_webhook_secret=SecretStr("x")).database_url.get_secret_value()
+    )
 
     assert engine.url.drivername == "postgresql+asyncpg"
 

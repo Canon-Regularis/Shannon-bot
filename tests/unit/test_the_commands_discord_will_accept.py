@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 
 from discord import app_commands
+from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from shannon.config import Settings
@@ -59,7 +60,7 @@ def commands():
     """
     container = build_container(
         threads=FakeThreadGateway(),
-        settings=Settings(github_webhook_secret="x"),
+        settings=Settings(github_webhook_secret=SecretStr("x")),
         engine=create_async_engine("postgresql+asyncpg://nobody@localhost/nothing"),
         github=FakeGitHubClient(),
     )
