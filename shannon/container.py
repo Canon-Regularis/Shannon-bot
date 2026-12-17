@@ -111,7 +111,7 @@ from shannon.services.sync.items import (
     build_item_sync,
 )
 from shannon.services.sync.label_lines import LabelLine
-from shannon.services.sync.manual import build_issue_sync, build_pull_request_sync
+from shannon.services.sync.manual import build_issue_link_sync, build_pull_request_link_sync
 from shannon.services.sync.notifications import ActorNotifier
 from shannon.services.sync.policies import (
     IssuePolicy,
@@ -796,8 +796,8 @@ def _commands(
         # of them - withdrawing your own authorisation takes no tier - so it keeps its `gate`, and
         # `/linked` and `/mentions` below are the only commands with none.
         build_board_command(boards, verification, board_credentials, gate),
-        build_pr_command(build_pull_request_sync(sessionmaker, github, pr_sync), gate),
-        build_issue_command(build_issue_sync(sessionmaker, github, issue_sync), gate),
+        build_pr_command(build_pull_request_link_sync(sessionmaker, github, pr_sync), gate),
+        build_issue_command(build_issue_link_sync(sessionmaker, github, issue_sync), gate),
         build_refresh_command(refresh, gate),
         build_regenerate_command(regenerate, gate),
         # Which kinds of line the thread it is run in gets. Issue #163.

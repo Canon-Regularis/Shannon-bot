@@ -160,7 +160,7 @@ class ManualSync:
         )
 
 
-def build_pull_request_sync(
+def build_pull_request_link_sync(
     sessionmaker: async_sessionmaker[AsyncSession], github: GitHubClient, sync: SyncsItems
 ) -> ManualSync:
     return ManualSync(
@@ -173,7 +173,7 @@ def build_pull_request_sync(
     )
 
 
-def build_issue_sync(
+def build_issue_link_sync(
     sessionmaker: async_sessionmaker[AsyncSession], github: GitHubClient, sync: SyncsItems
 ) -> ManualSync:
     return ManualSync(

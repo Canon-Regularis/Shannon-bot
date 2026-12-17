@@ -27,8 +27,8 @@ from shannon.services.sync.items import (
 )
 from shannon.services.sync.manual import (
     ManualSync,
-    build_issue_sync,
-    build_pull_request_sync,
+    build_issue_link_sync,
+    build_pull_request_link_sync,
 )
 from tests.fakes.github import FakeGitHubClient
 from tests.fakes.threads import FakeThreadGateway
@@ -86,7 +86,7 @@ def manual(
     github: FakeGitHubClient,
     sync_service: ItemSyncService,
 ) -> ManualSync:
-    return build_pull_request_sync(db_sessionmaker, github, sync_service)
+    return build_pull_request_link_sync(db_sessionmaker, github, sync_service)
 
 
 async def test_a_valid_link_opens_a_thread(
@@ -313,7 +313,7 @@ class TestARenamedRepository:
         renamed: FakeGitHubClient,
         moved_link: str,
     ) -> None:
-        service = build_pull_request_sync(db_sessionmaker, renamed, sync_service)
+        service = build_pull_request_link_sync(db_sessionmaker, renamed, sync_service)
 
         outcome = await service.sync_link(guild_id=1, link=moved_link)
 
@@ -334,7 +334,7 @@ class TestARenamedRepository:
         github = FakeGitHubClient(
             pull_requests={("canon-regularis/shannon-bot", 7): replace(SNAPSHOT, repository=moved)}
         )
-        service = build_pull_request_sync(db_sessionmaker, github, sync_service)
+        service = build_pull_request_link_sync(db_sessionmaker, github, sync_service)
 
         outcome = await service.sync_link(guild_id=1, link=LINK)
 
@@ -349,7 +349,7 @@ class TestARenamedRepository:
         renamed: FakeGitHubClient,
         moved_link: str,
     ) -> None:
-        service = build_pull_request_sync(db_sessionmaker, renamed, sync_service)
+        service = build_pull_request_link_sync(db_sessionmaker, renamed, sync_service)
         repository_id = registered.id
 
         await service.sync_link(guild_id=1, link=moved_link)
@@ -380,7 +380,7 @@ class TestARenamedRepository:
             pull_requests={("someone-else/shannon-bot", 7): replace(SNAPSHOT, repository=moved)},
             repositories={"someone-else/shannon-bot": moved},
         )
-        service = build_pull_request_sync(db_sessionmaker, github, sync_service)
+        service = build_pull_request_link_sync(db_sessionmaker, github, sync_service)
         repository_id = registered.id
 
         await service.sync_link(
@@ -413,7 +413,7 @@ class TestARenamedRepository:
             pull_requests={("canon-renamed/shannon-bot", 7): replace(SNAPSHOT, repository=moved)},
             repositories={"canon-renamed/shannon-bot": moved},
         )
-        service = build_pull_request_sync(db_sessionmaker, github, sync_service)
+        service = build_pull_request_link_sync(db_sessionmaker, github, sync_service)
         repository_id = registered.id
 
         await service.sync_link(
@@ -462,7 +462,7 @@ class TestARenamedRepository:
             return answer
 
         renamed.get_repository = unregister_mid_call
-        manual = build_pull_request_sync(db_sessionmaker, renamed, _Syncs())
+        manual = build_pull_request_link_sync(db_sessionmaker, renamed, _Syncs())
 
         outcome = await manual.sync_link(guild_id=1, link=moved_link)
 
@@ -478,7 +478,7 @@ class TestARenamedRepository:
     ) -> None:
         elsewhere = replace(REPO, github_repo_id=999999, owner="someone", name="else")
         github = FakeGitHubClient(repositories={"someone/else": elsewhere})
-        service = build_pull_request_sync(db_sessionmaker, github, sync_service)
+        service = build_pull_request_link_sync(db_sessionmaker, github, sync_service)
 
         with pytest.raises(RepositoryMismatchError, match="not someone/else"):
             await service.sync_link(guild_id=1, link="https://github.com/someone/else/pull/7")
@@ -489,7 +489,7 @@ class TestARenamedRepository:
         db_sessionmaker: async_sessionmaker[AsyncSession],
         sync_service: ItemSyncService,
     ) -> None:
-        service = build_pull_request_sync(db_sessionmaker, FakeGitHubClient(), sync_service)
+        service = build_pull_request_link_sync(db_sessionmaker, FakeGitHubClient(), sync_service)
 
         with pytest.raises(RepositoryMismatchError):
             await service.sync_link(guild_id=1, link="https://github.com/nobody/nothing/pull/7")
@@ -498,7 +498,7 @@ class TestARenamedRepository:
 class TestSyncingAnIssueByLink:
     """The /issue service path, which no test had ever constructed.
 
-    FakeGitHubClient had no get_issue, so nothing could drive build_issue_sync at all, and the
+    FakeGitHubClient had no get_issue, so nothing could drive build_issue_link_sync at all, and the
     Protocol being structural meant nothing complained. /pr was covered throughout.
     """
 
@@ -516,7 +516,7 @@ class TestSyncingAnIssueByLink:
         issue_github: FakeGitHubClient,
         issue_service: ItemSyncService,
     ) -> ManualSync:
-        return build_issue_sync(db_sessionmaker, issue_github, issue_service)
+        return build_issue_link_sync(db_sessionmaker, issue_github, issue_service)
 
     async def test_a_valid_link_opens_a_thread(
         self, registered: Repository, issues: ManualSync, threads: FakeThreadGateway
@@ -613,7 +613,7 @@ class TestTheNameTakenBySomebodyElse:
         somebody_elses: FakeGitHubClient,
         db_session: AsyncSession,
     ) -> None:
-        service = build_pull_request_sync(db_sessionmaker, somebody_elses, sync_service)
+        service = build_pull_request_link_sync(db_sessionmaker, somebody_elses, sync_service)
 
         with pytest.raises(RepositoryMismatchError, match="different repository"):
             await service.sync_link(guild_id=1, link=LINK)
@@ -628,7 +628,7 @@ class TestTheNameTakenBySomebodyElse:
         somebody_elses: FakeGitHubClient,
     ) -> None:
         """Refusing without saying what happened leaves the admin re-pasting the same link."""
-        service = build_pull_request_sync(db_sessionmaker, somebody_elses, sync_service)
+        service = build_pull_request_link_sync(db_sessionmaker, somebody_elses, sync_service)
 
         with pytest.raises(RepositoryMismatchError) as refusal:
             await service.sync_link(guild_id=1, link=LINK)
