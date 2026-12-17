@@ -75,7 +75,8 @@ class FakeGitHubClient:
         # of the login and a checksum does not run backwards, so an id in neither map is an
         # account GitHub no longer has, which is the other thing this call can say.
         self.logins = logins or {found: name for name, found in (users or {}).items()}
-        self.login_calls: list[int] = []
+        # With the owner each was asked as, because an empty one means an anonymous call.
+        self.login_calls: list[tuple[int, str]] = []
         self.repositories = repositories or {}
         self.pull_requests = pull_requests or {}
         self.issues = issues or {}
@@ -202,8 +203,8 @@ class FakeGitHubClient:
             return 1_000_000_000 + zlib.crc32(login.lower().encode())
         return {name.lower(): found for name, found in self.users.items()}.get(login.lower())
 
-    async def user_login(self, account_id: int) -> str | None:
-        self.login_calls.append(account_id)
+    async def user_login(self, account_id: int, owner: str = "") -> str | None:
+        self.login_calls.append((account_id, owner))
         if self.error is not None:
             raise self.error
         if self.login_error is not None:

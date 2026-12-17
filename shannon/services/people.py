@@ -54,7 +54,7 @@ class PutsPeopleOnItems(Protocol):
 
     async def permission_for(self, owner: str, name: str, login: str) -> str: ...
 
-    async def user_login(self, account_id: int) -> str | None: ...
+    async def user_login(self, account_id: int, owner: str = "") -> str | None: ...
 
 
 class ProvesAccounts(Protocol):
@@ -148,8 +148,8 @@ class ItemPeople:
                 "GitHub keeps assignees and reviewers on pull requests and issues."
             )
         if role is ActorRole.REVIEWER and found.object_type is ObjectType.ISSUE:
-            # The row is enough to say no. Asking GitHub first would spend the anonymous login
-            # budget and an issue read on a command that cannot succeed.
+            # The row is enough to say no. Asking GitHub first would spend a login lookup and an
+            # issue read on a command that cannot succeed.
             raise WorkflowRefusedError(
                 f"{found.full_name}#{found.number} is an issue, and an issue has no reviewers. "
                 "Run /assign to put somebody on it instead."
@@ -247,15 +247,17 @@ class ItemPeople:
         Best effort, deliberately. A row stored before the id column has nothing to ask about and
         costs no call at all, and a GitHub that cannot be reached leaves the claim standing, which
         is exactly what all four of these commands did before this existed. The one thing it must
-        not do is turn a command that used to work into a failure: the call is anonymous, so it
-        sits on the smaller of GitHub's two hourly budgets, and running out of that is not a
-        reason to refuse to assign anybody.
+        not do is turn a command that used to work into a failure: a budget spent or a token
+        that cannot be minted is not a reason to refuse to assign anybody.
+
+        Asked as the repository's installation. Anonymous, it would share one address's 60 calls
+        an hour with /link, and renames would stop being followed once those ran out.
         """
         if claimed.github_user_id is None:
             return claimed.login
 
         try:
-            current = await self._github.user_login(claimed.github_user_id)
+            current = await self._github.user_login(claimed.github_user_id, owner=found.owner)
         except GitHubError as unreachable:
             logger.warning(
                 "could not ask GitHub what account %s answers to now, so %s stands: %s",

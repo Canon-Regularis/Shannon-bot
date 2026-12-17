@@ -343,8 +343,8 @@ class TestAnIssue:
         threads: FakeThreadGateway,
         command: str,
     ) -> None:
-        """The thread's row already says it is an issue. Asking who the member is spends the
-        anonymous budget of 60 calls an hour, and reading the issue proves nothing new."""
+        """The thread's row already says it is an issue. Asking who the member is spends a call
+        on GitHub's hourly budget, and reading the issue proves nothing new."""
         issues_read = len(github.issue_calls)
         commands = {
             "request_review": service.request_review,
@@ -586,6 +586,9 @@ class TestALoginThatMoved:
         await commands[command](thread_id=thread_for(threads, channel), discord_user_id=ALICE)
 
         assert [logins for _, _, logins in github.people_calls] == [("wanderer",)]
+        # Asked as the repository's installation: anonymous, the question shares one address's
+        # 60 calls an hour, and spending them stops renames being followed without a sound.
+        assert github.login_calls == [(999, payloads.OWNER)]
 
     async def test_a_row_from_before_the_id_column_uses_the_claim_as_made(
         self,
@@ -632,9 +635,9 @@ class TestALoginThatMoved:
         github: FakeGitHubClient,
         threads: FakeThreadGateway,
     ) -> None:
-        """Best effort, and this is the test that says so. The call is anonymous and sits on the
-        smaller of GitHub's two hourly budgets; spending it must not be able to refuse an
-        assignment that would have worked yesterday."""
+        """Best effort, and this is the test that says so. The call spends an hourly budget and
+        may need a token minted; failing at either must not be able to refuse an assignment
+        that would have worked yesterday."""
         github.login_error = GitHubUnavailableError("Could not reach GitHub")
 
         outcome = await service.assign(thread_id=thread_for(threads, 98), discord_user_id=ALICE)
@@ -684,7 +687,7 @@ class TestALoginThatMoved:
         """The ordinary case, which is almost every case. One question, no transaction."""
         await service.assign(thread_id=thread_for(threads, 98), discord_user_id=ALICE)
 
-        assert github.login_calls == [999]
+        assert github.login_calls == [(999, payloads.OWNER)]
         db_session.expunge_all()
         found = await UserLinkStore(db_session).account_for(guild_id=1, discord_user_id=ALICE)
         assert found == LinkedAccount(login="newbie", github_user_id=999)
