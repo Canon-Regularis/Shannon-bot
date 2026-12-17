@@ -105,8 +105,11 @@ layers. Four tests hold what a contract cannot say. These things hold it:
   ([test_github_imports_no_database.py](tests/unit/github/test_github_imports_no_database.py)).
 - `services/` imports nothing above it: not `api/`, `commands/`, `runtime/`, `container.py` or
   `main.py`, and not discord.py, FastAPI, Starlette or uvicorn. Its one `httpx` import is the
-  sign-in flow's. `db/` and `discord_bot/` never import services. Inside services, `sync/` never
-  imports the workflow, which drives it. A test checks all three
+  sign-in flow's. From SQLAlchemy it takes only the session and its errors, so the queries stay in
+  the stores; the one exception is the advisory lock in
+  [one_at_a_time.py](shannon/services/sync/one_at_a_time.py), which has no table behind it.
+  `db/` and `discord_bot/` never import services. Inside services, `sync/` never imports the
+  workflow, which drives it. A test checks all four
   ([test_services_import_nothing_above_them.py](tests/unit/services/test_services_import_nothing_above_them.py)).
 - Libraries stay in their layer:
   - FastAPI is only used by `api/`, `runtime/` and `main.py`.
@@ -518,14 +521,13 @@ Each of these is somebody's plan. Ask on the issue before you start one.
 
 ### Drafts waiting for a rewrite
 
-Issues #203 to #226 carry the `awaiting re-write` label. The label means: ignore them for now. They
+Issues #205 to #226 carry the `awaiting re-write` label. The label means: ignore them for now. They
 were written with an LLM and nobody has agreed them yet. They are listed so you know what may come
 later. Do not start one until it has been rewritten and agreed.
 
-- **Architecture and typing:** check the layer rule in CI (#203); move a delete into its store
-  (#204); empty the type-checker exemption lists (#205) and make the two lists match (#206);
-  protocols for the commands' discord.py use (#207); split large modules (#208, #210); shorten
-  `_commands`' signature (#209).
+- **Architecture and typing:** empty the type-checker exemption lists (#205) and make the two
+  lists match (#206); protocols for the commands' discord.py use (#207); split large modules
+  (#208, #210); shorten `_commands`' signature (#209).
 - **Running it:** off-site backups (#211) and restore checks (#212); recovery targets and a runbook
   (#213); a leader for board polling (#214); more than one worker (#215).
 - **Seeing what it does:** structured logs with a correlation id (#216); metrics (#217, #218);
