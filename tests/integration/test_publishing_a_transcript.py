@@ -688,25 +688,6 @@ class TestTheLoop:
 
         assert len(github.comments) == 1
 
-    async def test_a_stop_wakes_it_rather_than_waiting_out_the_tick(
-        self, db_sessionmaker, github: FakeGitHubClient, threads: FakeThreadGateway
-    ) -> None:
-        """Shutdown asks rather than cancels, so a tick measured in minutes would hold the whole
-        process there. The wait is on an event the stop sets, not on a sleep."""
-        slow = TranscriptFlusher(
-            db_sessionmaker,
-            TranscriptPublisher(github),
-            threads,
-            quiet_gap=QUIET,
-            tick=timedelta(minutes=30),
-        )
-
-        running = asyncio.create_task(slow.run_forever())
-        await asyncio.sleep(0)
-        slow.stop()
-
-        await asyncio.wait_for(running, timeout=5)
-
     async def test_being_cancelled_ends_it_rather_than_being_logged_and_retried(
         self, flusher: TranscriptFlusher, monkeypatch: pytest.MonkeyPatch
     ) -> None:

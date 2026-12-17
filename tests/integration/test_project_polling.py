@@ -582,29 +582,6 @@ class TestTheLoop:
 
         assert len(board.reads) == 1, "it read the board again inside the window GitHub named"
 
-    async def test_a_stop_does_not_wait_out_the_interval(
-        self,
-        board_channel: None,
-        db_sessionmaker: async_sessionmaker[AsyncSession],
-        threads: FakeThreadGateway,
-        workflow: ItemWorkflow,
-    ) -> None:
-        """At a minute between reads, sleeping through a shutdown outlasts the grace period."""
-        poller = ProjectPoller(
-            db_sessionmaker,
-            FakeBoard(card()),
-            build_item_sync(db_sessionmaker, threads, TicketPolicy()),
-            workflow,
-            threads,
-            interval=600.0,
-        )
-
-        running = asyncio.create_task(poller.run_forever())
-        await asyncio.sleep(0.1)
-        poller.stop()
-
-        await asyncio.wait_for(running, timeout=5)
-
 
 class TestHowOftenTheBoardIsRead:
     """Issue #189. The interval is short because a read is usually free - and it stops being short

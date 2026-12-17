@@ -85,6 +85,25 @@ async def connected() -> None:
     return None
 
 
+async def stopped_while_waiting(
+    run: Coroutine[Any, Any, None], stop: Callable[[], None], passes: Passes
+) -> float:
+    """How long, on the loop's clock, a loop takes to end once stopped inside its wait.
+
+    The pass never yields, so once the count moves the loop is already parked in its wait.
+    """
+    task = asyncio.create_task(run)
+    await until(lambda: passes.count == 1)
+    clock = asyncio.get_running_loop().time
+    started = clock()
+    stop()
+    await asyncio.wait({task}, timeout=NEVER.total_seconds())
+    took = clock() - started
+    await task
+    assert passes.count == 1, "it ran another pass after being asked to stop"
+    return took
+
+
 async def never_connects() -> None:
     raise RuntimeError("the Discord bot stopped before it ever connected")
 
@@ -205,20 +224,6 @@ def a_poller(passes: Passes, monkeypatch: pytest.MonkeyPatch, *, interval: float
     return poller
 
 
-async def stopped_while_waiting(poller: ProjectPoller, passes: Passes) -> float:
-    """How long, on the loop's clock, the poller takes to end once stopped inside its wait."""
-    task = asyncio.create_task(poller.run_forever())
-    await until(lambda: passes.count == 1)
-    clock = asyncio.get_running_loop().time
-    started = clock()
-    poller.stop()
-    await asyncio.wait({task}, timeout=NEVER.total_seconds())
-    took = clock() - started
-    await task
-    assert passes.count == 1, "it read the board again after being asked to stop"
-    return took
-
-
 class TestThePoller:
     async def test_stopped_before_it_starts_it_reads_no_board(
         self, monkeypatch: pytest.MonkeyPatch
@@ -236,7 +241,7 @@ class TestThePoller:
             passes = Passes()
             poller = a_poller(passes, monkeypatch, interval=600.0)
 
-            assert await stopped_while_waiting(poller, passes) < 1
+            assert await stopped_while_waiting(poller.run_forever(), poller.stop, passes) < 1
 
         on_a_skipping_clock(scenario)
 
@@ -247,7 +252,7 @@ class TestThePoller:
             passes = Passes(fails_with=GitHubRateLimitError("spent", retry_after=3600))
             poller = a_poller(passes, monkeypatch, interval=0.01)
 
-            assert await stopped_while_waiting(poller, passes) < 1
+            assert await stopped_while_waiting(poller.run_forever(), poller.stop, passes) < 1
 
         on_a_skipping_clock(scenario)
 
@@ -269,24 +274,40 @@ class Uncommented:
         raise AssertionError("every pass is stood in for, so nothing is published")
 
 
+def a_flusher(passes: Passes, monkeypatch: pytest.MonkeyPatch) -> TranscriptFlusher:
+    flusher = TranscriptFlusher(
+        NOWHERE,
+        TranscriptPublisher(Uncommented()),
+        FakeThreadGateway(),
+        quiet_gap=NEVER,
+        tick=NEVER,
+    )
+    monkeypatch.setattr(flusher, "flush_once", passes)
+    return flusher
+
+
 class TestTheFlusher:
     async def test_stopped_before_it_starts_it_asks_for_nothing_pending(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        flusher = TranscriptFlusher(
-            NOWHERE,
-            TranscriptPublisher(Uncommented()),
-            FakeThreadGateway(),
-            quiet_gap=NEVER,
-            tick=NEVER,
-        )
         passes = Passes()
-        monkeypatch.setattr(flusher, "flush_once", passes)
+        flusher = a_flusher(passes, monkeypatch)
         flusher.stop()
 
         await asyncio.wait_for(flusher.run_forever(), timeout=PROMPTLY)
 
         assert passes.count == 0
+
+    def test_a_stop_ends_the_tick(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Shutdown asks rather than cancels, so a tick measured in minutes would hold it there."""
+
+        async def scenario() -> None:
+            passes = Passes()
+            flusher = a_flusher(passes, monkeypatch)
+
+            assert await stopped_while_waiting(flusher.run_forever(), flusher.stop, passes) < 1
+
+        on_a_skipping_clock(scenario)
 
 
 # The sender
@@ -315,6 +336,16 @@ class TestTheSender:
         await asyncio.wait_for(sender.run_forever(connected), timeout=PROMPTLY)
 
         assert passes.count == 0
+
+    def test_a_stop_ends_the_tick(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        async def scenario() -> None:
+            passes = Passes()
+            sender = a_sender(passes, monkeypatch)
+
+            took = await stopped_while_waiting(sender.run_forever(connected), sender.stop, passes)
+            assert took < 1
+
+        on_a_skipping_clock(scenario)
 
     async def test_a_gateway_failure_and_a_stop_together_raise_the_failure(
         self, monkeypatch: pytest.MonkeyPatch
