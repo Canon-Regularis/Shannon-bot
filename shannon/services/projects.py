@@ -300,6 +300,11 @@ class ProjectPoller:
     async def _poll(self, board: Board) -> int:
         """One board: read it, and sync the cards that have moved since the last read."""
         key = board_key(board)
+        # Before the read, so a big board stays on the slow clock when its read fails part-way:
+        # the pages before the failure were paid for in full. Only a board a read has shown to be
+        # big, not one that has never been read whole. A read that comes back sets it again.
+        if (board.board_owner, board.project_number) in self._expensive:
+            self._read_again_at[key] = self._clock() + UNVALIDATED_POLL_SECONDS
         try:
             listed = await self._projects.list_board_items(board.board_owner, board.project_number)
         except GitHubRateLimitError as limit:

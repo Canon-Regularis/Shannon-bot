@@ -827,6 +827,46 @@ class TestHowOftenTheBoardIsRead:
         await poller.run_once()
         assert len(board.reads) == 2, "it was not read again once its slow wait was over"
 
+    async def test_a_big_board_whose_read_fails_stays_on_the_slow_clock(
+        self, board_channel: None, poller_for
+    ) -> None:
+        """A read that fails on a later page has already paid for the pages before it. The slow
+        clock used to be set only after a read came back, so a failing big board was read in full
+        every pass until GitHub recovered."""
+        board = FakeBoard(cheap=False)
+        now = [1000.0]
+        poller = poller_for(board, clock=lambda: now[0])
+
+        await poller.run_once()
+        now[0] += UNVALIDATED_POLL_SECONDS
+        board.error = GitHubUnavailableError("Server Error")
+        await poller.run_once()
+        assert len(board.reads) == 2
+
+        now[0] += UNVALIDATED_POLL_SECONDS - 1
+        await poller.run_once()
+        assert len(board.reads) == 2, "a big board whose read failed was read at the fast interval"
+
+        now[0] += 1
+        await poller.run_once()
+        assert len(board.reads) == 3, "it was not read again once its slow wait was over"
+
+    async def test_a_board_never_read_whole_is_not_slowed_by_a_failing_read(
+        self, board_channel: None, poller_for
+    ) -> None:
+        """Only a board a read has shown to be big goes on the slow clock. One that has never
+        been read whole has shown nothing, so its failures are retried at the interval."""
+        board = FakeBoard(cheap=False)
+        board.error = GitHubUnavailableError("Server Error")
+        now = [1000.0]
+        poller = poller_for(board, clock=lambda: now[0])
+
+        await poller.run_once()
+        now[0] += 2.0
+        await poller.run_once()
+
+        assert len(board.reads) == 2, "a board never read whole was put on the slow clock"
+
 
 class TestABoardThatMayNotSetAStatus:
     """The shipped default, and the reason for it.
