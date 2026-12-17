@@ -247,6 +247,13 @@ async def test_a_claim_that_cannot_be_given_back_is_said_loudly(
         await handle("labeled", labelled("labeled", "needs design"), 900_002)
 
     assert "mirrored_notes" in caplog.text, f"it went quiet about it: {caplog.text}"
+    # The row to remove is half of it. Without the release's own error nobody can tell a
+    # database that was down from a statement that was wrong.
+    said = [
+        r for r in caplog.records if r.levelno == logging.ERROR and "mirrored_notes" in r.message
+    ]
+    assert said and said[0].exc_info, "it named the row but not why it could not be given back"
+    assert "the database went away" in caplog.text, f"the release's error was lost: {caplog.text}"
 
 
 class _RefusesTheFirstPost(FakeThreadGateway):

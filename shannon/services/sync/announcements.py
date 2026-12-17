@@ -136,6 +136,9 @@ class ClaimedLine:
                 "have it said",
                 note_key,
                 tracked_item_id,
+                # The post's error is the one raised, so this is the only place the release's
+                # own error is ever seen.
+                exc_info=True,
             )
 
     async def _release(self, tracked_item_id: int, note_key: str) -> None:
