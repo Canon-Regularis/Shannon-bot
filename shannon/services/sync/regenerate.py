@@ -17,9 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from shannon.domain.enums import ObjectType
 from shannon.domain.errors import RepositoryMismatchError
 from shannon.services.locating import FoundItem, locate
-from shannon.services.sync.items import SyncOutcome
-from shannon.services.sync.manual import SyncFailedError
-from shannon.services.workflow import ItemKind, WorkflowRefusedError
+from shannon.services.sync.items import ItemKind, SyncFailedError, SyncOutcome
+from shannon.services.workflow import WorkflowRefusedError
 
 logger = logging.getLogger(__name__)
 

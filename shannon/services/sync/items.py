@@ -27,9 +27,9 @@ from shannon.discord_bot.threads import (
     ShutsThread,
 )
 from shannon.domain.enums import ActorRole, ObjectType, Status
-from shannon.domain.errors import PermanentError
+from shannon.domain.errors import PermanentError, ShannonError
 from shannon.domain.json import JsonObject
-from shannon.domain.models import Actor, TrackedSnapshot
+from shannon.domain.models import Actor, Fetcher, TrackedSnapshot
 from shannon.domain.tracking import TrackedEvent, Tracking
 from shannon.github.webhooks.events import EventHandler, WebhookOutcome
 from shannon.services.sync.announcements import AnnouncesInThread, Arrival
@@ -63,6 +63,10 @@ class WrongPolicyError(PermanentError):
     A wiring mistake rather than anything a GitHub payload can cause, so retrying it for two hours
     would only delay the traceback that explains it.
     """
+
+
+class SyncFailedError(ShannonError):
+    """The item was fetched but Discord could not be brought in line with it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +122,20 @@ class SyncsItems(Protocol):
         for something they were built to survive.
         """
         ...
+
+
+@dataclass(frozen=True, slots=True)
+class ItemKind:
+    """How to read and re-render one kind of item.
+
+    Both halves differ by object type: fetching is the client's, and rendering is the sync
+    service's. Picking the kind is the caller's job, because a command only knows which thread it
+    is in. A draft board card has no endpoint to fetch it by number, so some kinds are absent from
+    the map.
+    """
+
+    fetch: Fetcher
+    sync: SyncsItems
 
 
 class ShutsAndKnowsServers(ShutsThread, KnowsItsServers, Protocol):

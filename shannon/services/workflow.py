@@ -24,7 +24,7 @@ from shannon.discord_bot.errors import DiscordGatewayError, ThreadNotFoundError
 from shannon.domain.board import must_pass_through
 from shannon.domain.enums import ObjectType, Priority, Status, spoken
 from shannon.domain.errors import ItemNotReadyError, PermanentError, ShannonError
-from shannon.domain.models import Fetcher, Label, TrackedSnapshot
+from shannon.domain.models import Label, TrackedSnapshot
 from shannon.domain.text import code_span
 from shannon.github import labels
 from shannon.github.client import GitHubClient
@@ -32,7 +32,7 @@ from shannon.github.projects import BoardColumn, BoardOrder, CardMove, CardMoved
 from shannon.services.label_definitions import LabelDefinitions
 from shannon.services.labels import RepositoryLabels
 from shannon.services.locating import BoardCard, FoundItem, NotAnItemThreadError, locate
-from shannon.services.sync.items import ShutsAndKnowsServers, SyncsItems
+from shannon.services.sync.items import ItemKind, ShutsAndKnowsServers, SyncsItems
 from shannon.services.sync.one_at_a_time import ItemLock
 
 logger = logging.getLogger(__name__)
@@ -51,19 +51,6 @@ class ItemMovedError(ShannonError):
     only thing that brings the card round is the column being left unwritten, which is what the
     poller does for any other `ShannonError`.
     """
-
-
-@dataclass(frozen=True, slots=True)
-class ItemKind:
-    """How to read and re-render one kind of item.
-
-    Both halves differ by object type and neither belongs here: fetching is the client's, and
-    rendering is the sync service's. The command cannot pick between them because it only knows
-    which thread it is in, so the picking happens here.
-    """
-
-    fetch: Fetcher
-    sync: SyncsItems
 
 
 @dataclass(frozen=True, slots=True)

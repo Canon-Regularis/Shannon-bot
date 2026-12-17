@@ -11,7 +11,6 @@ from shannon.db.stores.repositories import RepositoryStore
 from shannon.domain.errors import (
     NotRegisteredError,
     RepositoryMismatchError,
-    ShannonError,
     UnparseableLinkError,
 )
 from shannon.domain.models import Fetcher, RepositoryRef
@@ -19,7 +18,7 @@ from shannon.domain.text import code_span
 from shannon.github.client import GitHubClient, LooksUpRepository
 from shannon.github.errors import GitHubNotFoundError
 from shannon.github.urls import parse_issue_url, parse_pull_request_url
-from shannon.services.sync.items import SyncOutcome, SyncsItems
+from shannon.services.sync.items import SyncFailedError, SyncOutcome, SyncsItems
 
 logger = logging.getLogger(__name__)
 
@@ -32,10 +31,6 @@ class ManualSyncOutcome:
     created: bool
     number: int
     full_name: str
-
-
-class SyncFailedError(ShannonError):
-    """The item was fetched but Discord could not be brought in line with it."""
 
 
 @dataclass(frozen=True, slots=True)

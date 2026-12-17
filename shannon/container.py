@@ -104,6 +104,7 @@ from shannon.services.sync.commit_lines import CommitLine
 from shannon.services.sync.draft_cards import ReadsBoards
 from shannon.services.sync.draft_lines import DRAFTED, READY, DraftSwitchLine
 from shannon.services.sync.items import (
+    ItemKind,
     ItemSyncService,
     Notifier,
     build_item_handler,
@@ -120,7 +121,7 @@ from shannon.services.sync.policies import (
 )
 from shannon.services.sync.refresh import RepositoryRefresh
 from shannon.services.sync.regenerate import ItemRegeneration
-from shannon.services.sync.relocation import Mirror, ThreadRelocation
+from shannon.services.sync.relocation import ThreadRelocation
 from shannon.services.sync.shutting import KeepsThreadsShut
 from shannon.services.sync.state_lines import StateLine
 from shannon.services.tier_grants import GitHubTierGrants
@@ -136,7 +137,7 @@ from shannon.services.verification import (
     GitHubIdentityVerification,
     OAuthClient,
 )
-from shannon.services.workflow import ItemKind, ItemWorkflow, build_item_workflow
+from shannon.services.workflow import ItemWorkflow, build_item_workflow
 
 logger = logging.getLogger(__name__)
 
@@ -703,18 +704,18 @@ def _relocation(
     return ThreadRelocation(
         sessionmaker,
         threads,
-        mirrors={
+        kinds={
             # Built with mentions, and it still pings nobody. Every thread this opens replaces
             # one, and a replacement gets the block with the people named in plain text; the
             # threads it only rewrites are edits, which notify nobody either way. Turning them
             # off here as well would give one outcome two owners, and a later edit could undo
             # the one that matters while the tests went on passing on the other.
-            ObjectType.PR: Mirror(
-                service=build_item_sync(sessionmaker, threads, PullRequestPolicy(), relocates=True),
+            ObjectType.PR: ItemKind(
+                sync=build_item_sync(sessionmaker, threads, PullRequestPolicy(), relocates=True),
                 fetch=github.get_pull_request,
             ),
-            ObjectType.ISSUE: Mirror(
-                service=build_item_sync(sessionmaker, threads, IssuePolicy(), relocates=True),
+            ObjectType.ISSUE: ItemKind(
+                sync=build_item_sync(sessionmaker, threads, IssuePolicy(), relocates=True),
                 fetch=github.get_issue,
             ),
         },

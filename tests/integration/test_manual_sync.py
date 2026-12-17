@@ -19,10 +19,14 @@ from shannon.domain.models import (
 )
 from shannon.github.errors import GitHubNotFoundError
 from shannon.github.urls import parse_pull_request_url
-from shannon.services.sync.items import ItemSyncService, SyncOutcome, SyncResult
+from shannon.services.sync.items import (
+    ItemSyncService,
+    SyncFailedError,
+    SyncOutcome,
+    SyncResult,
+)
 from shannon.services.sync.manual import (
     ManualSync,
-    SyncFailedError,
     build_issue_sync,
     build_pull_request_sync,
 )

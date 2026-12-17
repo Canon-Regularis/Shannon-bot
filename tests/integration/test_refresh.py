@@ -42,8 +42,12 @@ from shannon.github.errors import (
 )
 from shannon.services.boards import BoardNotLinkedError, BoardUnreadableError
 from shannon.services.projects import ProjectPoller
-from shannon.services.sync.items import SyncOutcome, SyncResult, build_item_sync
-from shannon.services.sync.manual import SyncFailedError
+from shannon.services.sync.items import (
+    SyncFailedError,
+    SyncOutcome,
+    SyncResult,
+    build_item_sync,
+)
 from shannon.services.sync.policies import IssuePolicy, PullRequestPolicy, TicketPolicy
 from shannon.services.sync.refresh import (
     MissedTickets,

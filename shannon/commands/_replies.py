@@ -42,7 +42,7 @@ from shannon.services.boards import (
 from shannon.services.linking import InvalidGitHubTeamError, NoTeamsHereError
 from shannon.services.locating import NotAnItemThreadError
 from shannon.services.reminders.book import TooManyRemindersError
-from shannon.services.sync.manual import SyncFailedError
+from shannon.services.sync.items import SyncFailedError
 from shannon.services.sync.one_at_a_time import ItemBusyError
 from shannon.services.transcripts.log import (
     AlreadyLoggingError,

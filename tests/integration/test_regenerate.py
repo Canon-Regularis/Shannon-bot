@@ -26,14 +26,10 @@ from shannon.domain.enums import ObjectType
 from shannon.domain.errors import RepositoryMismatchError
 from shannon.github.errors import GitHubNotFoundError
 from shannon.services.locating import NotAnItemThreadError
-from shannon.services.sync.items import build_item_sync
-from shannon.services.sync.manual import SyncFailedError
+from shannon.services.sync.items import ItemKind, SyncFailedError, build_item_sync
 from shannon.services.sync.policies import IssuePolicy, PullRequestPolicy
 from shannon.services.sync.regenerate import ItemRegeneration
-from shannon.services.workflow import (
-    ItemKind,
-    WorkflowRefusedError,
-)
+from shannon.services.workflow import WorkflowRefusedError
 from tests.fakes.github import FakeGitHubClient
 from tests.fakes.threads import FakeThreadGateway
 

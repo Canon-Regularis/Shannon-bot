@@ -47,8 +47,7 @@ from shannon.services.sync.draft_cards import (
     once_each,
     snapshot_of,
 )
-from shannon.services.sync.items import SyncOutcome, SyncResult, SyncsItems
-from shannon.services.sync.manual import SyncFailedError
+from shannon.services.sync.items import SyncFailedError, SyncOutcome, SyncResult, SyncsItems
 
 logger = logging.getLogger(__name__)
 

@@ -20,7 +20,7 @@ from shannon.discord_bot.responses import OWED, REFUSED
 from shannon.domain.errors import RepositoryMismatchError
 from shannon.github.errors import GitHubNotFoundError
 from shannon.services.locating import NotAnItemThreadError
-from shannon.services.sync.manual import SyncFailedError
+from shannon.services.sync.items import SyncFailedError
 from shannon.services.sync.regenerate import RegenerateOutcome
 from shannon.services.workflow import WorkflowRefusedError
 from tests.fakes.discord_objects import FakeInteraction, FakeMember, FakeResponse

@@ -22,8 +22,7 @@ from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.threads import FindsThreads, PostsToThread, ShutsThread
 from shannon.domain.enums import ObjectType
 from shannon.domain.errors import NotRegisteredError, ShannonError
-from shannon.domain.models import Fetcher
-from shannon.services.sync.items import SyncsItems
+from shannon.services.sync.items import ItemKind
 
 logger = logging.getLogger(__name__)
 
@@ -41,17 +40,6 @@ MOVED_PER_RUN = 10
 # so this converges to nothing after a run or two. Its own budget because a lookup is cheap and a
 # move is not, and a run that spends all its lookups has still recorded every answer it got.
 ASKED_PER_RUN = MOVED_PER_RUN * 4
-
-
-@dataclass(frozen=True, slots=True)
-class Mirror:
-    """One kind's way back into Discord: read it from GitHub, then sync it.
-
-    A draft board card has no endpoint to fetch it by number, so some kinds have no mirror.
-    """
-
-    service: SyncsItems
-    fetch: Fetcher
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,13 +70,13 @@ class ThreadRelocation:
         sessionmaker: async_sessionmaker[AsyncSession],
         threads: MovesThreadsBetweenChannels,
         *,
-        mirrors: Mapping[ObjectType, Mirror],
+        kinds: Mapping[ObjectType, ItemKind],
         cap: int = MOVED_PER_RUN,
         asked: int = ASKED_PER_RUN,
     ) -> None:
         self._sessionmaker = sessionmaker
         self._threads = threads
-        self._mirrors = dict(mirrors)
+        self._kinds = dict(kinds)
         self._cap = cap
         self._asked = asked
 
@@ -204,13 +192,13 @@ class ThreadRelocation:
 
         Posting to an archived thread unarchives it, so the signpost goes in before the shut.
         """
-        mirror = self._mirrors.get(candidate.object_type)
-        if mirror is None:
+        kind = self._kinds.get(candidate.object_type)
+        if kind is None:
             await self._release_for_the_poller(candidate, channel_id)
             return
 
-        snapshot = await mirror.fetch(owner, name, candidate.number)
-        result = await mirror.service.sync(snapshot)
+        snapshot = await kind.fetch(owner, name, candidate.number)
+        result = await kind.sync.sync(snapshot)
         if result.displaced is None:
             # Either something attached a thread in the right channel while this was in flight, or
             # the sync refused the item; either way there is no old thread to say anything in.

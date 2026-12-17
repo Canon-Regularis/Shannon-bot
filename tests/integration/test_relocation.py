@@ -35,9 +35,9 @@ from shannon.domain.models import (
     RepositorySnapshot,
 )
 from shannon.services.channels import ChannelMappingService
-from shannon.services.sync.items import SyncOutcome, SyncResult, build_item_sync
+from shannon.services.sync.items import ItemKind, SyncOutcome, SyncResult, build_item_sync
 from shannon.services.sync.policies import IssuePolicy, PullRequestPolicy, channel_fallbacks
-from shannon.services.sync.relocation import Mirror, ThreadRelocation
+from shannon.services.sync.relocation import ThreadRelocation
 from tests.fakes.github import FakeGitHubClient
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
@@ -107,13 +107,13 @@ def relocation_with(
     return ThreadRelocation(
         sessionmaker,
         threads,
-        mirrors={
-            ObjectType.PR: Mirror(
-                service=build_item_sync(sessionmaker, threads, PullRequestPolicy(), relocates=True),
+        kinds={
+            ObjectType.PR: ItemKind(
+                sync=build_item_sync(sessionmaker, threads, PullRequestPolicy(), relocates=True),
                 fetch=github.get_pull_request,
             ),
-            ObjectType.ISSUE: Mirror(
-                service=build_item_sync(sessionmaker, threads, IssuePolicy(), relocates=True),
+            ObjectType.ISSUE: ItemKind(
+                sync=build_item_sync(sessionmaker, threads, IssuePolicy(), relocates=True),
                 fetch=github.get_issue,
             ),
         },
@@ -723,7 +723,7 @@ class TestWhenNothingWasDisplaced:
         service = ThreadRelocation(
             db_sessionmaker,
             threads,
-            mirrors={ObjectType.ISSUE: Mirror(service=_MovedNothing(), fetch=github.get_issue)},
+            kinds={ObjectType.ISSUE: ItemKind(sync=_MovedNothing(), fetch=github.get_issue)},
         )
 
         outcome = await service.relocate(guild_id=1, object_type=ObjectType.ISSUE, channel_id=NEW)
