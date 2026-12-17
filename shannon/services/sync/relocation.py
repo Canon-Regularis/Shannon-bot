@@ -21,8 +21,9 @@ from shannon.discord_bot.formatting import format_thread_moved, format_thread_mo
 from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.threads import FindsThreads, PostsToThread, ShutsThread
 from shannon.domain.enums import ObjectType
-from shannon.domain.errors import NotRegisteredError, ShannonError
-from shannon.services.sync.items import ItemKind
+from shannon.domain.errors import NotRegisteredError, RepositoryMismatchError, ShannonError
+from shannon.services.locating import renamed_away
+from shannon.services.sync.items import ItemKind, SyncFailedError
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,33 @@ class RelocationOutcome:
     moved: int
     failed: int
     left: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Registered:
+    """This server's repository, as the database last heard of it."""
+
+    id: int
+    github_repo_id: int
+    full_name: str
+
+    @property
+    def owner(self) -> str:
+        return self.full_name.partition("/")[0]
+
+    @property
+    def name(self) -> str:
+        return self.full_name.partition("/")[2]
+
+    def refuse_a_different_repository(self, fetched_repo_id: int) -> None:
+        """Refuse an item fetched from whoever holds the stored name now.
+
+        GitHub frees a name the moment a repository is renamed away, and no webhook corrects the
+        stored one. The sync places a snapshot by its own repository id, so unchecked, a command
+        in this server would write into the server that registered the new holder.
+        """
+        if fetched_repo_id != self.github_repo_id:
+            raise RepositoryMismatchError(renamed_away(self.full_name))
 
 
 class MovesThreadsBetweenChannels(FindsThreads, PostsToThread, ShutsThread, Protocol):
@@ -91,11 +119,11 @@ class ThreadRelocation:
         borrower a row of its own before it moves anything, so there is no borrower left by the
         time this runs, and widening here would move threads whose destination never changed.
         """
-        repository_id, owner, name = await self._registered(guild_id)
+        registered = await self._registered(guild_id)
 
         async with self._sessionmaker() as session:
             candidates = await TrackedItemStore(session).stranded_threads(
-                repository_id=repository_id, kind=object_type, channel_id=channel_id
+                repository_id=registered.id, kind=object_type, channel_id=channel_id
             )
 
         moved = 0
@@ -121,7 +149,11 @@ class ThreadRelocation:
                 continue
 
             try:
-                await self._move(candidate, owner, name, channel_id)
+                await self._move(candidate, registered, channel_id)
+            except RepositoryMismatchError:
+                # Every later item is fetched by the same name and would be refused the same way,
+                # so the command hears it once rather than as a count of failures.
+                raise
             except ShannonError as refusal:
                 failed += 1
                 logger.warning(
@@ -142,13 +174,14 @@ class ThreadRelocation:
 
         return RelocationOutcome(moved=moved, failed=failed, left=len(candidates) - moved - settled)
 
-    async def _registered(self, guild_id: int) -> tuple[int, str, str]:
+    async def _registered(self, guild_id: int) -> _Registered:
         async with self._sessionmaker() as session:
             stored = await RepositoryStore(session).get_by_guild(guild_id)
             if stored is None:
                 raise NotRegisteredError("This server has no repository yet. Run /register first.")
-            owner, _, name = stored.repo_name.partition("/")
-            return stored.id, owner, name
+            return _Registered(
+                id=stored.id, github_repo_id=stored.github_repo_id, full_name=stored.repo_name
+            )
 
     async def _where_it_is(self, candidate: StrandedThread) -> tuple[object, int]:
         """Where this item's thread actually is, and what asking cost.
@@ -186,7 +219,7 @@ class ThreadRelocation:
         return found, 1
 
     async def _move(
-        self, candidate: StrandedThread, owner: str, name: str, channel_id: int
+        self, candidate: StrandedThread, registered: _Registered, channel_id: int
     ) -> None:
         """Give one item a thread in the right channel, and sign-post the one it left.
 
@@ -197,11 +230,20 @@ class ThreadRelocation:
             await self._release_for_the_poller(candidate, channel_id)
             return
 
-        snapshot = await kind.fetch(owner, name, candidate.number)
+        snapshot = await kind.fetch(registered.owner, registered.name, candidate.number)
+        registered.refuse_a_different_repository(snapshot.repository.github_repo_id)
+
         result = await kind.sync.sync(snapshot)
+        if not result.synced:
+            # A stale or untracked answer wrote nothing, so the thread is where it was. As a
+            # failure the item stays in `left`, and the next run tries it again.
+            raise SyncFailedError(
+                f"{registered.full_name}#{candidate.number} could not be moved just now. "
+                "Its thread stays where it was."
+            )
         if result.displaced is None:
-            # Either something attached a thread in the right channel while this was in flight, or
-            # the sync refused the item; either way there is no old thread to say anything in.
+            # Something attached a thread in the right channel while this was in flight, so there
+            # is no old thread to say anything in.
             return
 
         # The sync writes both from the same handle, so a displaced thread means there is a new
