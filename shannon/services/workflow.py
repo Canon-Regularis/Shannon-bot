@@ -10,7 +10,6 @@ leaves Discord claiming something GitHub never agreed to.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -403,10 +402,9 @@ class ItemWorkflow:
                 # the next poll after a restart writes off. Shielded so the cancellation cannot
                 # interrupt the putting back as well; under it the await returns at once and the
                 # write lands a moment later.
-                with contextlib.suppress(Exception):
-                    await asyncio.shield(
-                        self._give_the_status_back(found.tracked_item_id, wanted, previous)
-                    )
+                await asyncio.shield(
+                    self._give_the_status_back(found.tracked_item_id, wanted, previous)
+                )
                 raise
 
             # Touched only when DONE is on one side of the move or the other, so an ordinary
