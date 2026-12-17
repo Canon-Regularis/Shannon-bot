@@ -1,9 +1,13 @@
-"""Finding the thread one GitHub item is mirrored into.
+"""Which thread an item is in, and which item a thread is.
 
-Four things ask this: the note mirror, the check announcer, the approval round-up, and whatever
-asks next. Each one had its own copy of the same two reads and the same two log lines, differing
-only in the noun they used for what had arrived, which is how a fourth copy gets written rather
-than a third reused.
+Item to thread is `in_its_thread`, asked when GitHub reports something about an item: by the note
+mirror, the check announcer and the approval round-up. Each one had its own copy of the same two
+reads and the same two log lines, differing only in the noun they used for what had arrived. One
+copy here is what the next caller reuses, rather than writing another.
+
+Thread to item is `locate`, asked first by every command run inside a thread: the workflow
+commands, the people commands, `/regenerate` and the conversation log. It belongs to no single
+service, so it is not kept in any one of them.
 
 What is NOT here is anything a caller does with the answer. The note mirror goes on to resolve
 the mentions in a body and the others do not; that part stays where it is, because sharing it
@@ -15,12 +19,14 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from shannon.db.models import Repository, TrackedItem
 from shannon.db.stores.repositories import RepositoryStore
 from shannon.db.stores.tracked_items import TrackedItemStore
-from shannon.domain.enums import ObjectType
-from shannon.domain.errors import ItemNotReadyError
+from shannon.domain.board import board_owner
+from shannon.domain.enums import ObjectType, Priority, Status
+from shannon.domain.errors import ItemNotReadyError, ShannonError
 from shannon.domain.models import RepositorySnapshot
 from shannon.domain.tracking import Tracking
 
@@ -90,3 +96,112 @@ async def in_its_thread(
         guild_id=found.discord_guild_id,
         tracking=Tracking.of(item.tracking),
     )
+
+
+class NotAnItemThreadError(ShannonError):
+    """The command was run somewhere that is not a tracked item's thread."""
+
+
+@dataclass(frozen=True, slots=True)
+class BoardCard:
+    """Where an item's card is, for writing its column back.
+
+    All three or none: a card id addresses nothing without the board it is on, and a board
+    addresses nothing without an owner. Held together so that whether this can be written
+    is one question rather than three that could be asked apart.
+    """
+
+    owner: str
+    project_number: int
+    card_id: int
+
+
+async def locate(sessionmaker: async_sessionmaker[AsyncSession], thread_id: int) -> FoundItem:
+    """Which item a thread is, as plain values out of the session.
+
+    A function rather than a method, because it is the one question every command run INSIDE a
+    thread has to ask first and it belongs to no single service. The workflow commands ask it to
+    decide what to relabel; `/regenerate` asks it to decide what to redraw.
+
+    The repository is fetched rather than read off `item.repository`: that is a lazy
+    relationship, and an async session cannot load one on attribute access.
+    """
+    async with sessionmaker() as session:
+        item = await TrackedItemStore(session).get_by_thread(thread_id)
+        repository = (
+            await RepositoryStore(session).get_by_id(item.repository_id)
+            if item is not None
+            else None
+        )
+        if item is None or repository is None:
+            raise NotAnItemThreadError(
+                "Run this inside the thread of a pull request or issue this bot is tracking."
+            )
+        return FoundItem.of(item, repository)
+
+
+@dataclass(frozen=True, slots=True)
+class FoundItem:
+    """The item a thread belongs to, as plain values out of its session."""
+
+    tracked_item_id: int
+    object_type: ObjectType
+    full_name: str
+    # What the repository actually is. The name is only what GitHub called it when something
+    # last told us, and GitHub frees a name the moment a repository is renamed or deleted.
+    github_repo_id: int
+    number: int
+    # What the item lock is keyed on, and the only id that is the item's own:
+    # the number is unique per repository and this is unique across GitHub.
+    github_object_id: int
+    # The server the thread is in, for telling a refusal from a bot that has been removed
+    # apart from a permission it was never given. Discord answers both the same way.
+    guild_id: int
+    status: Status
+    priority: Priority
+    # Where this item's board card is, or None where no board is linked to the
+    # repository or no poll has yet paired the two.
+    card: BoardCard | None = None
+    # The column the card was last seen in, in the BOARD's own spelling, or None where no
+    # poll or write has recorded one. Kept beside `status` rather than derived from it
+    # because a board may have two columns reading as one status, and which of them a card
+    # actually sits in is what decides whether the next move skips anything.
+    column: str | None = None
+
+    @property
+    def owner(self) -> str:
+        return self.full_name.split("/", 1)[0]
+
+    @property
+    def name(self) -> str:
+        return self.full_name.split("/", 1)[1]
+
+    @classmethod
+    def of(cls, item: TrackedItem, repository: Repository) -> FoundItem:
+        return cls(
+            tracked_item_id=item.id,
+            object_type=item.github_object_type,
+            full_name=repository.repo_name,
+            github_repo_id=repository.github_repo_id,
+            number=item.github_object_number,
+            github_object_id=item.github_object_id,
+            guild_id=repository.discord_guild_id,
+            status=item.status,
+            priority=item.priority,
+            column=item.project_column,
+            card=(
+                BoardCard(
+                    # Never empty, and the resolver says why: an empty owner sends the write
+                    # out with no credential at all.
+                    owner=board_owner(
+                        project_owner=repository.project_owner,
+                        repo_name=repository.repo_name,
+                    ),
+                    project_number=number,
+                    card_id=card_id,
+                )
+                if (number := repository.project_number) is not None
+                and (card_id := item.project_item_id) is not None
+                else None
+            ),
+        )

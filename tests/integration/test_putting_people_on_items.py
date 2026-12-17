@@ -30,8 +30,9 @@ from shannon.domain.enums import ActorRole, ObjectType
 from shannon.domain.errors import RepositoryMismatchError
 from shannon.domain.models import Actor
 from shannon.github.errors import GitHubUnavailableError
+from shannon.services.locating import NotAnItemThreadError
 from shannon.services.people import ItemPeople, ProvesAccounts
-from shannon.services.workflow import NotAnItemThreadError, WorkflowRefusedError
+from shannon.services.workflow import WorkflowRefusedError
 from tests.fakes.github import FakeGitHubClient
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads

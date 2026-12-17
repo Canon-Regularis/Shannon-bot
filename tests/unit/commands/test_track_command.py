@@ -21,8 +21,8 @@ from shannon.discord_bot.slash import SlashCommand
 from shannon.domain.enums import ObjectType
 from shannon.domain.errors import ShannonError
 from shannon.domain.tracking import HAPPENS_TO, TrackedEvent, Tracking
+from shannon.services.locating import NotAnItemThreadError
 from shannon.services.tracking import NOT_AN_ITEM_THREAD, ThreadLines
-from shannon.services.workflow import NotAnItemThreadError
 from tests.fakes.discord_objects import FakeInteraction, FakeMember
 from tests.unit.commands.conftest import (
     administrator,

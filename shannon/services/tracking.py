@@ -4,7 +4,7 @@ The service behind the command: it finds the item a thread belongs to and either
 thread chose or writes down one more choice. Deciding whether a line is posted happens where each
 line is posted, from the row each of those already has; this only keeps the answer.
 
-Found by its thread rather than through `workflow.locate`, which names only pull requests and
+Found by its thread rather than through `locating.locate`, which names only pull requests and
 issues in its refusal, reads a repository nothing here needs, and does not hold the row. Choosing
 holds it, so whether a kind was already on is read against what is about to be written.
 """
@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.domain.enums import ObjectType
 from shannon.domain.tracking import HAPPENS_TO, TrackedEvent, Tracking
-from shannon.services.workflow import NotAnItemThreadError
+from shannon.services.locating import NotAnItemThreadError
 
 logger = logging.getLogger(__name__)
 

@@ -17,8 +17,8 @@ from shannon.db.stores.thread_pointers import ThreadPointerStore
 from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.domain.enums import ObjectType
 from shannon.domain.tracking import TrackedEvent, Tracking
+from shannon.services.locating import NotAnItemThreadError
 from shannon.services.tracking import NOT_AN_ITEM_THREAD, ThreadTracking
-from shannon.services.workflow import NotAnItemThreadError
 from tests.support.db import blocked_on_a_row
 
 pytestmark = pytest.mark.integration

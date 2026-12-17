@@ -22,13 +22,13 @@ from shannon.domain.enums import Priority, Status, spoken
 from shannon.domain.errors import ItemNotReadyError
 from shannon.github.errors import GitHubUnavailableError
 from shannon.services import workflow as workflow_module
+from shannon.services.locating import NotAnItemThreadError
 from shannon.services.sync.items import ItemSyncService, SyncOutcome, build_item_sync
 from shannon.services.sync.one_at_a_time import ItemBusyError, ItemLock
 from shannon.services.sync.policies import IssuePolicy, PullRequestPolicy
 from shannon.services.workflow import (
     ItemMovedError,
     ItemWorkflow,
-    NotAnItemThreadError,
     WorkflowOutcome,
     WorkflowRefusedError,
     build_item_workflow,

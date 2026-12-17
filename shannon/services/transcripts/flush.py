@@ -21,9 +21,9 @@ from shannon.db.stores.user_links import UserLinkStore
 from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.threads import PostsToThread
 from shannon.domain.errors import ShannonError
+from shannon.services.locating import NotAnItemThreadError, locate
 from shannon.services.transcripts.lines import Tagged, TranscriptLine
 from shannon.services.transcripts.publish import TranscriptPublisher
-from shannon.services.workflow import NotAnItemThreadError, locate
 
 logger = logging.getLogger(__name__)
 

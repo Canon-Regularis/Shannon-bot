@@ -10,8 +10,8 @@ import logging
 from collections.abc import Sequence
 from typing import Protocol
 
+from shannon.services.locating import FoundItem
 from shannon.services.transcripts.lines import Relay, TranscriptLine, render
-from shannon.services.workflow import FoundItem
 
 logger = logging.getLogger(__name__)
 

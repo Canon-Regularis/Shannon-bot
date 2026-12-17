@@ -13,10 +13,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.db.models import Repository, TrackedItem
 from shannon.domain.enums import ObjectType
+from shannon.services.locating import NotAnItemThreadError
 from shannon.services.sync.items import ItemSyncService
 from shannon.services.workflow import (
     ItemWorkflow,
-    NotAnItemThreadError,
     WorkflowRefusedError,
     build_item_workflow,
 )

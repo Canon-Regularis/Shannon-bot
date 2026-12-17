@@ -20,8 +20,9 @@ from shannon.discord_bot.responses import SUCCEEDED
 from shannon.domain.enums import ActorRole
 from shannon.domain.errors import RepositoryMismatchError
 from shannon.github.errors import GitHubNotFoundError, GitHubRefusedError
+from shannon.services.locating import NotAnItemThreadError
 from shannon.services.people import PeopleOutcome
-from shannon.services.workflow import NotAnItemThreadError, WorkflowRefusedError
+from shannon.services.workflow import WorkflowRefusedError
 from tests.fakes.discord_objects import FakeInteraction, FakeMember
 from tests.unit.commands.conftest import (
     FakeAccess,

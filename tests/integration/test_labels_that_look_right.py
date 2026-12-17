@@ -21,10 +21,10 @@ from shannon.domain.enums import Priority, Status, spoken
 from shannon.domain.models import TrackedSnapshot
 from shannon.github.errors import GitHubNotFoundError, GitHubUnavailableError
 from shannon.github.projects import BoardColumn
+from shannon.services.locating import FoundItem
 from shannon.services.sync.items import ItemSyncService
 from shannon.services.sync.one_at_a_time import ItemLock
 from shannon.services.workflow import (
-    FoundItem,
     ItemMovedError,
     ItemWorkflow,
     WorkflowRefusedError,

@@ -19,7 +19,7 @@ from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.threads import PostsToThread
 from shannon.domain.enums import ObjectType
 from shannon.domain.errors import ShannonError
-from shannon.services.workflow import locate
+from shannon.services.locating import locate
 
 logger = logging.getLogger(__name__)
 

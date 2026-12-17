@@ -23,13 +23,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from shannon.db.models import LoggedConversation, Repository, TrackedItem
 from shannon.db.stores.conversations import ConversationStore
 from shannon.domain.enums import ObjectType
+from shannon.services.locating import NotAnItemThreadError
 from shannon.services.transcripts.log import (
     AlreadyLoggingError,
     CannotLogError,
     ConversationLog,
     NotLoggingError,
 )
-from shannon.services.workflow import NotAnItemThreadError
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
 

@@ -21,11 +21,8 @@ from shannon.domain.errors import RepositoryMismatchError
 from shannon.domain.models import Fetcher, PullRequestSnapshot
 from shannon.github import people
 from shannon.github.errors import GitHubError
-from shannon.services.workflow import (
-    FoundItem,
-    WorkflowRefusedError,
-    locate,
-)
+from shannon.services.locating import FoundItem, locate
+from shannon.services.workflow import WorkflowRefusedError
 
 logger = logging.getLogger(__name__)
 
