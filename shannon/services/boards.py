@@ -443,6 +443,12 @@ class BoardLinkingService:
             if repository is None:
                 raise NotRegisteredError("This server has no repository yet. Run /register first.")
 
+            # Read again, and held until this commits. This waits out a link still in flight, so
+            # whose grant goes and what the reply names come from what that link committed, not
+            # from the first read. Issue #273. Before the cards, the order `assign` takes them in:
+            # the cards first would deadlock against a link that holds the row and has not reached
+            # them yet. NO KEY UPDATE, for the reason `follow_rename` gives.
+            await session.refresh(repository, with_for_update={"key_share": True})
             repo_name = repository.repo_name
             replaced = repository.project_number
             linked_by = repository.project_linked_by

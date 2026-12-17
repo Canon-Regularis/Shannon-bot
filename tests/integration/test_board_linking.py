@@ -896,6 +896,102 @@ class TestUnlinking:
         assert unlinked.forgot is None
 
 
+class TestAnUnlinkRacingALink:
+    """Issue #273. An unlink waits out a link still in flight, then clears what that link
+    committed. Whose grant goes, and what the reply names, must come from that same row. Read
+    before the wait, they named the board and the member the link had replaced: the wrong person
+    was sent to revoke on GitHub, lost a grant for nothing, and the new linker's grant stayed
+    behind for a board nothing mirrors."""
+
+    @pytest.fixture(autouse=True)
+    async def linked(
+        self,
+        authorised: None,
+        service: BoardLinkingService,
+        registered: Repository,
+        authorisations: BoardCredentials,
+    ) -> None:
+        await authorise(authorisations, guild_id=1, member=OTHER, token="gho_other")
+        await service.assign(guild_id=1, project_number=PROJECT, typed_owner="", acting=LINKER)
+
+    async def test_the_link_it_cleared_is_the_one_it_names(
+        self,
+        service: BoardLinkingService,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        authorisations: BoardCredentials,
+    ) -> None:
+        """OTHER's link has written the row and not yet committed, so the unlink waits on it."""
+        held = db_sessionmaker()
+        try:
+            await held.begin()
+            repositories = RepositoryStore(held)
+            repository = await repositories.get_by_guild(1)
+            assert repository is not None
+            await repositories.set_board(
+                repository, project_number=77, project_owner=None, linked_by=OTHER
+            )
+            unlinking = asyncio.create_task(service.unassign(guild_id=1))
+            await blocked_on_a_row(db_sessionmaker, unlinking)
+            await held.commit()
+        finally:
+            await held.close()
+        unlinked = await unlinking
+
+        assert (unlinked.replaced, unlinked.forgot) == (77, OTHER)
+        assert await authorisations.granted_to(guild_id=1, discord_user_id=OTHER) is None
+        assert await authorisations.granted_to(guild_id=1, discord_user_id=LINKER) is not None
+
+    async def test_a_link_that_holds_the_row_is_waited_for_not_deadlocked(
+        self,
+        service: BoardLinkingService,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        db_session: AsyncSession,
+        registered: Repository,
+        authorisations: BoardCredentials,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A link locks the row before it lets go of the old board's cards, and so must an
+        unlink. Here OTHER's link holds the row and has not reached the cards. An unlink that
+        took the cards first would wait on the row while the link waits on the cards: a
+        deadlock, and one of them fails."""
+        db_session.add(
+            TrackedItem(
+                repository_id=registered.id,
+                github_object_id=4242,
+                github_object_type=ObjectType.ISSUE,
+                github_object_number=7,
+                github_url="",
+                title="An issue on the old board",
+                project_item_id=999999,
+            )
+        )
+        await db_session.commit()
+        holding, let_go = asyncio.Event(), asyncio.Event()
+        mirroring = RepositoryStore.mirroring
+
+        # The taken check runs after the link has locked the row and before it forgets the cards.
+        async def paused(
+            self: RepositoryStore, *, project_number: int, owner: str
+        ) -> Sequence[Repository]:
+            holding.set()
+            await let_go.wait()
+            return await mirroring(self, project_number=project_number, owner=owner)
+
+        monkeypatch.setattr(RepositoryStore, "mirroring", paused)
+        linking = asyncio.create_task(
+            service.assign(guild_id=1, project_number=77, typed_owner="", acting=OTHER)
+        )
+        await holding.wait()
+        unlinking = asyncio.create_task(service.unassign(guild_id=1))
+        await blocked_on_a_row(db_sessionmaker, unlinking)
+        let_go.set()
+        link, unlinked = await asyncio.gather(linking, unlinking)
+
+        assert (link.number, link.replaced) == (77, PROJECT)
+        assert (unlinked.replaced, unlinked.forgot) == (77, OTHER)
+        assert await authorisations.granted_to(guild_id=1, discord_user_id=LINKER) is not None
+
+
 class TestAServerWithNoRepository:
     async def test_linking_is_refused(self, service: BoardLinkingService) -> None:
         with pytest.raises(NotRegisteredError, match="/register"):
