@@ -284,95 +284,133 @@ class ItemWorkflow:
             # repository has already is the one attached.
             change = replace(change, define=None)
         if change.nothing_to_do and found.status is wanted:
-            # Nothing to write, which is not the same as nothing to do. The lock is the last step
-            # of a status change and the likeliest to have been refused on its own, so a repeat
-            # is what gets it a second go.
-            #
-            # Both directions, and it used to be only one. Leaving DONE has to give the thread
-            # back, and a refused unlock had nothing anywhere to try it again: the row already
-            # says the new status, so the branch below never touches the lock either, and
-            # `PullRequestPolicy.locked` returns None so no sync, webhook or `/pr` ever unlocks a
-            # pull request's thread. One 503 shut a reopened pull request against the discussion
-            # it had just been reopened for, permanently, while every later command answered that
-            # it was already where it was being put.
-            #
-            # A closed issue cannot reach here asking to be unlocked: the guard above refuses any
-            # status but DONE for one. That argument covered issues and only issues, and a pull
-            # request has no such guard - so a MERGED one, whose thread the webhook shut on the
-            # merge and whose row can still read IN_REVIEW because `PullRequestPolicy.status_for`
-            # leaves the status alone, reached here asking for a status that is not DONE and had
-            # its thread handed back. Nothing shuts it again: `locked` answers None on every sync
-            # and `shut_for_state` wants a DONE the row does not hold.
-            #
-            # So the state of the ITEM decides too, not the status alone. A reopened pull request
-            # is not closed, so the case this branch exists for - a refused unlock on something
-            # reopened - still gets its second go.
-            wants_lock = wanted is Status.DONE or snapshot.closed
-            # Held across the lock this sets, because this is a Discord call the sync path never
-            # makes and so never covered. An event for the same item can be in its own Discord
-            # phase right now, and locking is the step where interleaving shows: it is last on
-            # both sides and decided from what each read before it started. The rebuild inside
-            # goes through the ordinary sync, which takes this same lock and is let straight
-            # through, because a caller already holding it is not something to wait for.
-            async with self._one_item.held(found.github_object_id):
-                moved_to = await self._status_now(found.tracked_item_id)
-                if moved_to is not wanted:
-                    # Somebody moved the item while this waited, and their lock is the current
-                    # one. Everything this branch acts on was read before the wait: the status
-                    # off `locate`, the labels off a GitHub round trip after it. The branch
-                    # below never had this problem, because it re-reads under the row's own lock
-                    # and decides from what that gave back.
-                    #
-                    # Touching the lock anyway is not a stale write that rights itself. Locking
-                    # shuts a thread against a state the row no longer holds, and for a pull
-                    # request nothing lifts one: `PullRequestPolicy.locked` answers None on every
-                    # sync and `shut_for_state` wants a DONE the row has moved off, so no
-                    # webhook, sync or `/pr` reopens it. Unlocking is no safer, because the
-                    # writer that moved it may have shut the thread on purpose a moment ago.
-                    #
-                    # Raised rather than answered, and raised as its own kind. Answering with
-                    # an outcome was indistinguishable from the ordinary repeat that had nothing
-                    # to do, so the person was told their item was where it is not and the board
-                    # poller wrote the card off for good. A `WorkflowRefusedError` is no better
-                    # from the poller's side: it reads that as the board asking for something
-                    # the item cannot hold, which is final, and writes the column down for it.
-                    # This is the opposite of final, so it is the one error here that wants the
-                    # ordinary treatment: said to whoever ran it, and left for the next poll.
-                    asked = spoken(wanted) if status is not None else column.strip()
-                    raise ItemMovedError(
-                        f"{found.full_name}#{found.number} is "
-                        f"{spoken(moved_to) if moved_to is not None else 'no longer tracked'} "
-                        f"now, not {spoken(wanted)}: somebody moved it while this was "
-                        f"running, so its thread was left alone. Run this again if you still "
-                        f"want it in {asked}."
-                    )
-
-                lock = await self._set_lock(thread_id, wants_lock, guild_id=found.guild_id)
-                if lock.thread_missing:
-                    thread_id, lock = await self._rebuild_and_lock(
-                        found, snapshot, change, wants_lock, thread_id
-                    )
-                await self._write_the_lock_down(found.tracked_item_id, thread_id, lock)
-
-            # The card too, for the reason the lock above is retried here: a swallowed
-            # board write is permanent. Nothing retries it, the poller only ever rederives
-            # a status FROM a column, and a card left behind because GitHub was having a
-            # moment is noticed by nothing. Running the command again is what a person
-            # does, and it answered 'already Done' and asked the board nothing.
-            repeated = acting is not None and await self._move_the_card(
-                found, wanted, acting=acting, column=column
+            return await self._repeat_status(
+                found=found,
+                snapshot=snapshot,
+                change=change,
+                wanted=wanted,
+                status=status,
+                column=column,
+                acting=acting,
+                thread_id=thread_id,
             )
-            return WorkflowOutcome(
-                found.full_name,
-                found.number,
-                changed=False,
-                locked=lock.locked,
-                lock_refused=lock.refused,
-                wanted_locked=wants_lock,
-                lock_refusal_is_permanent=lock.permanent,
-                board_has_no_column=repeated,
-            )
+        return await self._change_status(
+            found=found,
+            snapshot=snapshot,
+            change=change,
+            label=label,
+            status=status,
+            column=column,
+            acting=acting,
+            thread_id=thread_id,
+        )
 
+    async def _repeat_status(
+        self,
+        *,
+        found: FoundItem,
+        snapshot: TrackedSnapshot,
+        change: labels.LabelChange,
+        wanted: Status,
+        status: Status | None,
+        column: str,
+        acting: int | None,
+        thread_id: int,
+    ) -> WorkflowOutcome:
+        """The half of `set_status` for an item already where it is being put."""
+        # Nothing to write, which is not the same as nothing to do. The lock is the last step
+        # of a status change and the likeliest to have been refused on its own, so a repeat
+        # is what gets it a second go.
+        #
+        # Both directions, and it used to be only one. Leaving DONE has to give the thread
+        # back, and a refused unlock had nothing anywhere to try it again: the row already
+        # says the new status, so the branch below never touches the lock either, and
+        # `PullRequestPolicy.locked` returns None so no sync, webhook or `/pr` ever unlocks a
+        # pull request's thread. One 503 shut a reopened pull request against the discussion
+        # it had just been reopened for, permanently, while every later command answered that
+        # it was already where it was being put.
+        #
+        # A closed issue cannot reach here asking to be unlocked: the guard above refuses any
+        # status but DONE for one. That argument covered issues and only issues, and a pull
+        # request has no such guard - so a MERGED one, whose thread the webhook shut on the
+        # merge and whose row can still read IN_REVIEW because `PullRequestPolicy.status_for`
+        # leaves the status alone, reached here asking for a status that is not DONE and had
+        # its thread handed back. Nothing shuts it again: `locked` answers None on every sync
+        # and `shut_for_state` wants a DONE the row does not hold.
+        #
+        # So the state of the ITEM decides too, not the status alone. A reopened pull request
+        # is not closed, so the case this branch exists for - a refused unlock on something
+        # reopened - still gets its second go.
+        wants_lock = wanted is Status.DONE or snapshot.closed
+        # Held across the lock this sets, because this is a Discord call the sync path never
+        # makes and so never covered. An event for the same item can be in its own Discord
+        # phase right now, and locking is the step where interleaving shows: it is last on
+        # both sides and decided from what each read before it started. The rebuild inside
+        # goes through the ordinary sync, which takes this same lock and is let straight
+        # through, because a caller already holding it is not something to wait for.
+        async with self._one_item.held(found.github_object_id):
+            moved_to = await self._status_now(found.tracked_item_id)
+            if moved_to is not wanted:
+                # Somebody moved the item while this waited, and their lock is the current
+                # one. Everything this branch acts on was read before the wait: the status
+                # off `locate`, the labels off a GitHub round trip after it. The branch
+                # below never had this problem, because it re-reads under the row's own lock
+                # and decides from what that gave back.
+                #
+                # Touching the lock anyway is not a stale write that rights itself. Locking
+                # shuts a thread against a state the row no longer holds, and for a pull
+                # request nothing lifts one: `PullRequestPolicy.locked` answers None on every
+                # sync and `shut_for_state` wants a DONE the row has moved off, so no
+                # webhook, sync or `/pr` reopens it. Unlocking is no safer, because the
+                # writer that moved it may have shut the thread on purpose a moment ago.
+                #
+                # Raised rather than answered, and raised as its own kind. Answering with
+                # an outcome was indistinguishable from the ordinary repeat that had nothing
+                # to do, so the person was told their item was where it is not and the board
+                # poller wrote the card off for good. A `WorkflowRefusedError` is no better
+                # from the poller's side: it reads that as the board asking for something
+                # the item cannot hold, which is final, and writes the column down for it.
+                # This is the opposite of final, so it is the one error here that wants the
+                # ordinary treatment: said to whoever ran it, and left for the next poll.
+                asked = spoken(wanted) if status is not None else column.strip()
+                raise ItemMovedError(
+                    f"{found.full_name}#{found.number} is "
+                    f"{spoken(moved_to) if moved_to is not None else 'no longer tracked'} "
+                    f"now, not {spoken(wanted)}: somebody moved it while this was "
+                    f"running, so its thread was left alone. Run this again if you still "
+                    f"want it in {asked}."
+                )
+
+            lock = await self._set_lock(thread_id, wants_lock, guild_id=found.guild_id)
+            if lock.thread_missing:
+                thread_id, lock = await self._rebuild_and_lock(
+                    found, snapshot, change, wants_lock, thread_id
+                )
+            await self._write_the_lock_down(found.tracked_item_id, thread_id, lock)
+
+        # The card too, for the reason the lock above is retried here: a swallowed
+        # board write is permanent. Nothing retries it, the poller only ever rederives
+        # a status FROM a column, and a card left behind because GitHub was having a
+        # moment is noticed by nothing. Running the command again is what a person
+        # does, and it answered 'already Done' and asked the board nothing.
+        repeated = acting is not None and await self._move_the_card(
+            found, wanted, acting=acting, column=column
+        )
+        return _outcome(found, changed=False, lock=lock, wants_lock=wants_lock, no_column=repeated)
+
+    async def _change_status(
+        self,
+        *,
+        found: FoundItem,
+        snapshot: TrackedSnapshot,
+        change: labels.LabelChange,
+        label: labels.StatusLabel,
+        status: Status | None,
+        column: str,
+        acting: int | None,
+        thread_id: int,
+    ) -> WorkflowOutcome:
+        """The half of `set_status` that writes a status the item does not have yet."""
         await self._apply(found, change)
         # Everything from the row write to the lock, held to this one writer. The labels
         # above are GitHub's and are left outside it: what two writers of one item can
@@ -435,16 +473,7 @@ class ItemWorkflow:
             wanted.value,
             label.definition.name,
         )
-        return WorkflowOutcome(
-            found.full_name,
-            found.number,
-            changed=True,
-            locked=lock.locked,
-            lock_refused=lock.refused,
-            wanted_locked=wants_lock,
-            lock_refusal_is_permanent=lock.permanent,
-            board_has_no_column=no_column,
-        )
+        return _outcome(found, changed=True, lock=lock, wants_lock=wants_lock, no_column=no_column)
 
     async def set_priority(
         self, *, thread_id: int, priority: Priority, acting: int | None = None
@@ -1181,6 +1210,22 @@ class ItemWorkflow:
                 written.value,
                 exc_info=True,
             )
+
+
+def _outcome(
+    found: FoundItem, *, changed: bool, lock: _Lock, wants_lock: bool, no_column: bool
+) -> WorkflowOutcome:
+    """What a status change answers with, from what became of its lock and its card."""
+    return WorkflowOutcome(
+        found.full_name,
+        found.number,
+        changed=changed,
+        locked=lock.locked,
+        lock_refused=lock.refused,
+        wanted_locked=wants_lock,
+        lock_refusal_is_permanent=lock.permanent,
+        board_has_no_column=no_column,
+    )
 
 
 def _renamed_since(change: labels.LabelChange) -> tuple[str, ...]:
