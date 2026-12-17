@@ -25,7 +25,10 @@ logger = logging.getLogger(__name__)
 
 
 class AlreadyLoggingError(ShannonError):
-    """Somebody asked to start logging a thread that is already being logged."""
+    """Somebody asked to start logging an item that is already being logged.
+
+    From this thread, or from the thread it had before a relocation.
+    """
 
 
 class NotLoggingError(ShannonError):
@@ -97,9 +100,17 @@ class ConversationLog:
                 "A project board card has no GitHub comments to publish a conversation to."
             )
 
+        # By item, as the insert below decides it. By thread, a relocated item passes here, posts
+        # the notice, and is then refused by the insert.
         async with self._sessionmaker() as session:
-            if await ConversationStore(session).open_for_thread(thread_id) is not None:
-                raise AlreadyLoggingError("This thread is already being logged to GitHub.")
+            captured = await ConversationStore(session).open_for_item(found.tracked_item_id)
+        if captured == thread_id:
+            raise AlreadyLoggingError("This thread is already being logged to GitHub.")
+        if captured is not None:
+            raise AlreadyLoggingError(
+                f"This item is already being logged to GitHub, from its earlier thread "
+                f"<#{captured}>. Run /stop_conversation here to stop that."
+            )
 
         await self._threads.post(
             thread_id=thread_id,
@@ -137,7 +148,8 @@ class ConversationLog:
         if stopped is None:
             raise NotLoggingError("This thread is not being logged to GitHub.")
 
-        self._live.discard(thread_id)
+        # The thread the store stopped, not the one this ran in: after a relocation they differ.
+        self._live.discard(stopped)
         logger.info("stopped logging %s#%s", found.full_name, found.number)
 
         # The state change has already landed, so a thread that will not take the notice is not a

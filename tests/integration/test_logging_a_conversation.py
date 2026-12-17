@@ -17,12 +17,13 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.db.models import LoggedConversation, LoggedMessage, Repository, TrackedItem
 from shannon.db.stores.conversations import ConversationStore
 from shannon.discord_bot.capture import CapturedMessage
+from shannon.discord_bot.panels import Panel
 from shannon.domain.enums import ObjectType
 from shannon.services.locating import NotAnItemThreadError
 from shannon.services.transcripts.log import (
@@ -255,6 +256,57 @@ class TestWhatItRefuses:
             await log.start(thread_id=thread_id, by=WHO)
 
         assert len(notices(threads, thread_id)) == before
+
+
+class TestAfterARelocation:
+    """/set_channel moves the item's pointer to a new thread, and its open conversation stays on
+    the old one. One conversation per item is the rule, so the new thread is judged by the item."""
+
+    async def relocate(
+        self, db_session: AsyncSession, threads: FakeThreadGateway, thread_id: int
+    ) -> int:
+        moved = await threads.create(channel_id=98, name="moved", panel=Panel.of_text("moved"))
+        await db_session.execute(
+            update(TrackedItem)
+            .where(TrackedItem.discord_thread_id == thread_id)
+            .values(discord_thread_id=moved.thread_id)
+        )
+        await db_session.commit()
+        return moved.thread_id
+
+    async def test_starting_in_the_new_thread_names_the_old_one(
+        self,
+        log: ConversationLog,
+        thread_id: int,
+        db_session: AsyncSession,
+        threads: FakeThreadGateway,
+    ) -> None:
+        """Nothing said in the new thread could be captured, so telling it otherwise is false."""
+        await log.start(thread_id=thread_id, by=WHO)
+        moved = await self.relocate(db_session, threads, thread_id)
+
+        with pytest.raises(AlreadyLoggingError) as refused:
+            await log.start(thread_id=moved, by=WHO)
+
+        assert f"from its earlier thread <#{thread_id}>" in str(refused.value)
+        assert "/stop_conversation" in str(refused.value)
+        assert notices(threads, moved) == []
+        assert log.is_logging(moved) is False
+
+    async def test_stopping_in_the_new_thread_disarms_the_old_one(
+        self,
+        log: ConversationLog,
+        thread_id: int,
+        db_session: AsyncSession,
+        threads: FakeThreadGateway,
+    ) -> None:
+        """The store answers with the thread it stopped, and that is the one still armed."""
+        await log.start(thread_id=thread_id, by=WHO)
+        moved = await self.relocate(db_session, threads, thread_id)
+
+        assert await log.stop(thread_id=moved, by=LATER) == ITEM
+
+        assert log.is_logging(thread_id) is False
 
 
 class TestComingBackAfterARestart:
