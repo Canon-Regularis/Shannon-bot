@@ -39,6 +39,8 @@ dev = [
     "pytest-cov>=7.1.0",
     "pytest-timeout>=2.4.0",
     "ruff>=0.14.0",
+    # `get_protocol_members`, which `typing` only has from 3.13, for the stand-in checks on 3.12.
+    "typing-extensions>=4.12",
 ]
 
 [project.scripts]
