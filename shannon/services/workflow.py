@@ -186,14 +186,11 @@ class NamesColumns(Protocol):
 
 
 class LabelsItems(Protocol):
-    """Putting a label on an item, taking one off, and asking which ones exist.
+    """Putting a label on an item and taking one off.
 
-    The third is only for the command that sets an arbitrary label: GitHub creates a name it has
-    never seen rather than refusing, so a typo has to be caught here or it becomes a label on the
-    repository for good.
+    The typo check needs to know which labels a repository has. It reads them through
+    `RepositoryLabels` (services/labels.py), which remembers the list for a while.
     """
-
-    async def list_labels(self, owner: str, name: str) -> Sequence[str]: ...
 
     async def add_label(self, owner: str, name: str, number: int, label: str) -> None: ...
 
