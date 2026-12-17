@@ -9168,3 +9168,30 @@ feature end to end rather than assuming a predecessor the file never recorded.
 - **The one exception** is the advisory lock in `services/sync/one_at_a_time.py`, which has no
   table behind it. Row types and column widths from `shannon.db.models` stay: with nothing but
   the session, a service cannot build a query from them.
+
+## Every test but the command tests is type-checked
+
+- **72 test files were exempt from mypy, pyright or both** (#205). Production code was already
+  fully checked; these test files were listed in `pyproject.toml` so that the checkers could
+  gate everything else.
+- **58 of them now pass both checkers**, and they leave the lists. Nothing in the checkers was
+  relaxed, and no test, assertion or parametrised case was dropped or loosened. The fixes give
+  the tests their true types:
+  - fixtures say what they yield: the integration tests' client is a `DeliveryClient`, not the
+    `AsyncClient` inside it;
+  - secrets are passed to `Settings` as `SecretStr`;
+  - a value that may be absent is checked with `assert ... is not None` before it is used;
+  - stand-ins match what they stand in for. The bot's error explainer returns a `Panel`, and the
+    lifespan tests lay their fakes over the real container instead of writing into its fields;
+  - names are imported from the module that defines them.
+- **What is left on the lists** is the command tests and the tests of the replies they send.
+  They hand a `FakeInteraction` where a `discord.Interaction` is wanted, which cannot be typed
+  until the commands take something narrower (#207). One call in the bot's tests keeps an inline
+  suppression for the same reason: it hands a fake to discord.py's own error handler, whose
+  signature is not ours.
+- **Two signatures were wrong.** `cut` and `clipped` in `discord_bot/safe_text.py` already
+  turned `None` into an empty string, and tests check that, but they said they took only `str`.
+  They now say `str | None`. Nothing else in `shannon/` changed.
+- **For whoever develops on it:** `typing-extensions` is now a named dev dependency. It was
+  already installed; a test now imports `get_protocol_members` from it, which `typing` only has
+  from Python 3.13.
