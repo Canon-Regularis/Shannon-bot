@@ -9154,3 +9154,17 @@ feature end to end rather than assuming a predecessor the file never recorded.
 - **For whoever develops on it:** `import-linter` is a new dev dependency, and
   `uv run lint-imports` joins the checks to run before a push. It leaves a
   `.import_linter_cache/` folder, which ignores itself and which the image build leaves out.
+
+## A service builds no query of its own
+
+- **Services open the transaction and the stores hold the SQL**, but nothing checked it (#204).
+  `/unregister` once deleted the repository row itself; that delete moved into
+  `RepositoryStore` in #273.
+- **A test now holds it.** From SQLAlchemy, a service imports only the session and its errors,
+  `sqlalchemy.ext.asyncio` and `sqlalchemy.exc`. The tree passed as it was, and the test was
+  seen to fail on a query import added at the top of a service and inside a function.
+- **It is a test, not a contract**, because `lint-imports` sees an outside package only by its
+  top name, so it cannot tell SQLAlchemy's session from its query builders.
+- **The one exception** is the advisory lock in `services/sync/one_at_a_time.py`, which has no
+  table behind it. Row types and column widths from `shannon.db.models` stay: with nothing but
+  the session, a service cannot build a query from them.
