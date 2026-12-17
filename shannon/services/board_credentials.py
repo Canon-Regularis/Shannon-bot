@@ -32,7 +32,7 @@ The person re-authorises and the row is replaced.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -50,7 +50,8 @@ logger = logging.getLogger(__name__)
 class Granted:
     """An authorisation, as the thing that can act with it plus who it belongs to."""
 
-    token: str
+    # It acts as the person, so a stray %r or a traceback must not print it.
+    token: str = field(repr=False)
     github_login: str
     github_user_id: int
 

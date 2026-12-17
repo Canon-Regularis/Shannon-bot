@@ -17,7 +17,7 @@ from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from shannon.db.stores.board_authorizations import HeldAuthorization
-from shannon.services.board_credentials import BoardCredentials, _cipher
+from shannon.services.board_credentials import BoardCredentials, Granted, _cipher
 from tests.support.credentials import BOARD_KEY, OTHER_BOARD_KEY
 
 
@@ -130,3 +130,19 @@ class TestADamagedRow:
             assert credentials._opened(held, guild_id=1, discord_user_id=555) is None
 
         assert caplog.text.count("counts as absent") == 1
+
+
+class TestAGrantedToken:
+    """The plaintext acts as the person. A careless `%r`, an assertion diff or a traceback that
+    shows locals must not print it."""
+
+    def test_it_stays_out_of_repr_and_str(self) -> None:
+        granted = Granted(token="gho_x", github_login="a", github_user_id=1)
+
+        assert "gho_x" not in repr(granted)
+        assert "gho_x" not in str(granted)
+
+    def test_it_still_counts_for_equality(self) -> None:
+        assert Granted(token="gho_x", github_login="a", github_user_id=1) != Granted(
+            token="gho_y", github_login="a", github_user_id=1
+        )
