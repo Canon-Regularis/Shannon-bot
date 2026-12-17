@@ -344,7 +344,10 @@ class CardFates:
         deleted cannot come back, so the pointer is what stops this repeating, and a Discord
         refusal after it costs the line rather than a thread told it is finished on every pass.
         """
-        await self._record(row, CardState.DELETED, forget=True)
+        if not await self._record(row, CardState.DELETED, forget=True):
+            # Let go of elsewhere since the pass read its tickets, as a thread deleted on Discord
+            # is. It is no longer this card's thread, so it is not this pass's to shut or tell.
+            return
         logger.info(
             "card %s was deleted from the board, so thread %s was let go of",
             row.card_id,
@@ -387,12 +390,15 @@ class CardFates:
         *,
         locked: bool | None = None,
         forget: bool = False,
-    ) -> None:
+    ) -> bool:
         """Write where a card stands, and what became of its thread, in one transaction.
 
         The state first, because letting go of the pointer nulls the column every write here is
         guarded on. `locked` is only ever what Discord has just done, never what was asked for -
         None where it refused, which leaves the row saying nothing about a lock it never got.
+
+        Answers False only where `forget` found the pointer already moved off this thread, which
+        is a thread something else let go of first. True otherwise.
         """
         async with self._sessionmaker() as session, session.begin():
             await TrackedItemStore(session).remember_card_state(
@@ -400,11 +406,14 @@ class CardFates:
             )
             pointers = ThreadPointerStore(session)
             if forget:
-                await pointers.forget_thread(row.tracked_item_id, dead_thread_id=row.thread_id)
-            elif locked is not None:
+                return await pointers.forget_thread(
+                    row.tracked_item_id, dead_thread_id=row.thread_id
+                )
+            if locked is not None:
                 await pointers.note_the_lock(
                     row.tracked_item_id, thread_id=row.thread_id, locked=locked
                 )
+        return True
 
     async def _keep_its_page(self, board: Board, row: TicketThread, card: BoardItem) -> None:
         """Keep a listed draft's board page current. Issue #198.

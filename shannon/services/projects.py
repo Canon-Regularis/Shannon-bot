@@ -377,11 +377,11 @@ class ProjectPoller:
         if readable:
             self._blank.discard(key)
 
-        # Read HERE, beside the board, and deliberately not with the one below. `_move_tracked`
-        # acts on a card having MOVED: it compares this listing against the column it last saw,
-        # and that comparison is only sound if both halves were taken at the same moment.
+        # Read HERE, beside the board, and before the drafts on purpose. `_move_tracked` acts on a
+        # card having MOVED: it compares this listing against the column it last saw, and that
+        # comparison is only sound if both halves were taken at the same moment.
         #
-        # They were not. This used to be one read, taken after the drafts - and mirroring drafts
+        # They once were not. This read used to be taken after the drafts - and mirroring drafts
         # is Discord round trips, so seconds. A `/status` landing in that window wrote the card,
         # the row and `project_column`, and then the poll compared its own STALE listing against
         # that FRESH memory, read the difference as somebody dragging the card back, and wrote the
@@ -407,12 +407,10 @@ class ProjectPoller:
             board, [i for i in active if i.is_draft and i.item_id not in owed]
         )
 
-        # Read again, and after the drafts on purpose: a draft mirrored this pass has a row only
-        # now, and the hand-over is the thing that needs to see it. The two reads answer different
-        # questions - `seen` is a snapshot to compare against, this is the current map - and one
-        # read cannot be both without being wrong for one of them.
-        state = await self._board_state(board.repository_id)
-        await self._hand_over_converted(wrapped, state)
+        # `seen` serves the hand-over too. After `once_each` a wrapped card id is never a draft, so
+        # nothing this pass writes reaches the ticket rows the hand-over looks up. Only a write
+        # from outside the pass can, and the guard on the pointer is what sees that.
+        await self._hand_over_converted(wrapped, seen)
         moved += await self._move_tracked(
             board, [i for i in wrapped if not i.archived], readable, seen
         )
@@ -811,9 +809,13 @@ class ProjectPoller:
                 continue
 
             async with self._sessionmaker() as session, session.begin():
-                await ThreadPointerStore(session).forget_thread(
+                let_go = await ThreadPointerStore(session).forget_thread(
                     ghost.tracked_item_id, dead_thread_id=ghost.thread_id
                 )
+            if not let_go:
+                # Let go of elsewhere since `state` was read, as a thread deleted on Discord is. It
+                # is no longer this card's thread, so it is not this pass's to shut or tell.
+                continue
             logger.info(
                 "card %s became %s, so its draft thread was handed over",
                 item.item_id,

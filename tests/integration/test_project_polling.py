@@ -2972,6 +2972,25 @@ def said_in(threads: FakeThreadGateway, thread_id: int) -> list[str]:
     return [body for where, body in threads.posts if where == thread_id]
 
 
+async def let_go_elsewhere(sessionmaker: async_sessionmaker[AsyncSession], card_id: int) -> None:
+    """Let go of a card's thread from outside the pass, as a thread deleted on Discord is.
+
+    Nothing the pass read before this can see it. Only the guard on the pointer can.
+    """
+    async with sessionmaker() as session, session.begin():
+        row = await session.scalar(
+            select(TrackedItem).where(
+                TrackedItem.github_object_type == ObjectType.TICKET,
+                TrackedItem.github_object_id == card_id,
+            )
+        )
+        assert row is not None
+        if row.discord_thread_id is not None:
+            await ThreadPointerStore(session).forget_thread(
+                row.id, dead_thread_id=row.discord_thread_id
+            )
+
+
 class TestHandingTheThreadOver:
     @pytest.fixture
     async def mirrored_draft(
@@ -3167,6 +3186,71 @@ class TestHandingTheThreadOver:
         # And it is still a thread somebody can reply in. The hand-over shuts before it speaks, so
         # a draft wrongly taken for converted would be locked on every poll while saying nothing.
         assert threads.threads[mirrored_draft].locked is False
+
+    async def test_a_pass_reads_what_the_repository_tracks_once(
+        self,
+        mirrored_draft: int,
+        poller_for,
+        converted: FakeBoard,
+        threads: FakeThreadGateway,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The hand-over reads the same map the moves compare against. That read is every tracked
+        item of the repository, on every pass of every board, so a second one is a cost paid every
+        couple of seconds for an answer the first already gave."""
+        reads = 0
+        board_state = TrackedItemStore.board_state
+
+        async def counted(store: TrackedItemStore, *, repository_id: int) -> object:
+            nonlocal reads
+            reads += 1
+            return await board_state(store, repository_id=repository_id)
+
+        monkeypatch.setattr(TrackedItemStore, "board_state", counted)
+
+        await poller_for(converted).run_once()
+
+        assert reads == 1
+        assert len(said_in(threads, mirrored_draft)) == 1, "the hand-over stopped happening"
+
+    async def test_a_thread_let_go_of_before_its_turn_is_not_told(
+        self,
+        registered: Repository,
+        board_channel: None,
+        poller_for,
+        threads: FakeThreadGateway,
+        db_session: AsyncSession,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Two cards converted in one pass, and the second's thread let go of elsewhere while the
+        first is handed over. The map the pass read still points at it, so only the guard on the
+        pointer knows: a thread it did not let go of is not this pass's to shut or tell."""
+        other = CARD + 1
+        await poller_for(FakeBoard(card(item_id=CARD), card(item_id=other))).run_once()
+        first = await thread_of(db_session, CARD)
+        second = await thread_of(db_session, other)
+        assert first is not None and second is not None
+
+        set_shut = threads.set_shut
+
+        async def letting_the_other_go(*, thread_id: int, shut: bool) -> None:
+            if thread_id == first:
+                await let_go_elsewhere(db_sessionmaker, other)
+            await set_shut(thread_id=thread_id, shut=shut)
+
+        monkeypatch.setattr(threads, "set_shut", letting_the_other_go)
+
+        await poller_for(
+            FakeBoard(
+                wraps(ObjectType.ISSUE, ISSUE_BEHIND_IT, item_id=CARD),
+                wraps(ObjectType.ISSUE, ISSUE_BEHIND_IT + 1, item_id=other),
+            )
+        ).run_once()
+
+        assert len(said_in(threads, first)) == 1
+        assert said_in(threads, second) == [], "a thread let go of elsewhere was told"
+        assert (second, True) not in threads.shut_calls
 
 
 class TestRememberingWhichCardWrapsWhat:
@@ -4053,6 +4137,43 @@ class TestDeletingACard:
         assert row is not None
         assert (row.github_state, row.discord_thread_id) == ("deleted", None)
         assert f"could not follow card {CARD}" in caplog.text
+
+    async def test_a_thread_let_go_of_while_github_was_asked_is_not_told(
+        self,
+        draft_thread: int,
+        poller_for,
+        threads: FakeThreadGateway,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The thread is let go of elsewhere between the pass reading its tickets and GitHub's
+        second answer. The pass's copy still points at it, so only the guard on the pointer knows
+        the thread is no longer this card's to shut or tell."""
+        board = LetGoWhileAsked(db_sessionmaker)
+        poller = poller_for(board, clock=Hourly())
+        await poller.run_once()
+        board.armed = True
+
+        with caplog.at_level("INFO", logger=POLLER):
+            await poller.run_once()
+
+        assert said_in(threads, draft_thread) == []
+        assert threads.shut_calls == []
+        assert not any("was let go of" in line for line in logged(caplog))
+
+
+class LetGoWhileAsked(FakeBoard):
+    """A board whose card is let go of elsewhere while GitHub is asked about it, once armed."""
+
+    def __init__(self, sessionmaker: async_sessionmaker[AsyncSession]) -> None:
+        super().__init__()
+        self._sessionmaker = sessionmaker
+        self.armed = False
+
+    async def read_card(self, owner: str, project_number: int, card_id: int) -> BoardItem | None:
+        if self.armed:
+            await let_go_elsewhere(self._sessionmaker, card_id)
+        return await super().read_card(owner, project_number, card_id)
 
 
 class TestAThreadThatTurnedStateOff:
