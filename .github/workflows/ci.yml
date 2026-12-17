@@ -473,11 +473,37 @@ jobs:
     needs: [duplicate, quality, test, image, audit, nix]
     if: always()
     timeout-minutes: 2
+    # For the second step, which reads each job's own result. Nothing here is checked out.
+    permissions:
+      actions: read
     steps:
       - name: Fail if anything upstream failed
         run: |
           [ "${{ contains(needs.*.result, 'failure') }}" = "false" ] || exit 1
           [ "${{ contains(needs.*.result, 'cancelled') }}" = "false" ] || exit 1
+      # `needs` gives one result for a matrix, and a leg that never got a runner is left out of
+      # it. GitHub cancels such a leg after about fifteen minutes ("The job was not acquired by
+      # Runner of type hosted"), and the legs that did run decide the result alone. That happened
+      # to the macOS shell four times in three weeks, and this gate passed every time, once on a
+      # push to main that then published an image. A leg cancelled after it started is counted,
+      # which is why a superseded run did turn this red.
+      #
+      # So every job of this attempt is read for itself. Only finished ones: this job is still
+      # running, and Publish has not started. A re-run attempt lists the jobs it carried over
+      # with the results they had, so re-running only the failed jobs clears this.
+      - name: Fail if any job, matrix legs included, did not pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOBS: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs?per_page=100
+        run: |
+          not_passed=$(gh api --paginate "$JOBS" --jq '.jobs[]
+            | select(.status == "completed" and .conclusion != "success" and .conclusion != "skipped")
+            | "\(.name): \(.conclusion)"')
+          if [ -n "$not_passed" ]; then
+            echo "These jobs did not pass:"
+            echo "$not_passed"
+            exit 1
+          fi
 
   publish:
     # The image is published from a commit that has just passed everything above it, or from one
