@@ -272,19 +272,21 @@ class _RefusesTheFirstPost(FakeThreadGateway):
         return await super().post(**kwargs)
 
 
-class _FailsToGiveItBack:
+class _FailsToGiveItBack(async_sessionmaker[AsyncSession]):
     """A sessionmaker that hands out working sessions until the claim is being released."""
 
     def __init__(self, sessionmaker: async_sessionmaker[AsyncSession]) -> None:
+        # Bound to nothing: every session it hands out comes from the one it wraps.
+        super().__init__()
         self._sessionmaker = sessionmaker
         # Two: the announcer reads what the block already showed before it claims anything, and
         # the read has to work or the line is never reached at all.
         self._left = 2
 
-    def __call__(self):
+    def __call__(self, **local_kw: object) -> AsyncSession:
         if self._left:
             self._left -= 1
-            return self._sessionmaker()
+            return self._sessionmaker(**local_kw)
         raise RuntimeError("the database went away")
 
 

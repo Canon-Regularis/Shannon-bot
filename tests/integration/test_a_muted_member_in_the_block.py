@@ -53,6 +53,7 @@ async def test_the_block_names_a_muted_member_as_a_mention(
 
     result = await sync_service.sync(pr_event("opened"))
 
+    assert result.thread_id is not None
     assert f"<@{ALICE}>" in threads.metadata_of(result.thread_id)
 
 
@@ -110,6 +111,7 @@ async def test_a_block_with_nobody_to_mention_says_nobody_may_be_notified(
 
     result = await quiet.sync(pr_event("opened"))
 
+    assert result.thread_id is not None
     assert f"<@{ALICE}>" not in threads.metadata_of(result.thread_id)
     assert allow_lists(threads) == [("create", ())]
 
@@ -126,6 +128,7 @@ async def test_a_replacement_block_still_carries_a_list(
     narrowing it on that branch would give one outcome two owners."""
     await link(db_session, "monalisa", 200, ALICE)
     first = await sync_service.sync(pr_event("opened"))
+    assert first.thread_id is not None
     await threads.delete(thread_id=first.thread_id)
 
     again = await sync_service.sync(pr_event("edited", title="Renamed"))
@@ -164,6 +167,7 @@ async def test_nothing_about_the_rendering_changed(
     argument for keeping the mention falls over."""
     await link(db_session, "monalisa", 200, ALICE)
     loud = await sync_service.sync(pr_event("opened"))
+    assert loud.thread_id is not None
     said = threads.metadata_of(loud.thread_id)
 
     await MutedMemberStore(db_session).mute(guild_id=1, discord_user_id=ALICE)

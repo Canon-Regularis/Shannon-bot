@@ -16,15 +16,15 @@ from collections.abc import AsyncIterator
 
 import pytest
 import pytest_asyncio
-from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from shannon.db.stores.muted_members import MutedMemberStore
 from shannon.db.stores.team_links import TeamLinkStore
 from shannon.db.stores.user_links import UserLinkStore
+from shannon.discord_bot.threads import Notify
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
-from tests.support.stack import deliver, registered_stack
+from tests.support.stack import DeliveryClient, deliver, registered_stack
 
 pytestmark = pytest.mark.integration
 
@@ -37,7 +37,7 @@ ROLE = 777000
 @pytest_asyncio.fixture
 async def tracked(
     db_engine: AsyncEngine, db_session: AsyncSession, threads: FakeThreadGateway
-) -> AsyncIterator[AsyncClient]:
+) -> AsyncIterator[DeliveryClient]:
     async with registered_stack(db_engine, db_session, threads) as http_client:
         await deliver(http_client, "issues", payloads.issue_event("opened"), delivery="i0")
         yield http_client
@@ -55,7 +55,7 @@ async def mute(session: AsyncSession, discord_user_id: int) -> None:
     await session.commit()
 
 
-def last_note(threads: FakeThreadGateway) -> tuple[str, tuple]:
+def last_note(threads: FakeThreadGateway) -> tuple[str, Notify]:
     """The note this delivery posted, refusing to read anything else as one.
 
     The assertion is the whole value of this helper and it earned its keep the hard way. Every
@@ -75,7 +75,7 @@ def last_note(threads: FakeThreadGateway) -> tuple[str, tuple]:
 
 
 async def test_a_name_typed_in_a_comment_is_a_mention_that_does_not_notify(
-    tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+    tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
 ) -> None:
     await link(db_session, "hubot", account=100, discord=ALICE)
     await mute(db_session, ALICE)
@@ -93,7 +93,7 @@ async def test_a_name_typed_in_a_comment_is_a_mention_that_does_not_notify(
 
 
 async def test_the_author_of_a_comment_is_named_and_not_rung(
-    tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+    tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
 ) -> None:
     """Issue #231. The header line mentions whoever wrote the comment, off the same map as the
     body, and the allow-list leaves them out: they know what they wrote. Still a mention, so the
@@ -111,7 +111,7 @@ async def test_the_author_of_a_comment_is_named_and_not_rung(
 
 
 async def test_an_author_naming_themselves_is_not_rung_either(
-    tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+    tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
 ) -> None:
     """Left out by the Discord account rather than by where the mention sits, so `@monalisa`
     typed by monalisa reaches the same account through the body and is refused there too."""
@@ -130,7 +130,7 @@ async def test_an_author_naming_themselves_is_not_rung_either(
 
 
 async def test_somebody_else_named_in_the_same_comment_is_unaffected(
-    tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+    tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
 ) -> None:
     """One person going quiet must not take the other's ping with them.
 
@@ -156,7 +156,7 @@ async def test_somebody_else_named_in_the_same_comment_is_unaffected(
 
 
 async def test_a_team_named_in_a_comment_still_pings_the_role(
-    tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+    tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
 ) -> None:
     """The limitation, from the comment side. A role mention reaches everybody holding the role
     and Discord has no way to leave one person out of one, so role ids never go near the account
@@ -175,4 +175,5 @@ async def test_a_team_named_in_a_comment_still_pings_the_role(
 
     content, notify = last_note(threads)
     assert f"<@&{ROLE}>" in content
+    assert notify is not None
     assert ROLE not in notify, "a role id was offered as an account this bot may notify"

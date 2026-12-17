@@ -52,6 +52,7 @@ async def test_the_block_that_opens_a_thread_is_the_ask(
     assert result is not None
     assert result.notified == ()
     assert threads.posts == []
+    assert result.thread_id is not None
     assert "monalisa" in threads.metadata_of(result.thread_id)
 
 
@@ -158,6 +159,7 @@ async def test_a_linked_reviewer_appears_as_a_mention_in_the_metadata(
     result = await notifying_sync_service.sync(pr_event("opened"))
 
     assert result is not None
+    assert result.thread_id is not None
     assert "**Reviewers:** <@555>" in threads.metadata_of(result.thread_id)
 
 
@@ -248,11 +250,13 @@ async def test_a_rebuilt_thread_says_what_is_still_owed(
     )
     await db_session.commit()
     result = await sync_service.sync(pr_event("opened"))
+    assert result.thread_id is not None
     await threads.delete(thread_id=result.thread_id)
 
     again = await notifying_sync_service.sync(pr_event("edited", title="Renamed"))
 
     assert again.created is True, "nothing was rebuilt, so this proves nothing"
+    assert again.thread_id is not None
     assert "<@555>" not in threads.metadata_of(again.thread_id), "the replacement block pinged"
     assert again.notified == ("monalisa",), "the ping owed was thrown away with the old thread"
 
@@ -367,6 +371,7 @@ class TestNobodyIsPingedTwice:
         db_sessionmaker,
         caplog: pytest.LogCaptureFixture,
         pr_event,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Both halves failing at once leaves them stamped as told, and no retry rings them.
 
@@ -381,7 +386,7 @@ class TestNobodyIsPingedTwice:
         async def the_database_went_away(*args: object, **kwargs: object) -> None:
             raise RuntimeError("could not check out a connection")
 
-        notifier._release = the_database_went_away
+        monkeypatch.setattr(notifier, "_release", the_database_went_away)
         service = build_item_sync(db_sessionmaker, threads, PullRequestPolicy(), notifier)
         await opened_with_nobody_asked(service, pr_event)
 
@@ -585,14 +590,15 @@ class TestAReviewSubmittedUnderANewName:
         # Same account, the name GitHub uses now.
         renamed = payloads.pull_request_review_event()
         renamed["review"]["user"] = payloads.user("mona-lisa", 200)
-        await ReviewRequestLedger(db_sessionmaker).fulfilled(
-            parse_review_event("submitted", renamed)
-        )
+        review = parse_review_event("submitted", renamed)
+        assert review is not None
+        await ReviewRequestLedger(db_sessionmaker).fulfilled(review)
 
         db_session.expire_all()
         row = await db_session.scalar(
             select(ItemAssignment).where(ItemAssignment.role_type == ActorRole.REVIEWER)
         )
+        assert row is not None
         assert row.fulfilled_at is not None, "the review they gave closed nothing"
 
     async def test_so_they_are_not_asked_for_it_again(
@@ -612,9 +618,9 @@ class TestAReviewSubmittedUnderANewName:
 
         renamed = payloads.pull_request_review_event()
         renamed["review"]["user"] = payloads.user("mona-lisa", 200)
-        await ReviewRequestLedger(db_sessionmaker).fulfilled(
-            parse_review_event("submitted", renamed)
-        )
+        review = parse_review_event("submitted", renamed)
+        assert review is not None
+        await ReviewRequestLedger(db_sessionmaker).fulfilled(review)
 
         await notifying_sync_service.sync(pr_event("labeled"))
 
@@ -647,9 +653,9 @@ class TestReRequestingAReviewAfterOneWasGiven:
     ) -> None:
         await opened_with_nobody_asked(notifying_sync_service, pr_event)
         await notifying_sync_service.sync(pr_event("review_requested"))
-        await ReviewRequestLedger(db_sessionmaker).fulfilled(
-            parse_review_event("submitted", payloads.pull_request_review_event())
-        )
+        review = parse_review_event("submitted", payloads.pull_request_review_event())
+        assert review is not None
+        await ReviewRequestLedger(db_sessionmaker).fulfilled(review)
 
         # Later than the review, because that is the only thing a request made after one can be.
         # A closed request is reopened by a payload newer than the review that closed it, which
@@ -682,9 +688,9 @@ class TestReRequestingAReviewAfterOneWasGiven:
         """
         await notifying_sync_service.sync(pr_event("opened"))
 
-        await ReviewRequestLedger(db_sessionmaker).fulfilled(
-            parse_review_event("submitted", payloads.pull_request_review_event())
-        )
+        review = parse_review_event("submitted", payloads.pull_request_review_event())
+        assert review is not None
+        await ReviewRequestLedger(db_sessionmaker).fulfilled(review)
 
         db_session.expire_all()
         rows = (
@@ -708,9 +714,9 @@ class TestReRequestingAReviewAfterOneWasGiven:
         payload = payloads.pull_request_review_event()
         payload["review"]["user"] = payloads.user("someone-else", 900)
 
-        await ReviewRequestLedger(db_sessionmaker).fulfilled(
-            parse_review_event("submitted", payload)
-        )
+        review = parse_review_event("submitted", payload)
+        assert review is not None
+        await ReviewRequestLedger(db_sessionmaker).fulfilled(review)
 
         db_session.expire_all()
         row = await db_session.scalar(
@@ -724,9 +730,9 @@ class TestReRequestingAReviewAfterOneWasGiven:
         payload = payloads.pull_request_review_event()
         payload["pull_request"]["number"] = 999
 
-        await ReviewRequestLedger(db_sessionmaker).fulfilled(
-            parse_review_event("submitted", payload)
-        )
+        review = parse_review_event("submitted", payload)
+        assert review is not None
+        await ReviewRequestLedger(db_sessionmaker).fulfilled(review)
 
 
 class TestAPingInterruptedMidFlight:
@@ -841,6 +847,7 @@ class TestHandingAClaimBackWhateverCaseItArrivesIn:
         service = build_item_sync(db_sessionmaker, FakeThreadGateway(), PullRequestPolicy())
         await service.sync(pr_event("opened"))
         item_id = await db_session.scalar(select(ItemAssignment.tracked_item_id))
+        assert item_id is not None
         store = ItemAssignmentStore
 
         async with db_sessionmaker() as session, session.begin():
@@ -858,6 +865,7 @@ class TestHandingAClaimBackWhateverCaseItArrivesIn:
         row = await db_session.scalar(
             select(ItemAssignment).where(ItemAssignment.role_type == ActorRole.REVIEWER)
         )
+        assert row is not None
         assert row.notified_at is None, "the claim was never handed back, so the ping is lost"
 
 
@@ -877,6 +885,7 @@ class TestHandingAClaimBackAfterTheNameHasMoved:
         service = build_item_sync(db_sessionmaker, FakeThreadGateway(), PullRequestPolicy())
         await service.sync(pr_event("opened"))
         item_id = await db_session.scalar(select(ItemAssignment.tracked_item_id))
+        assert item_id is not None
 
         async with db_sessionmaker() as session, session.begin():
             claimed = await ItemAssignmentStore(session).claim_notifications(
@@ -899,6 +908,7 @@ class TestHandingAClaimBackAfterTheNameHasMoved:
         row = await db_session.scalar(
             select(ItemAssignment).where(ItemAssignment.role_type == ActorRole.REVIEWER)
         )
+        assert row is not None
         assert row.github_username == "mona-lisa", "the rename never landed"
         assert row.notified_at is None, "the ping is stamped as sent and nobody received it"
 
@@ -997,7 +1007,9 @@ class TestAReviewerWhoRenamedTheirAccount:
         # The same account, id 200, under the name GitHub uses now.
         renamed = payloads.pull_request_event("labeled")
         renamed["pull_request"]["requested_reviewers"] = [payloads.user("mona-lisa", 200)]
-        await notifying_sync_service.sync(parse_pull_request_event("labeled", renamed))
+        snapshot = parse_pull_request_event("labeled", renamed)
+        assert snapshot is not None
+        await notifying_sync_service.sync(snapshot)
 
         assert threads.posts[told:] == [], "it announced a request nobody made again"
         db_session.expire_all()
@@ -1126,6 +1138,7 @@ class TestAReviewerWhoRenamedTheirAccount:
         row = await db_session.scalar(
             select(ItemAssignment).where(ItemAssignment.role_type == ActorRole.REVIEWER)
         )
+        assert row is not None
         assert row.github_user_id == 200, "the row is still matching on the name alone"
 
     async def test_somebody_genuinely_leaving_still_loses_their_row(

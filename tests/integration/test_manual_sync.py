@@ -16,6 +16,7 @@ from shannon.domain.models import (
     PullRequestSnapshot,
     RepositoryRef,
     RepositorySnapshot,
+    TrackedSnapshot,
 )
 from shannon.github.errors import GitHubNotFoundError
 from shannon.github.urls import parse_pull_request_url
@@ -24,8 +25,10 @@ from shannon.services.sync.items import (
     SyncFailedError,
     SyncOutcome,
     SyncResult,
+    SyncsItems,
 )
 from shannon.services.sync.manual import (
+    LinkParser,
     ManualSync,
     build_issue_link_sync,
     build_pull_request_link_sync,
@@ -189,13 +192,22 @@ class TestWhenACollaboratorBreaksItsWord:
     that cannot reach them.
     """
 
-    def _manual(self, db_sessionmaker, github, sync, **overrides) -> ManualSync:
-        settings = {
-            "parse_link": parse_pull_request_url,
-            "fetch": lambda owner, name, number: github.get_pull_request(owner, name, number),
-            "noun": "pull request",
-        }
-        return ManualSync(db_sessionmaker, github, sync, **(settings | overrides))
+    def _manual(
+        self,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        github: FakeGitHubClient,
+        sync: SyncsItems,
+        *,
+        parse_link: LinkParser = parse_pull_request_url,
+    ) -> ManualSync:
+        return ManualSync(
+            db_sessionmaker,
+            github,
+            sync,
+            parse_link=parse_link,
+            fetch=lambda owner, name, number: github.get_pull_request(owner, name, number),
+            noun="pull request",
+        )
 
     async def test_a_parser_that_drops_the_number_is_refused_before_github(
         self,
@@ -281,7 +293,13 @@ class _Syncs:
             outcome=SyncOutcome.SYNCED, tracked_item_id=1, thread_id=1001
         )
 
-    async def sync(self, snapshot: object) -> SyncResult:
+    async def sync(
+        self,
+        snapshot: TrackedSnapshot,
+        *,
+        settles_the_lock: bool = True,
+        arrived: int | None = None,
+    ) -> SyncResult:
         return self.result
 
 
@@ -441,6 +459,7 @@ class TestARenamedRepository:
         db_session: AsyncSession,
         renamed: FakeGitHubClient,
         moved_link: str,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """The rename check reloads the row after the GitHub call, and it may be gone by then.
 
@@ -461,7 +480,7 @@ class TestARenamedRepository:
                 await session.execute(delete(Repository))
             return answer
 
-        renamed.get_repository = unregister_mid_call
+        monkeypatch.setattr(renamed, "get_repository", unregister_mid_call)
         manual = build_pull_request_link_sync(db_sessionmaker, renamed, _Syncs())
 
         outcome = await manual.sync_link(guild_id=1, link=moved_link)

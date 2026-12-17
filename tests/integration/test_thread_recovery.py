@@ -48,6 +48,7 @@ class TestADeletedThread:
         pr_event,
     ) -> None:
         first = await sync_service.sync(pr_event("opened"))
+        assert first.thread_id is not None
         threads.threads.pop(first.thread_id)
 
         second = await sync_service.sync(pr_event("edited", title="Renamed"))
@@ -65,10 +66,12 @@ class TestADeletedThread:
         pr_event,
     ) -> None:
         first = await sync_service.sync(pr_event("opened"))
+        assert first.thread_id is not None
         threads.threads.pop(first.thread_id)
 
         second = await sync_service.sync(pr_event("edited", title="Renamed"))
 
+        assert second.thread_id is not None
         assert "Renamed" in threads.metadata_of(second.thread_id)
 
     async def test_later_events_go_to_the_replacement(
@@ -79,6 +82,7 @@ class TestADeletedThread:
         pr_event,
     ) -> None:
         first = await sync_service.sync(pr_event("opened"))
+        assert first.thread_id is not None
         threads.threads.pop(first.thread_id)
         second = await sync_service.sync(pr_event("edited"))
 
@@ -99,6 +103,7 @@ class TestAnArchivedThread:
         pr_event,
     ) -> None:
         first = await sync_service.sync(pr_event("opened"))
+        assert first.thread_id is not None
         threads.threads[first.thread_id].archived = True
 
         second = await sync_service.sync(pr_event("edited", title="Still moving"))
@@ -120,6 +125,7 @@ class TestAnArchivedThread:
         for itself, and the thread has to end up shut again rather than back in the channel.
         """
         first = await issue_service.sync(issue_event("opened"))
+        assert first.thread_id is not None
         await issue_service.sync(issue_event("closed", state="closed"))
         assert threads.threads[first.thread_id].archived is True
 
@@ -164,6 +170,7 @@ class TestAThreadThatWasOpenedButNotWrittenTo:
         assert result.thread_id == threads.opened[0]
         assert len(threads.opened) == 1
         # The metadata the first attempt never managed to post is there now.
+        assert result.thread_id is not None
         assert "Add the webhook endpoint" in threads.metadata_of(result.thread_id)
 
 
@@ -186,8 +193,9 @@ class TestTwoSyncsRacingToOpenAThread:
 
         failures = [r for r in results if isinstance(r, BaseException)]
         assert failures == [], f"a racing sync raised: {failures}"
-        assert len({r.thread_id for r in results}) == 1
-        assert (await stored(db_session)).discord_thread_id == results[0].thread_id
+        synced = [r for r in results if not isinstance(r, BaseException)]
+        assert len({r.thread_id for r in synced}) == 1
+        assert (await stored(db_session)).discord_thread_id == synced[0].thread_id
 
     async def test_no_second_thread_is_opened_to_be_cleaned_up(
         self,
@@ -238,6 +246,7 @@ class TestTwoSyncsRacingToOpenAThread:
         await sync_service.sync(pr_event("opened"))
         item = await stored(db_session)
         won = item.discord_thread_id
+        assert item.discord_channel_id is not None
 
         # What the losing sync believed when it started: an item with no thread at all.
         wrote = await ItemThreads(db_sessionmaker, threads).write(
@@ -302,11 +311,13 @@ class TestAnIssueWhoseThreadWasDeleted:
     ) -> None:
         service = build_item_sync(db_sessionmaker, threads, IssuePolicy())
         first = await service.sync(issue_event("opened"))
+        assert first.thread_id is not None
         threads.threads.pop(first.thread_id)
 
         second = await service.sync(issue_event("edited", title="Still open"))
 
         assert second.synced
+        assert second.thread_id is not None
         assert second.thread_id != first.thread_id
         assert "Still open" in threads.metadata_of(second.thread_id)
 
@@ -341,10 +352,13 @@ class TestANoteOnADeletedThread:
         issue_event,
     ) -> None:
         synced = await issues.sync(issue_event("opened"))
+        assert synced.thread_id is not None
         threads.threads.pop(synced.thread_id)
+        comment = parse_comment_event("created", payloads.issue_comment_event())
+        assert comment is not None
 
         with pytest.raises(ItemNotReadyError):
-            await mirror.mirror(parse_comment_event("created", payloads.issue_comment_event()))
+            await mirror.mirror(comment)
 
         assert (await stored(db_session)).discord_thread_id is None
 
@@ -357,12 +371,15 @@ class TestANoteOnADeletedThread:
         issue_event,
     ) -> None:
         synced = await issues.sync(issue_event("opened"))
+        assert synced.thread_id is not None
         threads.threads.pop(synced.thread_id)
+        comment = parse_comment_event("created", payloads.issue_comment_event())
+        assert comment is not None
         with pytest.raises(ItemNotReadyError):
-            await mirror.mirror(parse_comment_event("created", payloads.issue_comment_event()))
+            await mirror.mirror(comment)
 
         rebuilt = await issues.sync(issue_event("edited"))
-        posted = await mirror.mirror(parse_comment_event("created", payloads.issue_comment_event()))
+        posted = await mirror.mirror(comment)
 
         assert posted is True
         assert threads.posts == [(rebuilt.thread_id, "hello")]
@@ -378,8 +395,10 @@ class TestANoteOnADeletedThread:
     ) -> None:
         """A note a step behind must not strand the thread a concurrent sync just rebuilt."""
         synced = await issues.sync(issue_event("opened"))
+        assert synced.thread_id is not None
         threads.threads.pop(synced.thread_id)
         rebuilt = await issues.sync(issue_event("edited"))
+        assert rebuilt.tracked_item_id is not None
 
         async with db_sessionmaker() as session, session.begin():
             cleared = await ThreadPointerStore(session).forget_thread(
@@ -403,6 +422,8 @@ class TestARebuildWhoseSlotWasClearedUnderIt:
     ) -> None:
         service = build_item_sync(db_sessionmaker, threads, PullRequestPolicy())
         first = await service.sync(pr_event("opened"))
+        assert first.tracked_item_id is not None
+        assert first.thread_id is not None
         threads.threads.pop(first.thread_id)
         # Somebody else notices the thread is gone and lets go of it first.
         async with db_sessionmaker() as session, session.begin():
@@ -427,6 +448,8 @@ class TestARebuildWhoseSlotWasClearedUnderIt:
         """Reporting SYNCED with no thread would finish the delivery and lose the event."""
         service = build_item_sync(db_sessionmaker, threads, PullRequestPolicy())
         first = await service.sync(pr_event("opened"))
+        assert first.tracked_item_id is not None
+        assert first.thread_id is not None
         threads.threads.pop(first.thread_id)
         async with db_sessionmaker() as session, session.begin():
             await ThreadPointerStore(session).forget_thread(
@@ -454,6 +477,7 @@ class TestTheStalenessWatermark:
         newest = datetime(2026, 8, 12, 12, 0, tzinfo=UTC)
         await service.sync(pr_event("edited", updated_at=newest.isoformat()))
         first = await stored(db_session)
+        assert first.discord_thread_id is not None
         threads.threads.pop(first.discord_thread_id)
         async with db_sessionmaker() as session, session.begin():
             await ThreadPointerStore(session).forget_thread(
@@ -665,6 +689,7 @@ class TestTheChannelUnderneathBeingDeleted:
         await issues.sync(issue_event("opened"))
         item = await stored(db_session)
         channel = item.discord_channel_id
+        assert channel is not None
         await db_session.execute(
             update(TrackedItem).where(TrackedItem.id == item.id).values(discord_channel_id=None)
         )
@@ -904,6 +929,7 @@ class TestAClaimThatCouldNotBeGivenBack:
         threads: FakeThreadGateway,
         db_session: AsyncSession,
         caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
         issue_event,
     ) -> None:
         issues = build_item_sync(db_sessionmaker, threads, IssuePolicy())
@@ -920,10 +946,12 @@ class TestAClaimThatCouldNotBeGivenBack:
         async def the_database_went_away(*args: object, **kwargs: object) -> None:
             raise RuntimeError("could not check out a connection")
 
-        mirror._release = the_database_went_away
+        monkeypatch.setattr(mirror, "_release", the_database_went_away)
+        comment = parse_comment_event("created", payloads.issue_comment_event())
+        assert comment is not None
 
         with caplog.at_level(logging.ERROR), pytest.raises(DiscordGatewayError):
-            await mirror.mirror(parse_comment_event("created", payloads.issue_comment_event()))
+            await mirror.mirror(comment)
 
         assert "could not give back the claim" in caplog.text, "the comment was lost in silence"
 
@@ -1041,8 +1069,10 @@ class TestARebuildThatDidNotWorkTheFirstTime:
             shut_again=KeepsThreadsShut(db_sessionmaker, threads),
         )
         synced = await issues.sync(issue_event("opened"))
+        assert synced.thread_id is not None
         threads.threads.pop(synced.thread_id)
         note = parse_comment_event("created", payloads.issue_comment_event())
+        assert note is not None
 
         # The attempt that finds the thread gone, asks, and is refused.
         with pytest.raises(ItemNotReadyError):
@@ -1081,10 +1111,13 @@ class TestARebuildThatDidNotWorkTheFirstTime:
             shut_again=KeepsThreadsShut(db_sessionmaker, threads),
         )
         synced = await issues.sync(issue_event("opened"))
+        assert synced.thread_id is not None
         threads.threads.pop(synced.thread_id)
+        comment = parse_comment_event("created", payloads.issue_comment_event())
+        assert comment is not None
 
         with pytest.raises(ItemNotReadyError, match=str(synced.thread_id)):
-            await mirror.mirror(parse_comment_event("created", payloads.issue_comment_event()))
+            await mirror.mirror(comment)
 
 
 class TestTheSlotBeingClearedMidRebuild:
@@ -1105,6 +1138,8 @@ class TestTheSlotBeingClearedMidRebuild:
         threads = _ClearsTheSlotWhileCreating(db_sessionmaker)
         service = build_item_sync(db_sessionmaker, threads, PullRequestPolicy())
         first = await service.sync(pr_event("opened"))
+        assert first.tracked_item_id is not None
+        assert first.thread_id is not None
         threads.threads.pop(first.thread_id)
         threads.arm(first.tracked_item_id, first.thread_id)
 
@@ -1138,19 +1173,18 @@ class _ClearsTheSlotWhileCreating(FakeThreadGateway):
     def __init__(self, sessionmaker) -> None:
         super().__init__()
         self._sessionmaker = sessionmaker
-        self._item: int | None = None
-        self._dead: int | None = None
+        # The item and the dead thread it let go of, until the next thread opened uses them.
+        self._armed: tuple[int, int] | None = None
 
     def arm(self, tracked_item_id: int, dead_thread_id: int) -> None:
-        self._item, self._dead = tracked_item_id, dead_thread_id
+        self._armed = (tracked_item_id, dead_thread_id)
 
     async def create(self, **kwargs) -> ThreadHandle:
-        if self._item is not None:
+        if self._armed is not None:
+            item, dead = self._armed
             async with self._sessionmaker() as session, session.begin():
-                await ThreadPointerStore(session).forget_thread(
-                    self._item, dead_thread_id=self._dead
-                )
-            self._item = None
+                await ThreadPointerStore(session).forget_thread(item, dead_thread_id=dead)
+            self._armed = None
         return await super().create(**kwargs)
 
 
@@ -1180,6 +1214,7 @@ class TestTheContainerLettingGoOnDiscordSaySo:
     ) -> None:
         container = build_stack(db_engine, threads=FakeThreadGateway())
         synced = await container.issue_sync.sync(issue_event("opened"))
+        assert synced.thread_id is not None
 
         await container.forget_thread(synced.thread_id)
 
@@ -1193,6 +1228,7 @@ class TestTheContainerLettingGoOnDiscordSaySo:
         container = build_stack(db_engine, threads=FakeThreadGateway())
         await container.issue_sync.sync(issue_event("opened"))
         item = await stored(db_session)
+        assert item.discord_channel_id is not None
 
         await container.forget_channel(item.discord_channel_id)
 
@@ -1228,6 +1264,7 @@ class TestTheContainerLettingGoOnDiscordSaySo:
         threads = FakeThreadGateway()
         container = build_stack(db_engine, threads=threads)
         first = await container.issue_sync.sync(issue_event("opened"))
+        assert first.thread_id is not None
         threads.threads.pop(first.thread_id)
         rebuilt = await container.issue_sync.sync(issue_event("edited"))
 
@@ -1243,6 +1280,7 @@ class TestTheContainerLettingGoOnDiscordSaySo:
         threads = FakeThreadGateway()
         container = build_stack(db_engine, threads=threads)
         first = await container.issue_sync.sync(issue_event("opened"))
+        assert first.thread_id is not None
         await container.conversations.start(thread_id=first.thread_id, by=4242)
         await container.conversations.capture(
             CapturedMessage(

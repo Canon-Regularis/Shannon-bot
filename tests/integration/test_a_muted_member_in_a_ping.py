@@ -17,6 +17,7 @@ from shannon.db.stores.muted_members import MutedMemberStore
 from shannon.db.stores.team_links import TeamLinkStore
 from shannon.db.stores.user_links import UserLinkStore
 from shannon.discord_bot.formatting import format_reviewer_ping, format_team_ping
+from shannon.discord_bot.threads import Notify
 from shannon.domain.enums import ActorRole
 from shannon.github.webhooks.pull_request import parse_pull_request_event
 from shannon.services.sync.items import ItemSyncService, build_item_sync
@@ -58,7 +59,7 @@ def notifying(
     )
 
 
-def lines(threads: FakeThreadGateway) -> list[tuple[str, tuple]]:
+def lines(threads: FakeThreadGateway) -> list[tuple[str, Notify]]:
     return [(content, notify) for kind, _, content, notify in threads.allowed if kind == "post"]
 
 

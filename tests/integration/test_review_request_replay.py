@@ -104,14 +104,7 @@ async def test_a_delivery_retried_after_the_review_neither_pings_nor_blocks_the_
         # The request arrives and the ping cannot be posted, so the delivery backs off with the
         # reviewer still owed one. Any failure in the Discord half does this; the ping is only
         # the easiest to arrange.
-        real_post, refusing = threads.post, {"on": True}
-
-        async def refuses(**kwargs):
-            if refusing["on"]:
-                raise DiscordGatewayError("Discord refused to post")
-            return await real_post(**kwargs)
-
-        threads.post = refuses
+        threads.post_error = DiscordGatewayError("Discord refused to post")
         await post(
             client, "pull_request", requests_a_review(updated_at=REQUESTED_AT), delivery="req-1"
         )
@@ -120,7 +113,7 @@ async def test_a_delivery_retried_after_the_review_neither_pings_nor_blocks_the_
         assert await reviewers(db_session) == [("monalisa", False, False)]
 
         # She reviews it anyway. The ledger closes the request rather than removing it.
-        refusing["on"] = False
+        threads.post_error = None
         await post(
             client,
             "pull_request_review",
@@ -199,6 +192,7 @@ async def test_a_review_delivery_retried_after_a_re_request_does_not_close_it(
     )
     client = build_http_client(container)
     review = parse_review_event("submitted", payloads.pull_request_review_event("submitted"))
+    assert review is not None
 
     async with client:
         await with_a_thread(client, container)
@@ -257,9 +251,10 @@ class TestAReviewLedgerWithNothingToDo:
         payload = payloads.pull_request_review_event()
         payload["review"]["user"] = None
 
-        await ReviewRequestLedger(asked.sessionmaker).fulfilled(
-            parse_review_event("submitted", payload)
-        )
+        review = parse_review_event("submitted", payload)
+        assert review is not None
+
+        await ReviewRequestLedger(asked.sessionmaker).fulfilled(review)
 
         db_session.expunge_all()
         assert await reviewers(db_session) == [("monalisa", True, False)]
@@ -272,9 +267,10 @@ class TestAReviewLedgerWithNothingToDo:
         payload = payloads.pull_request_review_event()
         payload["review"]["user"] = payloads.user("hubot", 100)
 
-        await ReviewRequestLedger(asked.sessionmaker).fulfilled(
-            parse_review_event("submitted", payload)
-        )
+        review = parse_review_event("submitted", payload)
+        assert review is not None
+
+        await ReviewRequestLedger(asked.sessionmaker).fulfilled(review)
 
         db_session.expunge_all()
         assert await reviewers(db_session) == [("monalisa", True, False)]
@@ -283,6 +279,7 @@ class TestAReviewLedgerWithNothingToDo:
         self, db_sessionmaker, db_session
     ) -> None:
         snapshot = parse_review_event("submitted", payloads.pull_request_review_event())
+        assert snapshot is not None
 
         await ReviewRequestLedger(db_sessionmaker).fulfilled(snapshot)
 

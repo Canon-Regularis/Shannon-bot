@@ -4,7 +4,6 @@ from collections.abc import AsyncIterator
 
 import pytest
 import pytest_asyncio
-from httpx import AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -12,7 +11,7 @@ from shannon.db.models import ItemAssignment, TrackedItem
 from shannon.domain.enums import ActorRole
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
-from tests.support.stack import deliver, registered_stack
+from tests.support.stack import DeliveryClient, deliver, registered_stack
 
 pytestmark = pytest.mark.integration
 
@@ -20,7 +19,7 @@ pytestmark = pytest.mark.integration
 @pytest_asyncio.fixture
 async def tracked(
     db_engine: AsyncEngine, db_session: AsyncSession, threads: FakeThreadGateway
-) -> AsyncIterator[AsyncClient]:
+) -> AsyncIterator[DeliveryClient]:
     """A guild with the pull request already synced once, which is the state updates arrive in."""
     async with registered_stack(db_engine, db_session, threads, issues_channel=None) as client:
         await deliver(client, "pull_request", payloads.pull_request_event("opened"), delivery="d0")
@@ -32,7 +31,7 @@ async def thread_count(session: AsyncSession) -> int:
 
 
 async def test_an_edit_updates_the_existing_thread(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     response = await deliver(
         tracked,
@@ -48,7 +47,7 @@ async def test_an_edit_updates_the_existing_thread(
 
 
 async def test_a_title_change_renames_the_thread(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     await deliver(
         tracked,
@@ -61,7 +60,7 @@ async def test_a_title_change_renames_the_thread(
 
 
 async def test_an_unchanged_title_is_still_computed_and_handed_down(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     """What this can prove, which is not what it used to claim.
 
@@ -87,7 +86,7 @@ async def test_an_unchanged_title_is_still_computed_and_handed_down(
 
 
 async def test_a_new_label_reaches_the_metadata(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     await deliver(
         tracked,
@@ -103,7 +102,7 @@ async def test_a_new_label_reaches_the_metadata(
 
 
 async def test_a_removed_label_disappears_from_the_metadata(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     await deliver(
         tracked,
@@ -116,7 +115,7 @@ async def test_a_removed_label_disappears_from_the_metadata(
 
 
 async def test_a_reassignment_reaches_the_metadata_and_the_database(
-    tracked: AsyncClient, threads: FakeThreadGateway, db_session: AsyncSession
+    tracked: DeliveryClient, threads: FakeThreadGateway, db_session: AsyncSession
 ) -> None:
     # The later timestamp is required now and was not before, which is worth saying rather than
     # leaving as a magic string. Issue #105 gave pull request assignees the notifier issues have
@@ -143,7 +142,7 @@ async def test_a_reassignment_reaches_the_metadata_and_the_database(
 
 
 async def test_a_review_request_reaches_the_metadata(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     payload = payloads.pull_request_event(
         "review_requested",
@@ -157,7 +156,7 @@ async def test_a_review_request_reaches_the_metadata(
 
 
 async def test_a_review_request_pings_only_the_new_reviewer(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     """Somebody asked after the thread exists needs a line, because the rewritten block is an
     edit and an edit notifies nobody. The reviewer who was there when it opened had the block."""
@@ -174,7 +173,7 @@ async def test_a_review_request_pings_only_the_new_reviewer(
 
 
 async def test_no_update_ever_opens_a_second_thread(
-    tracked: AsyncClient, threads: FakeThreadGateway, db_session: AsyncSession
+    tracked: DeliveryClient, threads: FakeThreadGateway, db_session: AsyncSession
 ) -> None:
     for index, action in enumerate(("edited", "labeled", "assigned", "review_requested")):
         await deliver(
@@ -186,7 +185,7 @@ async def test_no_update_ever_opens_a_second_thread(
 
 
 async def test_the_metadata_message_is_edited_rather_than_reposted(
-    tracked: AsyncClient, threads: FakeThreadGateway, db_session: AsyncSession
+    tracked: DeliveryClient, threads: FakeThreadGateway, db_session: AsyncSession
 ) -> None:
     before = await db_session.scalar(select(TrackedItem.discord_message_id))
 
@@ -204,7 +203,7 @@ async def test_the_metadata_message_is_edited_rather_than_reposted(
 
 
 async def test_a_closed_update_reaches_the_existing_thread(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     await deliver(
         tracked,
@@ -218,7 +217,7 @@ async def test_a_closed_update_reaches_the_existing_thread(
 
 
 async def test_a_repeated_update_delivery_is_dropped(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     payload = payloads.pull_request_event("edited", title="Edited once")
     first = await deliver(tracked, "pull_request", payload, delivery="d1")

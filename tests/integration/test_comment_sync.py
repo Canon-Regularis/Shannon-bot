@@ -4,7 +4,6 @@ from collections.abc import AsyncIterator
 
 import pytest
 import pytest_asyncio
-from httpx import AsyncClient
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -21,7 +20,7 @@ from shannon.services.sync.shutting import KeepsThreadsShut
 from tests.fakes.github import FakeGitHubClient
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
-from tests.support.stack import deliver, registered_stack
+from tests.support.stack import DeliveryClient, deliver, registered_stack
 
 pytestmark = pytest.mark.integration
 
@@ -29,7 +28,7 @@ pytestmark = pytest.mark.integration
 @pytest_asyncio.fixture
 async def tracked(
     db_engine: AsyncEngine, db_session: AsyncSession, threads: FakeThreadGateway
-) -> AsyncIterator[AsyncClient]:
+) -> AsyncIterator[DeliveryClient]:
     """An issue and a pull request, both already synced.
 
     GitHub knows the pull request, which it did not before and had to. An approving review posts
@@ -39,6 +38,7 @@ async def tracked(
     a delivery that had failed, and the two negative ones - no metadata touched, no status moved -
     were passing because nothing had happened at all.
     """
+    assert PR is not None
     github = FakeGitHubClient(pull_requests={(f"{payloads.OWNER}/{payloads.REPO}".lower(), 7): PR})
     async with registered_stack(db_engine, db_session, threads, github=github) as http_client:
         await deliver(http_client, "issues", payloads.issue_event("opened"), delivery="i0")
@@ -64,7 +64,7 @@ def note_message(threads: FakeThreadGateway, thread_id: int) -> int:
 
 
 async def test_a_comment_on_an_issue_reaches_its_thread(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     response = await deliver(
         tracked, "issue_comment", payloads.issue_comment_event(), delivery="c1"
@@ -78,7 +78,7 @@ async def test_a_comment_on_an_issue_reaches_its_thread(
 
 
 async def test_the_comment_carries_everything_the_issue_asks_for(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     await deliver(tracked, "issue_comment", payloads.issue_comment_event(), delivery="c1")
 
@@ -90,7 +90,7 @@ async def test_the_comment_carries_everything_the_issue_asks_for(
 
 
 async def test_a_comment_naming_a_commit_links_it(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     """Issue #186: a hash in a comment links to the commit, as it does on GitHub, in the
     repository the delivery came from."""
@@ -105,7 +105,7 @@ async def test_a_comment_naming_a_commit_links_it(
 
 
 async def test_a_comment_written_in_sections_keeps_them(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     """Issue #245: a heading reaches the thread as a heading, a list item's heading in bold, and a
     block of code exactly as it was written."""
@@ -119,7 +119,7 @@ async def test_a_comment_written_in_sections_keeps_them(
 
 
 async def test_a_comment_on_a_pull_request_reaches_the_pull_request_thread(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     """The comment payload reports the issue id, which never matches the stored pull request id.
 
@@ -134,7 +134,7 @@ async def test_a_comment_on_a_pull_request_reaches_the_pull_request_thread(
 
 
 async def test_a_linked_commenter_is_mentioned(
-    tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+    tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
 ) -> None:
     await UserLinkStore(db_session).link(
         guild_id=1, github_username="monalisa", github_user_id=200, discord_user_id=909
@@ -147,7 +147,7 @@ async def test_a_linked_commenter_is_mentioned(
 
 
 async def test_a_comment_on_an_untracked_item_is_ignored(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     before = len(threads.posts)
     payload = payloads.issue_comment_event(on=payloads.issue(id=999, number=999))
@@ -159,7 +159,7 @@ async def test_a_comment_on_an_untracked_item_is_ignored(
 
 
 async def test_a_comment_from_another_repository_is_ignored(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     before = len(threads.posts)
     payload = payloads.issue_comment_event()
@@ -172,7 +172,7 @@ async def test_a_comment_from_another_repository_is_ignored(
 
 
 async def test_comments_never_duplicate_the_metadata_message(
-    tracked: AsyncClient, threads: FakeThreadGateway, db_session: AsyncSession
+    tracked: DeliveryClient, threads: FakeThreadGateway, db_session: AsyncSession
 ) -> None:
     thread_id = thread_for(threads, 98)
     metadata_before = threads.metadata_of(thread_id)
@@ -196,7 +196,7 @@ async def test_comments_never_duplicate_the_metadata_message(
 
 
 async def test_a_repeated_comment_delivery_posts_once(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     before = len(threads.posts)
     payload = payloads.issue_comment_event()
@@ -218,11 +218,11 @@ class TestAnEditedCommentIsShown:
     it once and rings nobody, because Discord sends no notification for an edit whatever it says.
     """
 
-    async def mirrored(self, tracked: AsyncClient) -> None:
+    async def mirrored(self, tracked: DeliveryClient) -> None:
         await deliver(tracked, "issue_comment", payloads.issue_comment_event(), delivery="c1")
 
     async def test_the_edit_rewrites_the_message_rather_than_posting_another(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         """The whole of the issue, in two numbers: one more rewrite, not one more message."""
         await self.mirrored(tracked)
@@ -243,7 +243,7 @@ class TestAnEditedCommentIsShown:
         assert "and on 1.2 as well" in threads.revisions[-1][2]
 
     async def test_the_thread_keeps_the_new_text_and_loses_the_old(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         """What a reader of the thread actually sees afterwards, read off the message itself
         rather than off the call that wrote it."""
@@ -263,7 +263,7 @@ class TestAnEditedCommentIsShown:
         assert "Reproduced on main" not in shown, "the thread still shows the text that was edited"
 
     async def test_an_edit_that_names_a_commit_gains_the_link(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         """Issue #186. An edit is redrawn with the same renderer, so a comment mirrored before it
         named a commit links it once it does."""
@@ -283,7 +283,7 @@ class TestAnEditedCommentIsShown:
 
     async def test_a_name_the_edit_adds_becomes_a_real_discord_mention(
         self,
-        tracked: AsyncClient,
+        tracked: DeliveryClient,
         db_session: AsyncSession,
         threads: FakeThreadGateway,
     ) -> None:
@@ -311,7 +311,7 @@ class TestAnEditedCommentIsShown:
 
     async def test_the_edit_rings_nobody(
         self,
-        tracked: AsyncClient,
+        tracked: DeliveryClient,
         db_session: AsyncSession,
         threads: FakeThreadGateway,
     ) -> None:
@@ -337,7 +337,7 @@ class TestAnEditedCommentIsShown:
         assert len(threads.allowed) == spent, "the edit spent an allow-list, so it rang somebody"
 
     async def test_an_edit_of_a_comment_never_mirrored_posts_it(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         """No create first. The claim is what tells the two cases apart, so an edit that finds no
         claim taken has nothing to rewrite and posts instead - which repairs a comment whose own
@@ -354,7 +354,7 @@ class TestAnEditedCommentIsShown:
         assert threads.revisions == [], "it rewrote a message that was never posted"
 
     async def test_an_edit_of_a_message_somebody_deleted_is_dropped(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         """A message a person removed from their thread is not one to put back under them, so no
         replacement is posted. It tried, which is the part worth pinning: `revise_calls` records
@@ -375,7 +375,7 @@ class TestAnEditedCommentIsShown:
         assert len(threads.posts) == before, "a deleted message was replaced"
 
     async def test_an_edit_of_a_note_mirrored_before_the_id_was_kept_is_dropped(
-        self, tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
     ) -> None:
         """Every row written before this column existed. The id was thrown away and GitHub's
         comment says nothing about which Discord message holds it, so the edit cannot be shown and
@@ -395,7 +395,7 @@ class TestAnEditedCommentIsShown:
         assert len(threads.posts) == before
 
     async def test_the_message_id_is_recorded_when_the_note_lands(
-        self, tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
     ) -> None:
         """Without this every test above is unreachable in production. The id exists only in the
         instant the post returns, so it is written down then or not at all."""
@@ -405,7 +405,7 @@ class TestAnEditedCommentIsShown:
         assert recorded == note_message(threads, thread_for(threads, 98))
 
     async def test_a_redelivered_edit_is_harmless(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         """No claim is taken for an edit and none needs to be: writing the same content over the
         same message twice is the same as writing it once, which is why an at-least-once queue
@@ -422,7 +422,7 @@ class TestAnEditedCommentIsShown:
         assert threads.revisions[0] == threads.revisions[1]
 
     async def test_the_thread_is_left_shut_after_an_edit(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         """Rewriting reopens an archived thread exactly as posting does, so it has to be shut
         again afterwards. Without this, editing a comment on a closed issue would drag its thread
@@ -448,7 +448,7 @@ class TestAnEditedCommentIsShown:
 
 
 async def test_a_comment_on_a_closed_issue_lands_and_leaves_the_thread_shut(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     """Both halves, because each without the other is a bug this change could have shipped.
 
@@ -478,7 +478,7 @@ async def test_a_comment_on_a_closed_issue_lands_and_leaves_the_thread_shut(
 
 
 async def test_the_number_of_tracked_items_never_changes(
-    tracked: AsyncClient, db_session: AsyncSession
+    tracked: DeliveryClient, db_session: AsyncSession
 ) -> None:
     await deliver(tracked, "issue_comment", payloads.issue_comment_event(), delivery="c1")
 
@@ -487,7 +487,7 @@ async def test_the_number_of_tracked_items_never_changes(
 
 class TestReviewMirroring:
     async def test_a_submitted_review_reaches_the_pull_request_thread(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         response = await deliver(
             tracked, "pull_request_review", payloads.pull_request_review_event(), delivery="r1"
@@ -498,7 +498,7 @@ class TestReviewMirroring:
         assert "**monalisa** approved this pull request" in threads.posts[-1][1]
 
     async def test_changes_requested_reaches_the_thread(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         await deliver(
             tracked,
@@ -510,7 +510,7 @@ class TestReviewMirroring:
         assert "requested changes" in threads.posts[-1][1]
 
     async def test_an_approval_with_no_body_still_lands(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         before = len(threads.posts)
 
@@ -525,7 +525,7 @@ class TestReviewMirroring:
         assert "approved this pull request" in threads.posts[-1][1]
 
     async def test_a_linked_reviewer_is_mentioned(
-        self, tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
     ) -> None:
         await UserLinkStore(db_session).link(
             guild_id=1, github_username="monalisa", github_user_id=200, discord_user_id=606
@@ -539,7 +539,7 @@ class TestReviewMirroring:
         assert "<@606>" in threads.posts[-1][1]
 
     async def test_a_reviewer_is_named_and_not_rung_by_their_own_review(
-        self, tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
     ) -> None:
         """Issue #231, for the second of the three note kinds. Asking for changes rather than
         approving, so the round-up an approval can post is not there to be read instead."""
@@ -564,7 +564,7 @@ class TestReviewMirroring:
         assert notify == ()
 
     async def test_a_review_on_an_untracked_pull_request_is_ignored(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         before = len(threads.posts)
         payload = payloads.pull_request_review_event()
@@ -576,7 +576,7 @@ class TestReviewMirroring:
         assert len(threads.posts) == before
 
     async def test_an_edited_review_rewrites_its_message(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         """The third of the three note kinds. A review body is a comment with a verdict on it and
         shares the mirror, so the same gate change covers it."""
@@ -597,7 +597,7 @@ class TestReviewMirroring:
         assert "On reflection, one nit" in threads.revisions[-1][2]
 
     async def test_a_dismissed_review_is_not_mirrored(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         before = len(threads.posts)
 
@@ -612,7 +612,7 @@ class TestReviewMirroring:
         assert len(threads.posts) == before
 
     async def test_a_repeated_review_delivery_posts_once(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         before = len(threads.posts)
         payload = payloads.pull_request_review_event()
@@ -625,7 +625,7 @@ class TestReviewMirroring:
         assert len(threads.posts) == before + 1
 
     async def test_a_review_never_touches_the_metadata_message(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         thread_id = thread_for(threads, 99)
         before = threads.metadata_of(thread_id)
@@ -637,7 +637,7 @@ class TestReviewMirroring:
         assert threads.metadata_of(thread_id) == before
 
     async def test_a_review_does_not_move_the_workflow_status(
-        self, tracked: AsyncClient, db_session: AsyncSession
+        self, tracked: DeliveryClient, db_session: AsyncSession
     ) -> None:
         """Approving is not /SET_READY_FOR_MERGE. Status commands arrive in MVP 3."""
         await deliver(
@@ -654,7 +654,7 @@ class TestReviewMirroring:
 
 class TestNoteTargeting:
     async def test_a_comment_is_matched_on_kind_as_well_as_number(
-        self, tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
     ) -> None:
         """Numbers are unique per repository on GitHub, so this can only bite on bad data.
 
@@ -679,7 +679,7 @@ class TestNoteTargeting:
         assert issue.id != pull.id
 
     async def test_asking_for_the_wrong_kind_finds_nothing(
-        self, tracked: AsyncClient, db_session: AsyncSession
+        self, tracked: DeliveryClient, db_session: AsyncSession
     ) -> None:
         from shannon.db.stores.repositories import RepositoryStore
         from shannon.db.stores.tracked_items import TrackedItemStore

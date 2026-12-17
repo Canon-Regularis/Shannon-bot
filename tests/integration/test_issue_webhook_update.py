@@ -4,7 +4,6 @@ from collections.abc import AsyncIterator
 
 import pytest
 import pytest_asyncio
-from httpx import AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -12,7 +11,7 @@ from shannon.db.models import ItemAssignment, TrackedItem
 from shannon.domain.enums import ActorRole
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
-from tests.support.stack import deliver, registered_stack
+from tests.support.stack import DeliveryClient, deliver, registered_stack
 
 pytestmark = pytest.mark.integration
 
@@ -20,7 +19,7 @@ pytestmark = pytest.mark.integration
 @pytest_asyncio.fixture
 async def tracked(
     db_engine: AsyncEngine, db_session: AsyncSession, threads: FakeThreadGateway
-) -> AsyncIterator[AsyncClient]:
+) -> AsyncIterator[DeliveryClient]:
     """A guild with the issue already synced once, which is the state updates arrive in."""
     async with registered_stack(db_engine, db_session, threads) as client:
         await deliver(client, "issues", payloads.issue_event("opened"), delivery="i0")
@@ -28,7 +27,7 @@ async def tracked(
 
 
 async def test_an_edit_updates_the_existing_thread(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     response = await deliver(
         tracked,
@@ -45,7 +44,7 @@ async def test_an_edit_updates_the_existing_thread(
 
 
 async def test_a_title_change_renames_the_thread(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     await deliver(
         tracked,
@@ -58,7 +57,7 @@ async def test_a_title_change_renames_the_thread(
 
 
 async def test_an_unchanged_title_is_still_computed_and_handed_down(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     """What this can prove, which is not what it used to claim.
 
@@ -84,7 +83,7 @@ async def test_an_unchanged_title_is_still_computed_and_handed_down(
 
 
 async def test_a_priority_label_change_reaches_the_metadata(
-    tracked: AsyncClient, threads: FakeThreadGateway, db_session: AsyncSession
+    tracked: DeliveryClient, threads: FakeThreadGateway, db_session: AsyncSession
 ) -> None:
     await deliver(
         tracked,
@@ -104,7 +103,7 @@ async def test_a_priority_label_change_reaches_the_metadata(
 
 
 async def test_a_removed_label_disappears_from_the_metadata(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     await deliver(tracked, "issues", payloads.issue_event("labeled", labels=[]), delivery="i1")
 
@@ -112,7 +111,7 @@ async def test_a_removed_label_disappears_from_the_metadata(
 
 
 async def test_a_reassignment_reaches_the_metadata_and_the_database(
-    tracked: AsyncClient, threads: FakeThreadGateway, db_session: AsyncSession
+    tracked: DeliveryClient, threads: FakeThreadGateway, db_session: AsyncSession
 ) -> None:
     await deliver(
         tracked,
@@ -134,7 +133,7 @@ async def test_a_reassignment_reaches_the_metadata_and_the_database(
 
 
 async def test_a_new_assignee_is_pinged_and_the_first_is_not(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     """Somebody put on an item after the thread exists has to be told by a line, because every
     block after the first is an edit and an edit notifies nobody."""
@@ -153,7 +152,7 @@ async def test_a_new_assignee_is_pinged_and_the_first_is_not(
 
 
 async def test_no_update_ever_opens_a_second_thread(
-    tracked: AsyncClient, threads: FakeThreadGateway, db_session: AsyncSession
+    tracked: DeliveryClient, threads: FakeThreadGateway, db_session: AsyncSession
 ) -> None:
     for index, action in enumerate(("edited", "labeled", "assigned", "closed")):
         await deliver(tracked, "issues", payloads.issue_event(action), delivery=f"i{index + 1}")
@@ -163,7 +162,7 @@ async def test_no_update_ever_opens_a_second_thread(
 
 
 async def test_the_metadata_message_is_edited_rather_than_reposted(
-    tracked: AsyncClient, threads: FakeThreadGateway, db_session: AsyncSession
+    tracked: DeliveryClient, threads: FakeThreadGateway, db_session: AsyncSession
 ) -> None:
     before = await db_session.scalar(select(TrackedItem.discord_message_id))
 
@@ -176,7 +175,7 @@ async def test_the_metadata_message_is_edited_rather_than_reposted(
 
 
 async def test_a_repeated_update_delivery_is_dropped(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     payload = payloads.issue_event("edited", title="Edited once")
     first = await deliver(tracked, "issues", payload, delivery="i1")
@@ -188,7 +187,7 @@ async def test_a_repeated_update_delivery_is_dropped(
 
 
 async def test_pull_request_sync_is_unaffected(
-    tracked: AsyncClient, threads: FakeThreadGateway, db_session: AsyncSession
+    tracked: DeliveryClient, threads: FakeThreadGateway, db_session: AsyncSession
 ) -> None:
     """The shared sync service has to keep both kinds working side by side."""
     await deliver(tracked, "pull_request", payloads.pull_request_event("opened"), delivery="p1")
@@ -200,7 +199,7 @@ async def test_pull_request_sync_is_unaffected(
 
 
 async def test_removing_an_assignee_clears_it_from_the_metadata(
-    tracked: AsyncClient, threads: FakeThreadGateway, db_session: AsyncSession
+    tracked: DeliveryClient, threads: FakeThreadGateway, db_session: AsyncSession
 ) -> None:
     """Removals used to wait for some later event to correct the thread."""
     await deliver(
@@ -219,7 +218,7 @@ async def test_removing_an_assignee_clears_it_from_the_metadata(
 
 
 async def test_removing_a_label_clears_it_from_the_metadata(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     await deliver(tracked, "issues", payloads.issue_event("unlabeled", labels=[]), delivery="i1")
 
@@ -227,7 +226,7 @@ async def test_removing_a_label_clears_it_from_the_metadata(
 
 
 async def test_removing_a_priority_label_resets_the_priority(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     await deliver(
         tracked,

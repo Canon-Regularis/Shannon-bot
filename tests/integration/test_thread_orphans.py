@@ -23,6 +23,7 @@ from shannon.db.models import Repository, TrackedItem
 from shannon.discord_bot.errors import DiscordGatewayError
 from shannon.discord_bot.threads import ThreadHandle
 from shannon.github.webhooks.pull_request import parse_pull_request_event
+from shannon.services.sync.threads import ItemThreads
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
 from tests.support.stack import build_stack
@@ -89,6 +90,7 @@ async def test_a_cancellation_mid_creation_still_attaches_the_thread(
 
     db_session.expunge_all()
     item = await db_session.scalar(select(TrackedItem))
+    assert item is not None
 
     assert threads.created, "the test never reached the point it is about"
     opened = [thread.thread_id for thread in threads.created]
@@ -250,6 +252,7 @@ async def test_a_late_claim_cut_short_says_nothing_more(
     threads = SlowToAnswer(holds=True)
     container = build_stack(db_engine, threads=threads)
     binding = container.pr_sync._binding
+    assert isinstance(binding, ItemThreads)
 
     with caplog.at_level("INFO", logger="shannon.services.sync.threads"):
         syncing = asyncio.create_task(container.pr_sync.sync(an_opened_pull_request()))
@@ -279,11 +282,15 @@ async def test_nothing_changes_when_nobody_cancels_anything(
 
     db_session.expunge_all()
     item = await db_session.scalar(select(TrackedItem))
+    assert item is not None
     assert (result.created, item.discord_thread_id) == (True, result.thread_id)
 
 
 async def test_a_claim_that_cannot_be_written_takes_the_thread_back(
-    registered: Repository, db_engine: AsyncEngine, db_session: AsyncSession
+    registered: Repository,
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Which half failed is what makes this recoverable.
 
@@ -295,11 +302,12 @@ async def test_a_claim_that_cannot_be_written_takes_the_thread_back(
     container = build_stack(db_engine, threads=threads)
 
     binding = container.pr_sync._binding
+    assert isinstance(binding, ItemThreads)
 
     async def the_database_is_gone(*args, **kwargs):
         raise OSError("connection refused")
 
-    binding._swap = the_database_is_gone
+    monkeypatch.setattr(binding, "_swap", the_database_is_gone)
 
     with pytest.raises(OSError):
         await container.pr_sync.sync(an_opened_pull_request())

@@ -3,9 +3,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import timedelta
-from typing import Any
+from typing import Any, Protocol
 
 import pytest
 from sqlalchemy import func, select
@@ -14,10 +14,11 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from shannon.db.models import WebhookEvent
 from shannon.discord_bot.errors import DiscordPermissionError, DiscordUnreachableError
 from shannon.domain.enums import DeliveryStatus
-from shannon.github.webhooks.events import WebhookOutcome
+from shannon.domain.json import JsonObject
+from shannon.github.webhooks.events import EventHandler, WebhookOutcome
 from shannon.github.webhooks.router import EventRouter
-from shannon.services.delivery.queue import WebhookDeliveryQueue
-from shannon.services.delivery.worker import DeliveryWorker, WorkerSettings
+from shannon.services.delivery.queue import Delivery, WebhookDeliveryQueue
+from shannon.services.delivery.worker import DeliveryWorker, SpentLinks, WorkerSettings
 from tests.fakes.handlers import RecordingHandler
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
@@ -64,13 +65,20 @@ class Exploding:
 
 def build_worker(
     queue: WebhookDeliveryQueue,
-    handler: Any,
-    links: Any = None,
+    handler: EventHandler,
+    links: SpentLinks | None = None,
     **overrides: Any,
 ) -> DeliveryWorker:
     router = EventRouter()
     router.register("issues", handler)
     return DeliveryWorker(queue, router, WorkerSettings(**overrides), links)
+
+
+def router_of(client: DeliveryClient) -> EventRouter:
+    """The router behind the stack's worker, which is where a test swaps a handler in."""
+    router = client.worker._dispatch
+    assert isinstance(router, EventRouter)
+    return router
 
 
 async def enqueue(queue: WebhookDeliveryQueue, delivery_id: str, action: str = "opened") -> None:
@@ -452,7 +460,10 @@ class TestWaitingForDiscord:
         worker = build_worker(queue, handler, poll_interval=timedelta(seconds=0.01))
         await enqueue(queue, "delivery-a")
 
-        running = asyncio.create_task(worker.run_forever(connected.wait))
+        async def ready() -> None:
+            await connected.wait()
+
+        running = asyncio.create_task(worker.run_forever(ready))
         await asyncio.sleep(0.2)
         assert handler.calls == 0
         assert (await stored(db_session, "delivery-a")).status == DeliveryStatus.PENDING
@@ -476,7 +487,10 @@ class TestWaitingForDiscord:
         worker = build_worker(queue, Exploding(failures=0), poll_interval=timedelta(seconds=0.01))
         never = asyncio.Event()
 
-        running = asyncio.create_task(worker.run_forever(never.wait))
+        async def ready() -> None:
+            await never.wait()
+
+        running = asyncio.create_task(worker.run_forever(ready))
         await asyncio.sleep(0.05)
         worker.stop()
 
@@ -628,7 +642,7 @@ class TestDrainingABacklog:
         worker = build_worker(queue, handled, batch_size=2, poll_interval=self.NEVER)
 
         async def stop_while_handling(
-            action: str, payload: dict, arrived: int | None = None
+            action: str, payload: JsonObject, arrived: int | None = None
         ) -> WebhookOutcome:
             worker.stop()
             return await handled(action, payload)
@@ -783,15 +797,34 @@ class _LinksPruned:
         return self._found
 
 
+class _Prunes(Protocol):
+    async def __call__(self, *, keep_for: timedelta) -> int: ...
+
+
 class _PruneFails:
     """The real queue with one method swapped, so everything else behaves normally."""
 
-    def __init__(self, queue: WebhookDeliveryQueue, prune) -> None:
+    def __init__(self, queue: WebhookDeliveryQueue, prune: _Prunes) -> None:
         self._queue = queue
-        self.prune = prune
+        self._prune = prune
 
-    def __getattr__(self, name: str):
-        return getattr(self._queue, name)
+    async def lease(self, *, limit: int, lease_for: timedelta) -> Sequence[Delivery]:
+        return await self._queue.lease(limit=limit, lease_for=lease_for)
+
+    async def release(self, deliveries: Sequence[Delivery]) -> None:
+        await self._queue.release(deliveries)
+
+    async def finish(self, delivery: Delivery, status: DeliveryStatus) -> None:
+        await self._queue.finish(delivery, status)
+
+    async def retry_later(self, delivery: Delivery, *, error: str, delay: timedelta) -> None:
+        await self._queue.retry_later(delivery, error=error, delay=delay)
+
+    async def give_up(self, delivery: Delivery, *, error: str) -> None:
+        await self._queue.give_up(delivery, error=error)
+
+    async def prune(self, *, keep_for: timedelta) -> int:
+        return await self._prune(keep_for=keep_for)
 
 
 class TestBeingCancelledOutright:
@@ -871,6 +904,8 @@ class TestWhatGetsWrittenToLastError:
         event = await db_session.scalar(
             select(WebhookEvent).where(WebhookEvent.github_delivery_id == "huge")
         )
+        assert event is not None
+        assert event.last_error is not None
         assert len(event.last_error) == WorkerSettings().error_limit
 
     async def test_an_ordinary_message_is_left_alone(
@@ -885,6 +920,7 @@ class TestWhatGetsWrittenToLastError:
         event = await db_session.scalar(
             select(WebhookEvent).where(WebhookEvent.github_delivery_id == "small")
         )
+        assert event is not None
         assert event.last_error == "RuntimeError: the gateway said no"
 
     async def test_a_timeout_is_named_without_a_dangling_colon(
@@ -978,7 +1014,7 @@ class TestWhatDrainPromises:
         """The shape the flake was. One failure, a five second park, and the work has to happen
         anyway - there is no clock here to wait on."""
         exploding = Exploding(failures=1)
-        client.worker._dispatch.register("issues", exploding)
+        router_of(client).register("issues", exploding)
 
         await deliver(client, "issues", payloads.issue_event("opened"), delivery="once")
 
@@ -990,7 +1026,7 @@ class TestWhatDrainPromises:
     ) -> None:
         """Loudly, and with the delivery, the attempt count and the error it recorded. The whole
         cost of the old behaviour was that none of that reached whoever was reading the failure."""
-        client.worker._dispatch.register("issues", Exploding(failures=99))
+        router_of(client).register("issues", Exploding(failures=99))
 
         with pytest.raises(AssertionError) as refused:
             await deliver(client, "issues", payloads.issue_event("opened"), delivery="doomed")
@@ -1013,7 +1049,7 @@ class TestWhatDrainPromises:
         async def refuses(action: str, payload: Mapping[str, Any], arrived: int | None = None):
             raise DiscordPermissionError("the bot cannot open threads in that channel")
 
-        client.worker._dispatch.register("issues", refuses)
+        router_of(client).register("issues", refuses)
 
         with pytest.raises(AssertionError) as refused:
             await deliver(client, "issues", payloads.issue_event("opened"), delivery="given-up")
@@ -1040,7 +1076,7 @@ class TestWhatDrainPromises:
         """`expect_retries` exists for the tests asserting on the attempt count, which want the
         queue exactly as the worker left it. Without it they would see the retry pulled forward."""
         exploding = Exploding(failures=99)
-        client.worker._dispatch.register("issues", exploding)
+        router_of(client).register("issues", exploding)
 
         await deliver(
             client, "issues", payloads.issue_event("opened"), delivery="parked", expect_retries=True

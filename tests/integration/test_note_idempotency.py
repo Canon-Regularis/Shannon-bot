@@ -85,7 +85,10 @@ async def with_a_thread(client, container) -> None:
 
 
 async def test_a_delivery_handled_twice_posts_the_comment_once(
-    registered: Repository, db_engine: AsyncEngine, db_session: AsyncSession
+    registered: Repository,
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The handler succeeds and the write that records it does not, which is the whole gap."""
     threads = FakeThreadGateway()
@@ -106,7 +109,7 @@ async def test_a_delivery_handled_twice_posts_the_comment_once(
                 raise RuntimeError("the connection went away before the status landed")
             return await real_finish(delivery, status)
 
-        container.queue.finish = drops_the_first_write
+        monkeypatch.setattr(container.queue, "finish", drops_the_first_write)
         with pytest.raises(RuntimeError):
             # run_forever swallows this and carries on; run_once is where it surfaces.
             await container.worker.run_once()
@@ -118,7 +121,10 @@ async def test_a_delivery_handled_twice_posts_the_comment_once(
 
 
 async def test_a_post_that_fails_is_still_owed_and_arrives_on_the_retry(
-    registered: Repository, db_engine: AsyncEngine, db_session: AsyncSession
+    registered: Repository,
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Claiming before posting only works if a failed post gives the claim back.
 
@@ -145,7 +151,7 @@ async def test_a_post_that_fails_is_still_owed_and_arrives_on_the_retry(
                 raise DiscordGatewayError("Discord refused to post")
             return await real_post(**kwargs)
 
-        threads.post = refuses_once
+        monkeypatch.setattr(threads, "post", refuses_once)
         await post(client, "issue_comment", a_comment(), delivery="comment-1")
 
         await container.worker.run_once()
@@ -165,7 +171,10 @@ async def test_a_post_that_fails_is_still_owed_and_arrives_on_the_retry(
 
 
 async def test_a_thread_that_was_deleted_gives_the_claim_back_too(
-    registered: Repository, db_engine: AsyncEngine, db_session: AsyncSession
+    registered: Repository,
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """This path lets go of the dead thread and asks to be retried, so it owes the claim back."""
     threads = FakeThreadGateway()
@@ -185,7 +194,7 @@ async def test_a_thread_that_was_deleted_gives_the_claim_back_too(
                 raise ThreadNotFoundError("somebody deleted the thread")
             return await real_post(**kwargs)
 
-        threads.post = thread_is_gone
+        monkeypatch.setattr(threads, "post", thread_is_gone)
         await post(client, "issue_comment", a_comment(), delivery="comment-1")
         await container.worker.run_once()
 
@@ -195,7 +204,11 @@ async def test_a_thread_that_was_deleted_gives_the_claim_back_too(
 
 
 async def test_a_comment_on_a_deleted_thread_lands_once_the_thread_is_rebuilt(
-    registered: Repository, db_engine: AsyncEngine, db_session: AsyncSession, pr_event
+    registered: Repository,
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    pr_event,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The note that discovers the deletion used to be the note that was lost.
 
@@ -215,7 +228,7 @@ async def test_a_comment_on_a_deleted_thread_lands_once_the_thread_is_rebuilt(
         first_thread = threads.created[0].thread_id
         real_post = threads.post
 
-        threads.post = post_failing_for(first_thread, real_post)
+        monkeypatch.setattr(threads, "post", post_failing_for(first_thread, real_post))
         await post(client, "issue_comment", a_comment(), delivery="comment-1")
         await container.worker.run_once()
 
@@ -230,7 +243,11 @@ async def test_a_comment_on_a_deleted_thread_lands_once_the_thread_is_rebuilt(
 
 
 async def test_a_comment_on_a_deleted_issue_thread_is_rebuilt_the_same_way(
-    registered: Repository, db_engine: AsyncEngine, db_session: AsyncSession, issue_event
+    registered: Repository,
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    issue_event,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The other half of the rebuild. An issue is read back through a different GitHub call and
     a different sync, and a branch nothing exercises is a branch that stops working quietly."""
@@ -245,7 +262,7 @@ async def test_a_comment_on_a_deleted_issue_thread_is_rebuilt_the_same_way(
         first_thread = threads.created[0].thread_id
         real_post = threads.post
 
-        threads.post = post_failing_for(first_thread, real_post)
+        monkeypatch.setattr(threads, "post", post_failing_for(first_thread, real_post))
         await post(
             client, "issue_comment", payloads.issue_comment_event("created"), delivery="comment-1"
         )
@@ -318,7 +335,11 @@ class TestBeingOutOfTheServerWhenANoteArrives:
     """
 
     async def test_the_delivery_is_kept_for_another_go(
-        self, registered: Repository, db_engine: AsyncEngine, db_session: AsyncSession
+        self,
+        registered: Repository,
+        db_engine: AsyncEngine,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         threads = FakeThreadGateway()
         container = build_stack(
@@ -333,7 +354,7 @@ class TestBeingOutOfTheServerWhenANoteArrives:
             async def refuses_while_out(**kwargs):
                 raise DiscordPermissionError("Discord will not let the bot post there")
 
-            threads.post = refuses_while_out
+            monkeypatch.setattr(threads, "post", refuses_while_out)
             await post(client, "issue_comment", a_comment(), delivery="comment-1")
             await container.worker.run_once()
 
@@ -344,7 +365,7 @@ class TestBeingOutOfTheServerWhenANoteArrives:
             assert held == 0, "a note that never reached the thread is recorded as posted"
 
     async def test_the_note_arrives_once_the_bot_is_back(
-        self, registered: Repository, db_engine: AsyncEngine
+        self, registered: Repository, db_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         threads = FakeThreadGateway()
         container = build_stack(
@@ -363,7 +384,7 @@ class TestBeingOutOfTheServerWhenANoteArrives:
                     raise DiscordPermissionError("Discord will not let the bot post there")
                 return await real_post(**kwargs)
 
-            threads.post = refuses_while_out
+            monkeypatch.setattr(threads, "post", refuses_while_out)
             await post(client, "issue_comment", a_comment(), delivery="comment-1")
             await container.worker.run_once()
             assert comment_posts(threads) == []
@@ -376,7 +397,7 @@ class TestBeingOutOfTheServerWhenANoteArrives:
         assert len(comment_posts(threads)) == 1, "the note never arrived after the bot was back"
 
     async def test_a_permission_it_was_never_given_still_fails_at_once(
-        self, registered: Repository, db_engine: AsyncEngine
+        self, registered: Repository, db_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The other side, and the reason the two have to be told apart. Retrying a permission
         nobody has granted is sixteen attempts spent on something waiting does not fix."""
@@ -392,7 +413,7 @@ class TestBeingOutOfTheServerWhenANoteArrives:
             async def never_allowed(**kwargs):
                 raise DiscordPermissionError("Discord will not let the bot post there")
 
-            threads.post = never_allowed
+            monkeypatch.setattr(threads, "post", never_allowed)
             await post(client, "issue_comment", a_comment(), delivery="comment-1")
             await container.worker.run_once()
 

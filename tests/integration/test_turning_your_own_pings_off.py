@@ -112,6 +112,7 @@ async def test_what_the_command_writes_is_what_the_sync_reads(
 
     await run_mentions(container, "off")
     result = await container.pr_sync.sync(pr_event("opened"))
+    assert result.thread_id is not None
 
     assert f"<@{ALICE}>" in threads.metadata_of(result.thread_id), "she was dropped from the block"
     assert [notify for _, _, _, notify in threads.allowed] == [()]

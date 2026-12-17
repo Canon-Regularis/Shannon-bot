@@ -26,7 +26,7 @@ from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.discord_bot.errors import DiscordGatewayError
 from shannon.discord_bot.safe_text import CARD_FIELD_LIMIT
 from shannon.domain.enums import ObjectType, Priority, Status
-from shannon.domain.models import Actor
+from shannon.domain.models import Actor, TrackedSnapshot
 from shannon.domain.tracking import TrackedEvent
 from shannon.github.errors import (
     GitHubAuthError,
@@ -214,6 +214,7 @@ class TestReadingABoard:
         await poller_for(FakeBoard(card())).run_once()
 
         thread = threads.created[0]
+        assert thread.metadata_message_id is not None
         block = thread.messages[thread.metadata_message_id]
         assert block.splitlines() == [
             "**Ticket Name:** Write the poller",
@@ -901,6 +902,7 @@ class TestABoardThatMayNotSetAStatus:
         item = await db_session.scalar(
             select(TrackedItem).where(TrackedItem.github_object_type == ObjectType.PR)
         )
+        assert item is not None
         assert item.status is Status.NOT_REVIEWED, "the board set a status it may not set"
 
     async def test_the_card_is_not_asked_about_again(
@@ -931,6 +933,7 @@ class TestABoardThatMayNotSetAStatus:
         item = await db_session.scalar(
             select(TrackedItem).where(TrackedItem.github_object_type == ObjectType.PR)
         )
+        assert item is not None
         assert item.status is Status.IN_REVIEW
 
 
@@ -1039,6 +1042,7 @@ class TestCardsWrappingSomethingAlreadyMirrored:
         item = await db_session.scalar(
             select(TrackedItem).where(TrackedItem.github_object_type == ObjectType.PR)
         )
+        assert item is not None
         assert item.status is Status.IN_REVIEW
 
     async def test_it_does_not_open_a_second_thread(
@@ -1082,6 +1086,7 @@ class TestCardsWrappingSomethingAlreadyMirrored:
         item = await db_session.scalar(
             select(TrackedItem).where(TrackedItem.github_object_type == ObjectType.PR)
         )
+        assert item is not None
         assert item.status is Status.IN_REVIEW
         assert item.project_column == "Ready To Merge"
 
@@ -1117,6 +1122,7 @@ class TestCardsWrappingSomethingAlreadyMirrored:
         item = await db_session.scalar(
             select(TrackedItem).where(TrackedItem.github_object_type == ObjectType.PR)
         )
+        assert item is not None
         assert item.status is Status.NOT_REVIEWED
         assert item.project_column == "Needs design input"
 
@@ -1176,7 +1182,7 @@ class TestCardsWrappingSomethingAlreadyMirrored:
 
 
 async def test_cancelling_the_loop_ends_it_rather_than_being_swallowed(
-    board_channel: None, poller_for
+    board_channel: None, poller_for, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The loop survives a board it cannot read, which is one instruction away from surviving
     being told to die. `except Exception` cannot catch a cancellation today, so this holds by
@@ -1190,7 +1196,7 @@ async def test_cancelling_the_loop_ends_it_rather_than_being_swallowed(
         await asyncio.sleep(60)
         return []
 
-    board.list_board_items = block
+    monkeypatch.setattr(board, "list_board_items", block)
     poller = poller_for(board)
 
     running = asyncio.create_task(poller.run_forever())
@@ -1301,6 +1307,7 @@ class TestTheBoardDoesNotOverruleACommand:
         item = await db_session.scalar(
             select(TrackedItem).where(TrackedItem.github_object_type == ObjectType.PR)
         )
+        assert item is not None
         assert item.status is Status.IN_REVIEW
 
     async def test_a_card_that_does_move_is_still_followed(
@@ -1324,6 +1331,7 @@ class TestTheBoardDoesNotOverruleACommand:
         item = await db_session.scalar(
             select(TrackedItem).where(TrackedItem.github_object_type == ObjectType.PR)
         )
+        assert item is not None
         assert item.status is Status.BACKLOG
 
     async def test_the_first_look_fills_in_an_item_nobody_has_decided_about(
@@ -1337,6 +1345,7 @@ class TestTheBoardDoesNotOverruleACommand:
         item = await db_session.scalar(
             select(TrackedItem).where(TrackedItem.github_object_type == ObjectType.PR)
         )
+        assert item is not None
         assert item.status is Status.IN_REVIEW
 
     async def test_the_first_look_does_not_overwrite_a_decision(
@@ -1360,6 +1369,7 @@ class TestTheBoardDoesNotOverruleACommand:
         item = await db_session.scalar(
             select(TrackedItem).where(TrackedItem.github_object_type == ObjectType.PR)
         )
+        assert item is not None
         assert item.status is Status.IN_REVIEW
 
     async def test_a_move_the_item_cannot_take_is_not_asked_about_again(
@@ -1481,6 +1491,7 @@ class TestASecondReviewFound:
         item = await db_session.scalar(
             select(TrackedItem).where(TrackedItem.github_object_type == ObjectType.PR)
         )
+        assert item is not None
         assert item.status is Status.IN_REVIEW
 
     async def test_a_card_first_seen_with_no_status_is_still_remembered(
@@ -1511,6 +1522,7 @@ class TestASecondReviewFound:
         item = await db_session.scalar(
             select(TrackedItem).where(TrackedItem.github_object_type == ObjectType.PR)
         )
+        assert item is not None
         assert item.status is Status.BACKLOG
 
     async def test_a_card_that_reads_as_having_no_column_keeps_the_one_it_had(
@@ -1538,6 +1550,7 @@ class TestASecondReviewFound:
         item = await db_session.scalar(
             select(TrackedItem).where(TrackedItem.github_object_type == ObjectType.PR)
         )
+        assert item is not None
         assert item.project_column == "In Progress", "the blank was written over the memory"
 
     async def test_a_card_dragged_back_where_it_came_from_is_still_a_move(
@@ -1584,6 +1597,7 @@ class TestASecondReviewFound:
         item = await db_session.scalar(
             select(TrackedItem).where(TrackedItem.github_object_type == ObjectType.PR)
         )
+        assert item is not None
         assert item.status is Status.IN_REVIEW
 
     async def test_a_board_that_goes_blank_does_not_restate_itself_when_it_comes_back(
@@ -1622,6 +1636,7 @@ class TestASecondReviewFound:
         item = await db_session.scalar(
             select(TrackedItem).where(TrackedItem.github_object_type == ObjectType.PR)
         )
+        assert item is not None
         assert item.status is Status.BACKLOG, "the board overwrote a decision"
 
     async def test_a_cleared_column_does_not_re_arm_the_first_look_guard(
@@ -1647,6 +1662,7 @@ class TestASecondReviewFound:
         item = await db_session.scalar(
             select(TrackedItem).where(TrackedItem.github_object_type == ObjectType.PR)
         )
+        assert item is not None
         assert item.status is Status.BACKLOG
 
     async def test_a_cleared_column_is_not_a_move(
@@ -1677,6 +1693,7 @@ class TestASecondReviewFound:
         item = await db_session.scalar(
             select(TrackedItem).where(TrackedItem.github_object_type == ObjectType.PR)
         )
+        assert item is not None
         assert item.project_column == "", "the clear was not written down"
 
     async def test_a_board_gone_blank_is_not_a_move_on_any_poll(
@@ -1707,6 +1724,7 @@ class TestASecondReviewFound:
         item = await db_session.scalar(
             select(TrackedItem).where(TrackedItem.github_object_type == ObjectType.PR)
         )
+        assert item is not None
         assert item.project_column == "In Progress"
 
 
@@ -2271,6 +2289,7 @@ class TestProgressRecordedForAStepThatFailed:
         mirrored_pr: int,
         poller_for,
         workflow: ItemWorkflow,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A card whose item somebody moved while the poll waited its turn is not a card that
         was dealt with.
@@ -2295,7 +2314,7 @@ class TestProgressRecordedForAStepThatFailed:
                 raise ItemMovedError("somebody moved it while this was running")
             return await moving(**kwargs)
 
-        workflow.set_status = moved_while_this_waited
+        monkeypatch.setattr(workflow, "set_status", moved_while_this_waited)
 
         assert await poller.run_once() == 0, "a card nothing was done to was counted as moved"
         assert await poller.run_once() == 1, "the card was written off and never came round again"
@@ -2354,7 +2373,13 @@ class ExplodingSync:
     def __init__(self) -> None:
         self.calls = 0
 
-    async def sync(self, snapshot) -> SyncResult:
+    async def sync(
+        self,
+        snapshot: TrackedSnapshot,
+        *,
+        settles_the_lock: bool = True,
+        arrived: int | None = None,
+    ) -> SyncResult:
         self.calls += 1
         raise RuntimeError("something nobody wrote a branch for")
 
@@ -2392,7 +2417,7 @@ class ExplodingWorkflow:
         status: Status | None,
         column: str = "",
         acting: int | None = None,
-    ) -> object:
+    ) -> WorkflowOutcome:
         self.calls += 1
         raise RuntimeError("something nobody wrote a branch for")
 
@@ -2450,6 +2475,7 @@ class TestACardThatIsAlreadyDoneWhenItIsFirstMirrored:
         item = await db_session.scalar(
             select(TrackedItem).where(TrackedItem.github_object_type == ObjectType.TICKET)
         )
+        assert item is not None
         assert item.status is Status.IN_REVIEW, "the column never reached the row"
         assert threads.threads[opened].locked is False, "live work in a thread nobody can answer"
 
@@ -2500,6 +2526,7 @@ class TestATicketWhoseThreadSomebodyDeleted:
         item = await db_session.scalar(
             select(TrackedItem).where(TrackedItem.github_object_type == ObjectType.TICKET)
         )
+        assert item is not None
         async with db_sessionmaker() as session, session.begin():
             await ThreadPointerStore(session).forget_thread(item.id, dead_thread_id=opened)
 
@@ -2538,6 +2565,7 @@ class TestATicketWhoseThreadSomebodyDeleted:
         item = await db_session.scalar(
             select(TrackedItem).where(TrackedItem.github_object_type == ObjectType.TICKET)
         )
+        assert item is not None
         assert item.status is Status.DONE, (
             "the column never reached the row, so this proves nothing"
         )
@@ -3369,10 +3397,12 @@ class TestACommandLandingWhileTheBoardIsBeingRead:
         db_session: AsyncSession,
     ) -> None:
         tracked_id = await db_session.scalar(select(TrackedItem.id))
+        assert tracked_id is not None
         async with db_sessionmaker() as session, session.begin():
             # Where a previous poll left it, so the first-look guard is not what saves this.
             store = TrackedItemStore(session)
             item = await store.get_by_id(tracked_id, lock=True)
+            assert item is not None
             item.status = Status.BACKLOG
             await store.remember_column(tracked_id, "Backlog")
 
@@ -3385,6 +3415,7 @@ class TestACommandLandingWhileTheBoardIsBeingRead:
             async with db_sessionmaker() as session, session.begin():
                 store = TrackedItemStore(session)
                 item = await store.get_by_id(tracked_id, lock=True)
+                assert item is not None
                 item.status = Status.IN_REVIEW
                 await store.remember_column(tracked_id, "In review")
             return 0
@@ -3395,6 +3426,7 @@ class TestACommandLandingWhileTheBoardIsBeingRead:
 
         db_session.expire_all()
         item = await db_session.scalar(select(TrackedItem).where(TrackedItem.id == tracked_id))
+        assert item is not None
         assert item.status is Status.IN_REVIEW, "the poll undid a command that landed mid-read"
         assert item.project_column == "In review", "it wrote the column it read before the command"
 
@@ -3419,6 +3451,7 @@ class TestRelinkingABoard:
         snapshot = pr_event("opened")
         await build_item_sync(db_sessionmaker, threads, PullRequestPolicy()).sync(snapshot)
         tracked_id = await db_session.scalar(select(TrackedItem.id))
+        assert tracked_id is not None
         async with db_sessionmaker() as session, session.begin():
             store = TrackedItemStore(session)
             await store.remember_cards({tracked_id: 74106766})
@@ -3429,6 +3462,7 @@ class TestRelinkingABoard:
 
         db_session.expire_all()
         item = await db_session.scalar(select(TrackedItem).where(TrackedItem.id == tracked_id))
+        assert item is not None
         assert item.project_item_id is None
         assert item.project_column is None, "a column from the old board survived the relink"
 

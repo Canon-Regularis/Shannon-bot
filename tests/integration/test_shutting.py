@@ -36,6 +36,8 @@ async def test_a_thread_the_row_says_is_shut_is_shut_again(
     issue_event,
 ) -> None:
     result = await issue_service.sync(issue_event("opened"))
+    assert result.tracked_item_id is not None
+    assert result.thread_id is not None
     await issue_service.sync(issue_event("closed", **CLOSED))
     # What a post leaves behind, which is the state this exists to correct.
     threads.threads[result.thread_id].archived = False
@@ -61,6 +63,8 @@ async def test_a_thread_on_an_open_item_is_left_alone(
     thread would shut it for good the first time anybody commented on a stale pull request.
     """
     result = await issue_service.sync(issue_event("opened"))
+    assert result.tracked_item_id is not None
+    assert result.thread_id is not None
     threads.threads[result.thread_id].archived = True
     asked = len(threads.shut_calls)
 
@@ -98,6 +102,8 @@ async def test_a_refusal_is_swallowed_and_said(
     for a year, and Discord's own archive window shuts it within the week regardless.
     """
     result = await issue_service.sync(issue_event("opened"))
+    assert result.tracked_item_id is not None
+    assert result.thread_id is not None
     await issue_service.sync(issue_event("closed", **CLOSED))
     threads.threads[result.thread_id].archived = False
     threads.refuses_every_shut = True
@@ -123,6 +129,8 @@ async def test_a_thread_that_is_gone_is_the_same_answer(
     not shut, and the next delivery for this item finds the row still asking.
     """
     result = await issue_service.sync(issue_event("opened"))
+    assert result.tracked_item_id is not None
+    assert result.thread_id is not None
     await issue_service.sync(issue_event("closed", **CLOSED))
     threads.threads.pop(result.thread_id)
 
@@ -145,6 +153,7 @@ class TestAfterAPostThatKnowsOnlyWhereItWent:
     ) -> None:
         """Asked for in the thread while the item was open; gone off after it closed."""
         result = await issue_service.sync(issue_event("opened"))
+        assert result.thread_id is not None
         await issue_service.sync(issue_event("closed", **CLOSED))
         threads.threads[result.thread_id].archived = False
         asked = len(threads.shut_calls)
@@ -165,6 +174,7 @@ class TestAfterAPostThatKnowsOnlyWhereItWent:
         issue_event,
     ) -> None:
         result = await issue_service.sync(issue_event("opened"))
+        assert result.thread_id is not None
         asked = len(threads.shut_calls)
 
         await KeepsThreadsShut(db_sessionmaker, threads).after_posting_in(
