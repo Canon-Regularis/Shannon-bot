@@ -8,7 +8,7 @@ from typing import Protocol
 
 from shannon.config import Settings
 from shannon.domain.enums import DeliveryStatus
-from shannon.domain.errors import PermanentError
+from shannon.domain.errors import PermanentError, ShannonError
 from shannon.domain.json import JsonObject
 from shannon.github.webhooks.events import WebhookOutcome
 from shannon.services.delivery.queue import Delivery, DeliveryQueue
@@ -65,7 +65,7 @@ class WorkerSettings:
     gateway_wait: timedelta = timedelta(minutes=5)
     delivery_timeout: timedelta = timedelta(seconds=60)
     retention: timedelta = timedelta(days=7)
-    # A stringified handler traceback can be enormous and `last_error` is read by a person. The
+    # A stringified exception can be enormous and `last_error` is read by a person. The
     # column is Text, so this is a readability limit and not a schema one.
     error_limit: int = 2000
     prune_interval: timedelta = timedelta(hours=1)
@@ -265,19 +265,31 @@ class DeliveryWorker:
         )
 
     def _reason(self, error: Exception) -> str:
-        return f"{type(error).__name__}: {error}"[: self._settings.error_limit]
+        # A TimeoutError from `wait_for` has no message, and "TimeoutError: " reads as cut off.
+        # Not runtime's `why`: services import nothing from runtime.
+        text = str(error)
+        named = f"{type(error).__name__}: {text}" if text else type(error).__name__
+        return named[: self._settings.error_limit]
 
     async def _reschedule(self, delivery: Delivery, error: Exception) -> None:
         attempts = delivery.attempts + 1
         reason = self._reason(error)
+        giving_up = attempts >= self._settings.max_attempts
+        # A ShannonError is an expected failure and its message says it all. Anything else is a
+        # bug or an untranslated library error, and only a traceback finds it. Traced on the
+        # first attempt and at the give-up, so one bug is not traced sixteen times.
+        trace = (
+            error if not isinstance(error, ShannonError) and (attempts == 1 or giving_up) else None
+        )
 
-        if attempts >= self._settings.max_attempts:
+        if giving_up:
             logger.error(
                 "giving up on delivery %s (%s) after %s attempts: %s",
                 delivery.delivery_id,
                 delivery.subject,
                 attempts,
                 reason,
+                exc_info=trace,
             )
             await self._queue.give_up(delivery, error=reason)
             return
@@ -290,5 +302,6 @@ class DeliveryWorker:
             attempts,
             int(delay.total_seconds()),
             reason,
+            exc_info=trace,
         )
         await self._queue.retry_later(delivery, error=reason, delay=delay)
