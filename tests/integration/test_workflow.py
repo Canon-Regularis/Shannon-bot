@@ -216,7 +216,9 @@ class TestSettingAStatus:
     async def test_a_thread_that_belongs_to_nothing_is_refused(
         self, workflow: ItemWorkflow, registered: Repository
     ) -> None:
-        with pytest.raises(NotAnItemThreadError):
+        with pytest.raises(
+            NotAnItemThreadError, match="pull request or issue this bot is tracking"
+        ):
             await workflow.set_status(thread_id=424242, status=Status.IN_REVIEW)
 
 
