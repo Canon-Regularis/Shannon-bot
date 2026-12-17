@@ -659,6 +659,7 @@ class TestABoardCard:
         card = await db_session.scalar(
             select(TrackedItem).where(TrackedItem.github_object_type == ObjectType.TICKET)
         )
+        assert card is not None
         await db_session.refresh(card)
         assert card.discord_thread_id is None, "the poller has nothing to rebuild"
         said = [body for thread_id, body in threads.posts if thread_id == old]

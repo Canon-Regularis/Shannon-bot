@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from shannon.container import _regenerate
 from shannon.db.models import ChannelMapping, Repository, TrackedItem
 from shannon.db.stores.user_links import UserLinkStore
+from shannon.discord_bot.threads import Notify
 from shannon.domain.enums import ObjectType
 from shannon.domain.errors import RepositoryMismatchError
 from shannon.github.errors import GitHubNotFoundError
@@ -92,7 +93,7 @@ def block_of(threads: FakeThreadGateway, thread_id: int) -> str:
     return threads.metadata_of(thread_id)
 
 
-def last_write(threads: FakeThreadGateway) -> tuple[str, int, str, tuple | None]:
+def last_write(threads: FakeThreadGateway) -> tuple[str, int, str, Notify]:
     return threads.allowed[-1]
 
 

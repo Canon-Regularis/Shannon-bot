@@ -28,18 +28,26 @@ REPO = RepositorySnapshot(
     name="Shannon-bot",
     html_url="https://github.com/Canon-Regularis/Shannon-bot",
 )
-COMMON = {
-    "repository": REPO,
-    "github_object_id": 100,
-    "number": 7,
-    "title": "Add the webhook endpoint",
-    "html_url": "https://github.com/Canon-Regularis/Shannon-bot/pull/7",
-    "state": "open",
-    "author": Actor("octocat"),
-    "updated_at": datetime(2026, 8, 10, 12, 0, tzinfo=UTC),
-}
-PULL_REQUEST = PullRequestSnapshot(**COMMON)
-ISSUE = IssueSnapshot(**COMMON)
+PULL_REQUEST = PullRequestSnapshot(
+    repository=REPO,
+    github_object_id=100,
+    number=7,
+    title="Add the webhook endpoint",
+    html_url="https://github.com/Canon-Regularis/Shannon-bot/pull/7",
+    state="open",
+    author=Actor("octocat"),
+    updated_at=datetime(2026, 8, 10, 12, 0, tzinfo=UTC),
+)
+ISSUE = IssueSnapshot(
+    repository=REPO,
+    github_object_id=100,
+    number=7,
+    title="Add the webhook endpoint",
+    html_url="https://github.com/Canon-Regularis/Shannon-bot/pull/7",
+    state="open",
+    author=Actor("octocat"),
+    updated_at=datetime(2026, 8, 10, 12, 0, tzinfo=UTC),
+)
 TICKET = TicketSnapshot(
     repository=REPO,
     github_object_id=901,

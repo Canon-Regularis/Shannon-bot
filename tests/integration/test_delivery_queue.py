@@ -296,7 +296,7 @@ class TestRedeliveringSomethingThatFailed:
 
         await queue.enqueue("delivery-a", "pull_request", {"action": "closed", "number": 7})
 
-        assert (await row(db_session, "delivery-a")).payload["action"] == "closed"
+        assert (await row(db_session, "delivery-a")).payload == {"action": "closed", "number": 7}
 
     async def test_a_repeat_of_something_already_done_is_still_a_duplicate(
         self, queue: WebhookDeliveryQueue, db_session: AsyncSession

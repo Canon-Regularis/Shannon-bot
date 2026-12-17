@@ -551,9 +551,10 @@ class FakeGitHubClient:
         test could set a status twice and see the second call believe the first never happened.
         """
         held = tuple(Label(name=name) for name in self.labels.get(key, []))
-        for store in (self.pull_requests, self.issues):
-            if key in store:
-                store[key] = replace(store[key], labels=held)
+        if key in self.pull_requests:
+            self.pull_requests[key] = replace(self.pull_requests[key], labels=held)
+        if key in self.issues:
+            self.issues[key] = replace(self.issues[key], labels=held)
 
 
 class FakeGitHubTransport:

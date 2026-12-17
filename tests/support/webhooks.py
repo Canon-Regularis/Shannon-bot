@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
 
 from shannon.api.app import create_app
 from shannon.config import Settings
@@ -28,7 +29,7 @@ def build_client(
     if handler is not None:
         event_router.register("pull_request", handler)
     app = create_app(
-        settings=settings or Settings(github_webhook_secret=secret),
+        settings=settings or Settings(github_webhook_secret=SecretStr(secret)),
         event_router=event_router,
         queue=queue,
     )
