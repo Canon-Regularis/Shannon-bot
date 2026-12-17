@@ -570,9 +570,12 @@ class ItemSyncService:
                 )
                 if reopened:
                     logger.info(
-                        "review requested again from %s, on a delivery that was out of date "
-                        "about everything else",
+                        "review requested again on %s#%s from %s (%s), on a delivery that was "
+                        "out of date about everything else",
+                        snapshot.repository.full_name,
+                        snapshot.number,
                         ", ".join(reopened),
+                        role.value,
                     )
 
     async def _settle_a_lock_still_owed(self, tracked_item_id: int, thread_id: int | None) -> None:
@@ -1091,7 +1094,13 @@ class ItemSyncService:
                 ),
             ]
             if reopened:
-                logger.info("review requested again from %s", ", ".join(reopened))
+                logger.info(
+                    "review requested again on %s#%s from %s (%s)",
+                    snapshot.repository.full_name,
+                    snapshot.number,
+                    ", ".join(reopened),
+                    role.value,
+                )
 
 
 def build_item_sync(
