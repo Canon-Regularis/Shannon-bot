@@ -133,6 +133,10 @@ DISCORD_REFUSED = "Discord would not complete the sign-in. Try the command in Di
 
 DISCORD_SILENT = "Discord would not say who signed in. Try the command in Discord again."
 
+GITHUB_REFUSED = "GitHub would not complete the sign-in. Try the command in Discord again."
+
+GITHUB_SILENT = "GitHub would not say who signed in. Try the command in Discord again."
+
 # A board link followed by somebody who has lost, since it was handed out, the role the command
 # was gated on. Found reviewing #201. Nothing was kept here, but GitHub holds the grant on its side
 # all the same, and only they can take that back.
@@ -871,26 +875,31 @@ class GitHubIdentityVerification:
         The token is still not kept HERE. Three of the four purposes are finished by knowing a
         name and the token is dropped on the way out of `redeem`; a board authorisation is the one
         that keeps it, and it does so deliberately and somewhere that encrypts it.
+
+        Unreachable is a refusal rather than a server error, as on the Discord leg. The link is
+        spent by now, and the page should tell the person to try again.
         """
-        response = await self._http.post(
-            f"{self._oauth_url}/login/oauth/access_token",
-            data={
-                "client_id": client.client_id,
-                "client_secret": client.client_secret,
-                "code": code,
-                "redirect_uri": self.callback_url(),
-            },
-            headers={"Accept": "application/json"},
-        )
+        try:
+            response = await self._http.post(
+                f"{self._oauth_url}/login/oauth/access_token",
+                data={
+                    "client_id": client.client_id,
+                    "client_secret": client.client_secret,
+                    "code": code,
+                    "redirect_uri": self.callback_url(),
+                },
+                headers={"Accept": "application/json"},
+            )
+        except httpx.HTTPError as unreachable:
+            _github_unreachable(unreachable)
+            raise VerificationError(GITHUB_REFUSED) from unreachable
         payload = json_object(response)
         token = payload.get("access_token")
         if response.status_code >= 400 or payload.get("error") or not isinstance(token, str):
             # GitHub's reason is not echoed: it is written for a developer debugging an OAuth
             # app, and it can carry the code back out into a page.
             logger.warning("the oauth exchange failed: %s", payload.get("error") or "no token")
-            raise VerificationError(
-                "GitHub would not complete the sign-in. Try the command in Discord again."
-            )
+            raise VerificationError(GITHUB_REFUSED)
 
         # Comma-separated, and anything that is not a string reads as nothing granted rather than
         # as something guessed at. One-line conditionals, so the coverage floor has only the
@@ -960,19 +969,26 @@ class GitHubIdentityVerification:
         return int(said)
 
     async def _whoami(self, token: str) -> tuple[str, int]:
-        # Joined, not written as "/user": the words test reads that literal as a slash command.
-        response = await self._http.get(
-            "/".join((self._api_url, "user")),
-            headers={**github_headers(), "Authorization": f"Bearer {token}"},
-        )
+        try:
+            # Joined, not written as "/user": the words test reads that literal as a slash command.
+            response = await self._http.get(
+                "/".join((self._api_url, "user")),
+                headers={**github_headers(), "Authorization": f"Bearer {token}"},
+            )
+        except httpx.HTTPError as unreachable:
+            _github_unreachable(unreachable)
+            raise VerificationError(GITHUB_SILENT) from unreachable
         payload = json_object(response)
         login = payload.get("login")
         github_user_id = payload.get("id")
         if not isinstance(login, str) or not login or not isinstance(github_user_id, int):
-            raise VerificationError(
-                "GitHub would not say who signed in. Try the command in Discord again."
-            )
+            raise VerificationError(GITHUB_SILENT)
         return login, github_user_id
+
+
+def _github_unreachable(unreachable: httpx.HTTPError) -> None:
+    # The type alone: a request error's text can carry the URL it was sent to.
+    logger.warning("github could not be reached for a sign-in: %s", type(unreachable).__name__)
 
 
 def _known_tiers(stored: frozenset[str]) -> frozenset[CommandRole]:

@@ -44,7 +44,15 @@ from tests.fakes.board_links import NoBoardLinks
 from tests.fakes.tiers import FakeTiers
 from tests.support.credentials import BOARD_KEY, OTHER_BOARD_KEY
 from tests.support.db import register_repository
-from tests.support.round_trip import DISCORD_APP, discord_says, round_trip, state_of, to_github
+from tests.support.round_trip import (
+    DISCORD_APP,
+    browser_on,
+    discord_says,
+    followed_in,
+    round_trip,
+    state_of,
+    to_github,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -222,6 +230,54 @@ class TestAnEnterpriseSignIn:
         assert whoami.headers["X-GitHub-Api-Version"] == API_VERSION
         found = await UserLinkStore(db_session).account_for(guild_id=GUILD, discord_user_id=ALICE)
         assert found == LinkedAccount(login="octocat", github_user_id=583231)
+
+
+def github_unreachable_at(path: str) -> Callable[[httpx.Request], httpx.Response]:
+    """GitHub as usual, except that the call to `path` never connects."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(path):
+            raise httpx.ConnectError("refused")
+        return github_says()(request)
+
+    return handler
+
+
+class TestWhenGitHubCannotBeReached:
+    """Issue #273. The link is spent by then, so the page has to say what to do next, as the
+    Discord leg's does, rather than be a server error. A board is the case that matters most:
+    after the exchange, GitHub holds a grant that nothing here kept."""
+
+    @pytest.mark.parametrize(
+        ("down", "said"),
+        [
+            ("/login/oauth/access_token", "GitHub would not complete the sign-in"),
+            ("/user", "GitHub would not say who signed in"),
+        ],
+        ids=["the-exchange", "who-signed-in"],
+    )
+    async def test_it_is_a_refusal_and_nothing_is_kept(
+        self,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        db_session: AsyncSession,
+        caplog: pytest.LogCaptureFixture,
+        down: str,
+        said: str,
+    ) -> None:
+        async with verifying(db_sessionmaker, github_unreachable_at(down)) as verification:
+            link = await verification.link_for(
+                guild_id=GUILD, discord_user_id=ALICE, purpose=VerificationPurpose.BOARD
+            )
+            with caplog.at_level("WARNING", logger="shannon.services.verification"):
+                async with browser_on(verification) as browser:
+                    page = await followed_in(browser, link, member=ALICE)
+
+        assert page.status_code == 400
+        assert said in page.text
+        assert "github could not be reached for a sign-in: ConnectError" in caplog.text
+        assert await db_session.scalar(select(VerifiedIdentity.github_login)) is None
+        assert await db_session.scalar(select(BoardAuthorization.secret)) is None
+        assert await db_session.scalar(select(IdentityVerification.consumed_at)) is not None
 
 
 class TestAProofBeatsAClaim:
