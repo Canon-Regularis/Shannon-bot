@@ -146,9 +146,11 @@ class BoardStanding:
     held: bool
     # The asker's own GitHub login, where they have authorised in this server. Theirs to see.
     yours: str | None
-    # Whether another server's repository mirrors the same board too. Only a pair linked
-    # before boards were told apart by whose they are can be in that state, and the poll reads
-    # such a board as nobody's - so saying it was read would be the one wrong answer here.
+    # Whether another server's repository mirrors the same board too. A pair linked before
+    # boards were told apart by whose they are can be in that state. So can two servers that
+    # link the same board at the same moment, because `assign`'s taken-check is an unlocked
+    # read. The poll reads such a board as nobody's - so saying it was read would be the one
+    # wrong answer here.
     shared: bool = False
 
 
