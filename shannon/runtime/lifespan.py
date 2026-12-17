@@ -26,7 +26,7 @@ from shannon.runtime.supervision import (
     watch,
     why,
 )
-from shannon.services.delivery.worker import ReadyCheck
+from shannon.services.stopping import ReadyCheck
 from shannon.services.verification import GitHubIdentityVerification
 
 logger = logging.getLogger(__name__)

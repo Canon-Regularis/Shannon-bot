@@ -403,13 +403,15 @@ async def test_a_brand_new_item_is_judged_against_whoever_created_it_first(
     """The staleness question the row lock cannot answer, because there is no row yet.
 
     A pull request opened with a reviewer already on it is two deliveries milliseconds apart:
-    `opened`, listing nobody, and `review_requested`, listing them. Two replicas lease one each
-    and run them together, and neither finds an item to lock, so both used to answer "not
-    superseded". The one carrying `opened` then wrote its whole payload over the other's, and
-    `replace` deletes the rows of anyone it does not list, so the reviewer's row went with it,
-    `notified_at` and all. Nobody was pinged, both deliveries were recorded as processed, and
-    the next ordinary event re-inserted the reviewer with `notified_at` empty and pinged them
-    for a request nobody had made.
+    `opened`, listing nobody, and `review_requested`, listing them. `ItemLock` has two syncs of
+    this build take turns, so the race needs a writer outside it, such as a replica still on the
+    previous build during a rolling deploy. The holder transaction below stands in for one.
+    Neither finds an item to lock, so both used to answer "not superseded". The one carrying
+    `opened` then wrote its whole payload over the other's, and `replace` deletes the rows of
+    anyone it does not list, so the reviewer's row went with it, `notified_at` and all. Nobody
+    was pinged, both deliveries were recorded as processed, and the next ordinary event
+    re-inserted the reviewer with `notified_at` empty and pinged them for a request nobody had
+    made.
 
     Raced deterministically: the newer sync holds its transaction open, which parks the older
     one on the unique index inside the insert, which is exactly where it lands in production.

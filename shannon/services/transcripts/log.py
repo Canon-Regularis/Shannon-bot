@@ -19,13 +19,16 @@ from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.threads import PostsToThread
 from shannon.domain.enums import ObjectType
 from shannon.domain.errors import ShannonError
-from shannon.services.workflow import locate
+from shannon.services.locating import locate
 
 logger = logging.getLogger(__name__)
 
 
 class AlreadyLoggingError(ShannonError):
-    """Somebody asked to start logging a thread that is already being logged."""
+    """Somebody asked to start logging an item that is already being logged.
+
+    From this thread, or from the thread it had before a relocation.
+    """
 
 
 class NotLoggingError(ShannonError):
@@ -97,9 +100,17 @@ class ConversationLog:
                 "A project board card has no GitHub comments to publish a conversation to."
             )
 
+        # By item, as the insert below decides it. By thread, a relocated item passes here, posts
+        # the notice, and is then refused by the insert.
         async with self._sessionmaker() as session:
-            if await ConversationStore(session).open_for_thread(thread_id) is not None:
-                raise AlreadyLoggingError("This thread is already being logged to GitHub.")
+            captured = await ConversationStore(session).open_for_item(found.tracked_item_id)
+        if captured == thread_id:
+            raise AlreadyLoggingError("This thread is already being logged to GitHub.")
+        if captured is not None:
+            raise AlreadyLoggingError(
+                f"This item is already being logged to GitHub, from its earlier thread "
+                f"<#{captured}>. Run /stop_conversation here to stop that."
+            )
 
         await self._threads.post(
             thread_id=thread_id,
@@ -137,7 +148,8 @@ class ConversationLog:
         if stopped is None:
             raise NotLoggingError("This thread is not being logged to GitHub.")
 
-        self._live.discard(thread_id)
+        # The thread the store stopped, not the one this ran in: after a relocation they differ.
+        self._live.discard(stopped)
         logger.info("stopped logging %s#%s", found.full_name, found.number)
 
         # The state change has already landed, so a thread that will not take the notice is not a
@@ -145,7 +157,9 @@ class ConversationLog:
         try:
             await self._threads.post(thread_id=thread_id, panel=Panel.of_text(STOPPED))
         except Exception:
-            logger.warning("could not say in thread %s that logging stopped", thread_id)
+            logger.warning(
+                "could not say in thread %s that logging stopped", thread_id, exc_info=True
+            )
         return found.full_name, found.number
 
     async def capture(self, message: CapturedMessage) -> None:
@@ -191,9 +205,15 @@ class ConversationLog:
             await LoggedMessageStore(session).forget(message_ids)
 
     async def forget_threads(self, thread_ids: Sequence[int]) -> None:
-        """Stop logging threads that have gone, so nothing stays armed against a dead one."""
+        """Stop logging threads that have gone, so nothing stays armed against a dead one.
+
+        What they were holding goes too. Their messages are gone in Discord, and the thread was
+        told that deleting one keeps it out. Left behind, a stopped conversation reads as due,
+        and the flusher would publish it. That holds for one stopped before the thread went, too.
+        """
         async with self._sessionmaker() as session, session.begin():
             await ConversationStore(session).stop_for_threads(thread_ids, now=self._now())
+            await LoggedMessageStore(session).delete_for_threads(thread_ids)
         self._live.difference_update(thread_ids)
 
     async def forget_items(self, tracked_item_ids: Sequence[int]) -> None:
@@ -206,4 +226,5 @@ class ConversationLog:
             stopped = await ConversationStore(session).stop_for_items(
                 tracked_item_ids, now=self._now()
             )
+            await LoggedMessageStore(session).delete_for_items(tracked_item_ids)
         self._live.difference_update(stopped)

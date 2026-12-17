@@ -32,6 +32,7 @@ from shannon.services.board_credentials import BoardCredentials
 from shannon.services.sync.items import ItemSyncService
 from shannon.services.workflow import (
     ItemWorkflow,
+    WorkflowOutcome,
     WorkflowRefusedError,
     build_item_workflow,
 )
@@ -362,6 +363,76 @@ class TestThePriorityHalf:
         assert len(cards.moved) == 2, "the repeat asked the board nothing"
 
 
+class TestARepeatedStatus:
+    """The status twin of the priority half's repeat. A repeat writes no label, so asking the
+    board again is the only way a card left behind by a swallowed write is put right."""
+
+    async def test_a_repeat_asks_the_board_again(
+        self, on_a_board: None, workflow_with, cards: FakeCards, thread_id: int
+    ) -> None:
+        service = workflow_with(cards)
+        await service.set_status(thread_id=thread_id, status=Status.IN_REVIEW, acting=MOVER)
+
+        outcome = await service.set_status(
+            thread_id=thread_id, status=Status.IN_REVIEW, acting=MOVER
+        )
+
+        assert outcome.changed is False
+        assert len(cards.moved) == 2, "the repeat asked the board nothing"
+
+    async def test_a_repeat_says_when_the_board_has_no_column_for_it(
+        self, on_a_board: None, workflow_with, thread_id: int
+    ) -> None:
+        service = workflow_with(FakeCards(answer=CardMove.NO_COLUMN))
+        await service.set_status(thread_id=thread_id, status=Status.IN_REVIEW, acting=MOVER)
+
+        outcome = await service.set_status(
+            thread_id=thread_id, status=Status.IN_REVIEW, acting=MOVER
+        )
+
+        assert (outcome.changed, outcome.board_has_no_column) == (False, True)
+
+    async def test_a_repeat_by_somebody_who_authorised_nothing_is_refused(
+        self,
+        on_a_board: None,
+        workflow_with,
+        cards: FakeCards,
+        thread_id: int,
+        db_session: AsyncSession,
+    ) -> None:
+        """The repeat moves the card, so the refusal comes before the check for anything else
+        to write."""
+        await workflow_with(cards).set_status(
+            thread_id=thread_id, status=Status.IN_REVIEW, acting=MOVER
+        )
+        db_session.expire_all()
+        item = await db_session.scalar(select(TrackedItem))
+        assert item is not None and item.status is Status.IN_REVIEW, "there is nothing to repeat"
+        moved = len(cards.moved)
+        nobody = FakeBoardCredentials(writes="")
+
+        with pytest.raises(WorkflowRefusedError):
+            await workflow_with(cards, authorisations=nobody).set_status(
+                thread_id=thread_id, status=Status.IN_REVIEW, acting=MOVER
+            )
+
+        assert cards.moved[moved:] == [], "a refused repeat still moved the card"
+
+    async def test_a_repeat_with_nobody_acting_moves_nothing(
+        self, on_a_board: None, workflow_with, cards: FakeCards, thread_id: int
+    ) -> None:
+        """Nobody acting is the board poller, which repeats a status because the card moved.
+        Writing it back would undo the move it has just read."""
+        service = workflow_with(cards)
+        await service.set_status(thread_id=thread_id, status=Status.IN_REVIEW, acting=MOVER)
+        moved = len(cards.moved)
+
+        outcome = await service.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+
+        assert outcome.changed is False
+        assert cards.moved[moved:] == [], "a repeat nobody asked for moved the card"
+
+
 class TestWhenTheBoardHasNoColumnForIt:
     """The one board refusal a person is told about, because it is the one they can see: they
     will open the board and find the card where it was."""
@@ -377,8 +448,18 @@ class TestWhenTheBoardHasNoColumnForIt:
             acting=MOVER,
         )
 
-        assert outcome.changed is True
-        assert outcome.board_has_no_column is True
+        # Whole, every field: the caveat rides on a success and must not change it.
+        assert outcome == WorkflowOutcome(
+            full_name=f"{payloads.OWNER}/{payloads.REPO}",
+            number=7,
+            changed=True,
+            locked=False,
+            lock_refused=False,
+            wanted_locked=False,
+            lock_refusal_is_permanent=False,
+            board_has_no_column=True,
+            label="",
+        )
 
     @pytest.mark.parametrize(
         "answer", [CardMove.MOVED, CardMove.NO_WRITER, CardMove.UNREADABLE, CardMove.NO_FIELD]

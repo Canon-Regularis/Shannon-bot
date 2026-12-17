@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 from dataclasses import dataclass
+from functools import partial
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -15,8 +16,9 @@ from shannon.domain.errors import ItemNotReadyError
 
 logger = logging.getLogger(__name__)
 
-# How long shutdown waits for a mid-creation thread to be attached: long enough for a Discord
-# call already made to come back, short enough that a dead gateway cannot hold the process open.
+# How long a cancelled sync, on a worker deadline or at shutdown, waits for a mid-creation thread
+# to be attached: long enough for a Discord call already made to come back, short enough that a
+# dead gateway cannot hold the process open.
 CLAIM_GRACE_SECONDS = 10.0
 
 
@@ -71,6 +73,9 @@ class ItemThreads:
         # on the delivery path: relocating is four to seven Discord calls inside work the worker
         # deadlines and retries, and it leaves behind a thread the queue has nobody to tell about.
         self._relocates = relocates
+        # Claims the wait gave up on. asyncio holds tasks only weakly, so without this one could be
+        # collected before its outcome is read.
+        self._late: set[asyncio.Future[ThreadHandle]] = set()
 
     async def write(
         self,
@@ -149,10 +154,15 @@ class ItemThreads:
             done, _ = await asyncio.wait({claiming}, timeout=CLAIM_GRACE_SECONDS)
             if not done:
                 logger.error(
-                    "gave up waiting for a thread to be attached to tracked item %s; if one was "
-                    "opened it is in the channel with nothing pointing at it",
+                    "gave up waiting for a thread to be attached to tracked item %s; a later line "
+                    "says how the claim ended, and without one any thread opened is in the "
+                    "channel with nothing pointing at it",
                     target.tracked_item_id,
                 )
+                # A worker deadline leaves the loop running, so the claim can still end, and
+                # nothing else will read how.
+                self._late.add(claiming)
+                claiming.add_done_callback(partial(self._report_late, target.tracked_item_id))
             elif not claiming.cancelled() and claiming.exception() is not None:
                 logger.warning(
                     "a thread being opened for tracked item %s failed as it was shutting down: %s",
@@ -160,6 +170,25 @@ class ItemThreads:
                     claiming.exception(),
                 )
             raise
+
+    def _report_late(self, tracked_item_id: int, claiming: asyncio.Future[ThreadHandle]) -> None:
+        self._late.discard(claiming)
+        # Cancelled only when the loop closes under it, and the ERROR already covers that.
+        if claiming.cancelled():
+            return
+        if (error := claiming.exception()) is not None:
+            logger.warning(
+                "a thread being opened for tracked item %s failed after the wait for it was "
+                "given up: %s",
+                tracked_item_id,
+                error,
+            )
+            return
+        logger.info(
+            "thread %s was attached to tracked item %s after all",
+            claiming.result().thread_id,
+            tracked_item_id,
+        )
 
     async def _create_and_claim(
         self, target: ThreadTarget, *, name: str, panel: Panel, notify: Notify = None

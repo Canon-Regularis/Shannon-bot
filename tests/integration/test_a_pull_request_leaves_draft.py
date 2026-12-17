@@ -14,6 +14,7 @@ of that, and the filter is exactly what was missing.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import pytest
@@ -25,9 +26,11 @@ from shannon.db.stores.muted_members import MutedMemberStore
 from shannon.db.stores.team_links import TeamLinkStore
 from shannon.db.stores.user_links import UserLinkStore
 from shannon.discord_bot import formatting
+from shannon.discord_bot.errors import DiscordGatewayError, DiscordPermissionError
 from shannon.discord_bot.formatting import format_back_to_draft, format_ready_for_review
 from shannon.discord_bot.panels import Accent, Panel
 from shannon.discord_bot.threads import Notify
+from shannon.domain.errors import PermanentError
 from shannon.domain.tracking import TrackedEvent
 from shannon.github.webhooks.issues import parse_issue_event
 from shannon.github.webhooks.pull_request import parse_pull_request_event
@@ -611,6 +614,31 @@ class TestWhenItIsSaid:
         )
         assert held == 1, "the claim that makes it say it once was not taken"
 
+    async def test_a_repeated_delivery_logs_the_telling_once(
+        self,
+        registered: Repository,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The retry posts nothing, so a second "telling" line would claim a message that was
+        never sent, right after the line saying it was already announced."""
+        threads = FakeThreadGateway()
+        handle = handler(db_sessionmaker, threads)
+        await handle("opened", payloads.pull_request_event("opened"), 900_001)
+        marked = ready()
+
+        with caplog.at_level(logging.INFO, logger="shannon.services.sync.draft_lines"):
+            await handle("ready_for_review", marked, 900_002)
+            await handle("ready_for_review", marked, 900_002)
+
+        telling = [
+            record
+            for record in caplog.records
+            if record.name == "shannon.services.sync.draft_lines"
+            and "telling" in record.getMessage()
+        ]
+        assert len(telling) == 1
+
     async def test_a_second_trip_through_draft_says_it_again(
         self, registered: Repository, db_sessionmaker: async_sessionmaker[AsyncSession]
     ) -> None:
@@ -733,6 +761,7 @@ class TestWhatItIsNotFor:
                 payload={},
                 tracked_item_id=1,
                 thread_id=1,
+                guild_id=1,
                 arrived=900_001,
             )
         )
@@ -761,8 +790,36 @@ class TestWhatItIsNotFor:
                 payload=ready(),
                 tracked_item_id=9_999,
                 thread_id=1,
+                guild_id=1,
                 arrived=900_001,
             )
         )
 
         assert said(threads) == []
+
+
+async def test_a_ready_line_refused_while_the_bot_was_out_is_said_on_its_retry(
+    registered: Repository, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """An admin removes the bot and puts it back, and a pull request is marked ready in the window.
+
+    Discord answers for a thread it can no longer see as it does for a missing permission, which
+    is permanent and dropped on its first attempt. Nobody presses the button again, so the
+    reviewers would never be rung unless the refusal is told apart from an absence.
+    """
+    threads = FakeThreadGateway()
+    handle = handler(db_sessionmaker, threads)
+    await handle("opened", payloads.pull_request_event("opened"), 900_001)
+    marked = ready()
+    threads.removed_from.add(registered.discord_guild_id)
+    threads.post_error = DiscordPermissionError("Missing Access")
+
+    with pytest.raises(DiscordGatewayError) as refused:
+        await handle("ready_for_review", marked, 900_002)
+    assert not isinstance(refused.value, PermanentError), "a few minutes out lost the line for good"
+
+    threads.removed_from.clear()
+    threads.post_error = None
+    await handle("ready_for_review", marked, 900_002)
+
+    assert len(said(threads)) == 1, "the claim was never given back"

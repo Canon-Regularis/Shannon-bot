@@ -19,7 +19,8 @@ from shannon.commands.labels import (
 from shannon.commands.workflow import OWN_NAMES, PRIORITY_CHOICES
 from shannon.domain.enums import Priority, Status, spoken
 from shannon.domain.errors import RepositoryMismatchError
-from shannon.services.workflow import NotAnItemThreadError, WorkflowOutcome
+from shannon.services.locating import NotAnItemThreadError
+from shannon.services.workflow import WorkflowOutcome
 from tests.fakes.discord_objects import FakeInteraction
 from tests.unit.commands.conftest import (
     FakeAccess,

@@ -146,9 +146,11 @@ class BoardStanding:
     held: bool
     # The asker's own GitHub login, where they have authorised in this server. Theirs to see.
     yours: str | None
-    # Whether another server's repository mirrors the same board too. Only a pair linked
-    # before boards were told apart by whose they are can be in that state, and the poll reads
-    # such a board as nobody's - so saying it was read would be the one wrong answer here.
+    # Whether another server's repository mirrors the same board too. A pair linked before
+    # boards were told apart by whose they are can be in that state. So can two servers that
+    # link the same board at the same moment, because `assign`'s taken-check is an unlocked
+    # read. The poll reads such a board as nobody's - so saying it was read would be the one
+    # wrong answer here.
     shared: bool = False
 
 
@@ -271,7 +273,7 @@ class BoardLinkingService:
                 repository = await RepositoryStore(session).get_by_guild(guild_id)
                 if repository is None:
                     return ()
-                owner = repository.repo_name.partition("/")[0]
+                owner = board_owner(project_owner=None, repo_name=repository.repo_name)
         return await self._boards.listed(owner, guild_id=guild_id, member=acting)
 
     async def assign(
@@ -352,6 +354,23 @@ class BoardLinkingService:
                     "cover it."
                 )
 
+            # Read again, and held until this commits. GitHub was asked with no lock held, so
+            # another link or a transfer may have committed since. What this replaces, and so
+            # whether the old board's cards go, is decided from this row. Decided from the first
+            # read, a board linked meanwhile kept the cards a poll had paired with it. Issue #273.
+            # NO KEY UPDATE, for the reason `follow_rename` gives. Nothing is unflushed here, so
+            # the refresh loses nothing.
+            #
+            # The cards first, then the row: the order an item sync takes its item and then the
+            # repository in, and an unlink takes these in. Locking the row first, this waited on a
+            # card a sync held while the sync waited on the row, and one of them failed on a
+            # deadlock. `hold_the_board` says more. After GitHub is asked, not before, so no row
+            # is held across the read.
+            items = TrackedItemStore(session)
+            await items.hold_the_board(repository.id)
+            read_as = repository.repo_name
+            await session.refresh(repository, with_for_update={"key_share": True})
+
             # After the board opened rather than before, so this only ever answers somebody who
             # can see the board for themselves - and it names nobody. The repository that has it
             # is another server's, so its name is not this server's to be told: a refusal that
@@ -371,6 +390,20 @@ class BoardLinkingService:
                     "here, because each would open its own thread for every card."
                 )
 
+            # After the taken check, so a link refused for both keeps the refusal it always had. A
+            # transfer committed meanwhile makes a bare number the NEW owner's board, read under
+            # this member's authorisation: the transfer bug again, from the other side. Found
+            # reviewing #201. A named owner is nobody's repository, so it cannot have moved.
+            now = board_owner(project_owner=stored_owner, repo_name=repository.repo_name)
+            if now.casefold() != owner.casefold():
+                raise BoardMovedError(
+                    f"{read_as} moved to {repository.repo_name} while the board was being "
+                    f"checked, so nothing was linked. Run /board link again: naming {owner} as "
+                    "the owner if the repository was transferred and it is still that account's "
+                    f"board #{project_number} you want, or by its number alone if {owner} only "
+                    f"renamed itself {now}."
+                )
+
             replaced = repository.project_number
             was = board_owner(
                 project_owner=repository.project_owner, repo_name=repository.repo_name
@@ -385,31 +418,13 @@ class BoardLinkingService:
                 # Here rather than before the refusals above, which is where it used to be: it
                 # updates every tracked item in the repository, and doing that first held those
                 # row locks across the GitHub read in between.
-                await TrackedItemStore(session).forget_the_board(repository.id)
+                await items.forget_the_board(repository.id)
             await repositories.set_board(
                 repository,
                 project_number=project_number,
                 project_owner=stored_owner,
                 linked_by=acting,
             )
-            # Asked again of the row as it is now. GitHub was asked under the owner the read above
-            # named, with no lock held, so a transfer's first delivery may have renamed the row in
-            # between - and the UPDATE just made waited for it to commit. A board stored as the
-            # repository's own owner's would then be the NEW owner's board of that number, read
-            # under this member's authorisation: the transfer bug again, from the other side.
-            # Found reviewing #201. Refused, and the raise takes the write back with it. A named
-            # owner is nobody's repository, so it cannot have moved.
-            read_as = repository.repo_name
-            await session.refresh(repository, ["repo_name"])
-            now = board_owner(project_owner=stored_owner, repo_name=repository.repo_name)
-            if now.casefold() != owner.casefold():
-                raise BoardMovedError(
-                    f"{read_as} moved to {repository.repo_name} while the board was being "
-                    f"checked, so nothing was linked. Run /board link again: naming {owner} as "
-                    "the owner if the repository was transferred and it is still that account's "
-                    f"board #{project_number} you want, or by its number alone if {owner} only "
-                    f"renamed itself {now}."
-                )
             return BoardLink(
                 repo_name=repository.repo_name,
                 owner=owner,
@@ -438,10 +453,21 @@ class BoardLinkingService:
             if repository is None:
                 raise NotRegisteredError("This server has no repository yet. Run /register first.")
 
+            # Read again, and held until this commits. This waits out a link still in flight, so
+            # whose grant goes and what the reply names come from what that link committed, not
+            # from the first read. Issue #273. NO KEY UPDATE, for the reason `follow_rename` gives.
+            #
+            # After the cards, the order `assign` and an item sync take them in: a sync holds its
+            # item and then waits on the row when a delivery renames it. The row first, an unlink
+            # could hold it while waiting on that sync's card, and one of the two fails on a
+            # deadlock. `hold_the_board` says more.
+            items = TrackedItemStore(session)
+            await items.hold_the_board(repository.id)
+            await session.refresh(repository, with_for_update={"key_share": True})
             repo_name = repository.repo_name
             replaced = repository.project_number
             linked_by = repository.project_linked_by
-            await TrackedItemStore(session).forget_the_board(repository.id)
+            await items.forget_the_board(repository.id)
             await repositories.set_board(repository, project_number=None, project_owner=None)
 
         # A server with no board has nobody recorded against it, and reaching for a credential
@@ -478,10 +504,17 @@ class BoardLinkingService:
         shared = len(claims) > 1
 
         mine = await self._authorisations.granted_to(guild_id=guild_id, discord_user_id=asking)
+        # The linker usually asks about their own board, so one read answers both questions.
         theirs = (
-            None
-            if linked_by is None
-            else await self._authorisations.granted_to(guild_id=guild_id, discord_user_id=linked_by)
+            mine
+            if linked_by == asking
+            else (
+                None
+                if linked_by is None
+                else await self._authorisations.granted_to(
+                    guild_id=guild_id, discord_user_id=linked_by
+                )
+            )
         )
         # Not opened where it is shared either: the poll will not read it, so whether it would
         # open is not the question.

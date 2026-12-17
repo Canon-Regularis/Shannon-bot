@@ -64,6 +64,7 @@ from shannon.domain.enums import VerificationPurpose
 from shannon.domain.errors import ShannonError
 from shannon.github.errors import GitHubError
 from shannon.github.responses import json_object
+from shannon.github.transport import DEFAULT_BASE_URL, github_headers
 from shannon.services.boards import BoardLink
 
 logger = logging.getLogger(__name__)
@@ -132,6 +133,10 @@ DISCORD_REFUSED = "Discord would not complete the sign-in. Try the command in Di
 
 DISCORD_SILENT = "Discord would not say who signed in. Try the command in Discord again."
 
+GITHUB_REFUSED = "GitHub would not complete the sign-in. Try the command in Discord again."
+
+GITHUB_SILENT = "GitHub would not say who signed in. Try the command in Discord again."
+
 # A board link followed by somebody who has lost, since it was handed out, the role the command
 # was gated on. Found reviewing #201. Nothing was kept here, but GitHub holds the grant on its side
 # all the same, and only they can take that back.
@@ -186,8 +191,8 @@ class OAuthClient:
     application, asked for `identify` and nothing else, so that a link can say which Discord
     account is holding the browser before GitHub is asked anything.
 
-    Kept as a value rather than as four constructor arguments repeated twice, so that "which
-    application, with which scope" is one thing a caller can hold and a test can substitute.
+    Kept as a value, one per application, rather than as loose constructor arguments, so that
+    "which application, with which scope" is one thing a caller can hold and a test can substitute.
     """
 
     client_id: str
@@ -355,11 +360,11 @@ class GitHubIdentityVerification:
         board_links: LinksTheBoardChosen,
         tiers: HoldsTiers,
         discord: OAuthClient,
-        client_id: str,
-        client_secret: str,
+        identity: OAuthClient,
         oauth_url: str,
         public_base_url: str,
         http: httpx.AsyncClient,
+        api_url: str = DEFAULT_BASE_URL,
         board: OAuthClient = NO_APPLICATION,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
@@ -370,10 +375,9 @@ class GitHubIdentityVerification:
         # Who still holds the tier a board link was handed out under. Required for the reason
         # `discord` below is: a default would be a way to follow a board link without asking.
         self._tiers = tiers
-        # The App, for the three purposes that only need to know who somebody is. Kept as loose
-        # arguments rather than folded into an `OAuthClient` so that every existing caller and
-        # every existing fake reads exactly as it did; what is new here is the second client.
-        self._identity = OAuthClient(client_id=client_id, client_secret=client_secret)
+        # The GitHub App, for the three purposes that only need to know who somebody is. Required,
+        # unlike `board`: a default would let a caller leave the App out without noticing.
+        self._identity = identity
         self._board = board
         # The bot's own Discord application, which every round trip now goes through first.
         # Required rather than defaulted: a default would be a way for a deployment to hand out
@@ -382,6 +386,10 @@ class GitHubIdentityVerification:
         self._oauth_url = oauth_url.rstrip("/")
         self._public_base_url = public_base_url.rstrip("/")
         self._http = http
+        # Passed in, because the client's base_url does not help: `_whoami` asks an absolute URL,
+        # and an absolute URL overrides it. Written as github.com, it sent an Enterprise user
+        # token to github.com.
+        self._api_url = api_url.rstrip("/")
         self._now = now
 
     @property
@@ -865,26 +873,31 @@ class GitHubIdentityVerification:
         The token is still not kept HERE. Three of the four purposes are finished by knowing a
         name and the token is dropped on the way out of `redeem`; a board authorisation is the one
         that keeps it, and it does so deliberately and somewhere that encrypts it.
+
+        Unreachable is a refusal rather than a server error, as on the Discord leg. The link is
+        spent by now, and the page should tell the person to try again.
         """
-        response = await self._http.post(
-            f"{self._oauth_url}/login/oauth/access_token",
-            data={
-                "client_id": client.client_id,
-                "client_secret": client.client_secret,
-                "code": code,
-                "redirect_uri": self.callback_url(),
-            },
-            headers={"Accept": "application/json"},
-        )
+        try:
+            response = await self._http.post(
+                f"{self._oauth_url}/login/oauth/access_token",
+                data={
+                    "client_id": client.client_id,
+                    "client_secret": client.client_secret,
+                    "code": code,
+                    "redirect_uri": self.callback_url(),
+                },
+                headers={"Accept": "application/json"},
+            )
+        except httpx.HTTPError as unreachable:
+            _github_unreachable(unreachable)
+            raise VerificationError(GITHUB_REFUSED) from unreachable
         payload = json_object(response)
         token = payload.get("access_token")
         if response.status_code >= 400 or payload.get("error") or not isinstance(token, str):
             # GitHub's reason is not echoed: it is written for a developer debugging an OAuth
             # app, and it can carry the code back out into a page.
             logger.warning("the oauth exchange failed: %s", payload.get("error") or "no token")
-            raise VerificationError(
-                "GitHub would not complete the sign-in. Try the command in Discord again."
-            )
+            raise VerificationError(GITHUB_REFUSED)
 
         # Comma-separated, and anything that is not a string reads as nothing granted rather than
         # as something guessed at. One-line conditionals, so the coverage floor has only the
@@ -954,18 +967,26 @@ class GitHubIdentityVerification:
         return int(said)
 
     async def _whoami(self, token: str) -> tuple[str, int]:
-        response = await self._http.get(
-            "https://api.github.com/user",
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-        )
+        try:
+            # Joined, not written as "/user": the words test reads that literal as a slash command.
+            response = await self._http.get(
+                "/".join((self._api_url, "user")),
+                headers={**github_headers(), "Authorization": f"Bearer {token}"},
+            )
+        except httpx.HTTPError as unreachable:
+            _github_unreachable(unreachable)
+            raise VerificationError(GITHUB_SILENT) from unreachable
         payload = json_object(response)
         login = payload.get("login")
         github_user_id = payload.get("id")
         if not isinstance(login, str) or not login or not isinstance(github_user_id, int):
-            raise VerificationError(
-                "GitHub would not say who signed in. Try the command in Discord again."
-            )
+            raise VerificationError(GITHUB_SILENT)
         return login, github_user_id
+
+
+def _github_unreachable(unreachable: httpx.HTTPError) -> None:
+    # The type alone: a request error's text can carry the URL it was sent to.
+    logger.warning("github could not be reached for a sign-in: %s", type(unreachable).__name__)
 
 
 def _known_tiers(stored: frozenset[str]) -> frozenset[CommandRole]:

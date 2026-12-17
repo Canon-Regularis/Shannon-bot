@@ -10,18 +10,27 @@ keeping the rows at all.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+import logging
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from shannon.db.models import LoggedConversation, LoggedMessage, Repository, UserLink
-from shannon.db.stores.conversations import ConversationStore
+from shannon.db.models import (
+    LoggedConversation,
+    LoggedMessage,
+    Repository,
+    TrackedItem,
+    UserLink,
+)
+from shannon.db.stores.conversations import ConversationStore, PendingBatch
+from shannon.db.stores.logged_messages import LoggedMessageStore
 from shannon.db.stores.user_links import UserLinkStore
 from shannon.discord_bot.capture import CapturedMessage
 from shannon.github.errors import GitHubRateLimitError
+from shannon.services.sync.items import ItemSyncService
 from shannon.services.transcripts.flush import (
     FLUSH_RETRY_AFTER,
     MOST_ATTEMPTS,
@@ -92,12 +101,13 @@ async def say(
     *what: str,
     minute: int = 0,
     mentions: Mapping[int, str] | None = None,
+    first_id: int = 500,
 ) -> None:
     for offset, content in enumerate(what):
         await log.capture(
             CapturedMessage(
                 thread_id=thread_id,
-                message_id=500 + offset,
+                message_id=first_id + offset,
                 author_id=ALICE,
                 author_display_name="alice",
                 content=content,
@@ -239,6 +249,114 @@ class TestTheOrdinaryPath:
         assert "second" not in github.comments[0][2], "a message the body never carried"
         db_session.expire_all()
         assert await waiting(db_session) == 1, "the message that arrived mid-flush was deleted"
+
+
+async def took_its_id_first(
+    sessionmaker: async_sessionmaker[AsyncSession], session: AsyncSession
+) -> AsyncSession:
+    """A capture that has inserted its row and not yet committed it, in a session of its own.
+
+    Ids are handed out at insert and seen at commit, so this row's id is below anything captured
+    after it, while a read cannot see it yet.
+    """
+    held = sessionmaker()
+    held.add(
+        LoggedMessage(
+            conversation_id=(await conversation(session)).id,
+            discord_message_id=499,
+            discord_author_id=ALICE,
+            author_display_name="alice",
+            content="said first, committed last",
+            said_at=AT,
+        )
+    )
+    await held.flush()
+    return held
+
+
+def commits_once_the_batch_is_read(
+    held: AsyncSession, monkeypatch: pytest.MonkeyPatch, *, before: Callable[[], Awaitable[None]]
+) -> None:
+    """Let the held capture commit between the flush reading its batch and deleting it."""
+    read = LoggedMessageStore.through
+
+    async def read_then_the_late_one_commits(
+        store: LoggedMessageStore, conversation_id: int, through_id: int
+    ) -> Sequence[LoggedMessage]:
+        await before()
+        found = await read(store, conversation_id, through_id)
+        await held.commit()
+        return found
+
+    monkeypatch.setattr(LoggedMessageStore, "through", read_then_the_late_one_commits)
+
+
+class TestAMessageThatCommitsLate:
+    """A capture that took the lower id and committed after the flush read its batch.
+
+    Captures run side by side, so the read can miss a row below the claim's watermark. Deleting
+    up to that watermark would lose it with nothing saying so.
+    """
+
+    async def test_it_is_left_for_the_next_batch_and_then_published(
+        self,
+        log: ConversationLog,
+        flusher: TranscriptFlusher,
+        logging_thread: int,
+        github: FakeGitHubClient,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        clock: list[datetime],
+    ) -> None:
+        held = await took_its_id_first(db_sessionmaker, db_session)
+        async with held:
+            await say(log, logging_thread, "said second, committed first")
+            clock[0] = AT + QUIET
+
+            async def nothing_else() -> None:
+                return None
+
+            commits_once_the_batch_is_read(held, monkeypatch, before=nothing_else)
+            await flusher.flush_once()
+
+        assert "said second, committed first" in github.comments[0][2]
+        assert "said first, committed last" not in github.comments[0][2]
+        db_session.expire_all()
+        assert await waiting(db_session) == 1, "a message that committed late was deleted unread"
+
+        monkeypatch.undo()
+        await flusher.flush_once()
+
+        assert "said first, committed last" in github.comments[1][2]
+
+    async def test_it_outlives_a_batch_deleted_in_discord(
+        self,
+        log: ConversationLog,
+        flusher: TranscriptFlusher,
+        logging_thread: int,
+        github: FakeGitHubClient,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        clock: list[datetime],
+    ) -> None:
+        """The batch it would have joined reads as empty, and that is no reason to delete it."""
+        held = await took_its_id_first(db_sessionmaker, db_session)
+        async with held:
+            await say(log, logging_thread, "said second, deleted in Discord")
+            clock[0] = AT + QUIET
+
+            async def deleted_in_discord() -> None:
+                await log.forget([500])
+
+            commits_once_the_batch_is_read(held, monkeypatch, before=deleted_in_discord)
+            await flusher.flush_once()
+
+        assert github.comments == []
+        db_session.expire_all()
+        assert await waiting(db_session) == 1, "a message that committed late was deleted unread"
+        assert (await conversation(db_session)).flush_id is None, "the claim was stranded"
 
 
 class TestWhoSaidIt:
@@ -588,6 +706,33 @@ class TestWhenGitHubSaysNo:
         db_session.expire_all()
         assert await waiting(db_session) == 0, "the batch was not dropped"
 
+    async def test_the_notice_counts_only_what_was_dropped(
+        self,
+        log: ConversationLog,
+        flusher: TranscriptFlusher,
+        logging_thread: int,
+        github: FakeGitHubClient,
+        threads: FakeThreadGateway,
+        db_session: AsyncSession,
+        clock: list[datetime],
+    ) -> None:
+        """What is said while the retries go on waits behind the claim and is published later,
+        so counting it as dropped tells people words were lost that were not."""
+        await say(log, logging_thread, "one", "two")
+        github.write_error = GitHubRateLimitError("spent", retry_after=60)
+        clock[0] = AT + QUIET
+        await flusher.flush_once()
+        await say(log, logging_thread, "three", "four", "five", minute=1, first_id=600)
+
+        for _ in range(MOST_ATTEMPTS - 1):
+            clock[0] = clock[0] + FLUSH_RETRY_AFTER
+            await flusher.flush_once()
+
+        said = [what for where, what in threads.posts if where == logging_thread][-1]
+        assert "The 2 messages waiting to go out have been dropped" in said
+        db_session.expire_all()
+        assert await waiting(db_session) == 3, "what was said after the claim was dropped too"
+
     async def test_logging_carries_on_after_a_batch_is_given_up_on(
         self, log: ConversationLog, logging_thread: int
     ) -> None:
@@ -595,31 +740,69 @@ class TestWhenGitHubSaysNo:
         assert log.is_logging(logging_thread) is True
 
 
-class TestWhenTheItemHasGone:
-    async def test_the_batch_is_dropped_rather_than_held_for_ever(
+class TestWhenTheItemHasMovedOrGone:
+    async def test_a_relocated_item_still_gets_what_its_old_thread_said(
         self,
         log: ConversationLog,
         flusher: TranscriptFlusher,
         logging_thread: int,
+        registered: Repository,
         github: FakeGitHubClient,
         db_session: AsyncSession,
         clock: list[datetime],
     ) -> None:
-        """Nothing will ever make it sendable, so holding it would mean retrying for ever."""
-        await say(log, logging_thread, "one")
-        item = await db_session.scalar(select(LoggedConversation))
-        assert item is not None
+        """A /set_channel mid-batch moves the item's pointer, not the conversation. The words
+        were said in the old thread, so the comment links there."""
+        await say(log, logging_thread, "said before the move")
         await db_session.execute(
-            update(LoggedConversation)
-            .where(LoggedConversation.id == item.id)
-            .values(discord_thread_id=999999)
+            update(TrackedItem)
+            .where(TrackedItem.discord_thread_id == logging_thread)
+            .values(discord_thread_id=888888)
         )
         await db_session.commit()
         clock[0] = AT + QUIET
 
         await flusher.flush_once()
 
+        assert len(github.comments) == 1
+        where, number, body = github.comments[0]
+        assert (where, number) == (FULL_NAME, 7)
+        assert "said before the move" in body
+        assert f"/channels/{registered.discord_guild_id}/{logging_thread}" in body
+        db_session.expire_all()
+        assert await waiting(db_session) == 0
+
+    async def test_an_item_deleted_mid_flush_drops_the_batch(
+        self,
+        log: ConversationLog,
+        flusher: TranscriptFlusher,
+        logging_thread: int,
+        github: FakeGitHubClient,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        clock: list[datetime],
+    ) -> None:
+        """A narrow race: the item row goes after the pass claimed the batch. Nothing will
+        ever make it sendable, so holding it would mean retrying for ever."""
+        take = flusher._take
+
+        async def take_then_delete_the_item(batch: PendingBatch, now: datetime) -> object:
+            claim = await take(batch, now)
+            async with db_sessionmaker() as session, session.begin():
+                await session.execute(delete(TrackedItem))
+            return claim
+
+        monkeypatch.setattr(flusher, "_take", take_then_delete_the_item)
+        await say(log, logging_thread, "one")
+        clock[0] = AT + QUIET
+
+        with caplog.at_level(logging.INFO, logger="shannon.services.transcripts.flush"):
+            await flusher.flush_once()
+
         assert github.comments == []
+        assert "has no item any more, dropping what it was holding" in caplog.text
         db_session.expire_all()
         assert await waiting(db_session) == 0
 
@@ -688,24 +871,43 @@ class TestTheLoop:
 
         assert len(github.comments) == 1
 
-    async def test_a_stop_wakes_it_rather_than_waiting_out_the_tick(
-        self, db_sessionmaker, github: FakeGitHubClient, threads: FakeThreadGateway
+    async def test_a_stop_mid_pass_leaves_the_rest_unclaimed(
+        self,
+        flusher: TranscriptFlusher,
+        log: ConversationLog,
+        logging_thread: int,
+        sync_service: ItemSyncService,
+        pr_event,
+        github: FakeGitHubClient,
+        monkeypatch: pytest.MonkeyPatch,
+        db_session: AsyncSession,
+        clock: list[datetime],
     ) -> None:
-        """Shutdown asks rather than cancels, so a tick measured in minutes would hold the whole
-        process there. The wait is on an event the stop sets, not on a sleep."""
-        slow = TranscriptFlusher(
-            db_sessionmaker,
-            TranscriptPublisher(github),
-            threads,
-            quiet_gap=QUIET,
-            tick=timedelta(minutes=30),
-        )
+        """Shutdown waits out a grace, then cancels. A pass that went on claiming after the stop
+        would be cut off mid-POST, and its claim would hold the batch back for the retry window
+        and then publish it twice. Unstarted, it holds no claim and the next process takes it."""
+        other = await sync_service.sync(pr_event("opened", id=99, number=8))
+        assert other.thread_id is not None
+        await log.start(thread_id=other.thread_id, by=WHO)
+        await say(log, logging_thread, "one")
+        await say(log, other.thread_id, "two", first_id=600)
+        clock[0] = AT + QUIET
 
-        running = asyncio.create_task(slow.run_forever())
-        await asyncio.sleep(0)
-        slow.stop()
+        add_comment = github.add_comment
 
-        await asyncio.wait_for(running, timeout=5)
+        async def stopping_after(owner: str, name: str, number: int, body: str) -> None:
+            await add_comment(owner, name, number, body)
+            flusher.stop()
+
+        monkeypatch.setattr(github, "add_comment", stopping_after)
+
+        await flusher.flush_once()
+
+        assert len(github.comments) == 1
+        db_session.expire_all()
+        assert await waiting(db_session) == 1
+        rows = list(await db_session.scalars(select(LoggedConversation)))
+        assert [row.flush_id for row in rows] == [None, None]
 
     async def test_being_cancelled_ends_it_rather_than_being_logged_and_retried(
         self, flusher: TranscriptFlusher, monkeypatch: pytest.MonkeyPatch
@@ -736,10 +938,10 @@ class TestTheLoop:
         line in the log would say so.
 
         The tick is cut rather than stepped around, and that distinction is the whole of it.
-        Reaching a second pass means `_wait` timing out, and this is the only test anywhere that
-        takes that arm: anything that woke the loop another way would be faster and would stop
-        covering it. `_tick` is read inside `_wait` on every turn, so setting it here bites on
-        the next one.
+        Reaching a second pass means the sleep between passes timing out, and this is the only
+        flusher test that takes that arm: anything that woke the loop another way would be faster
+        and would stop covering it. `_tick` is read in `run_forever` on every turn, so setting it
+        here bites on the next one.
         """
         passes = []
 
@@ -827,8 +1029,8 @@ class TestClaimsThatCannotBeActedOn:
         posting a comment with a heading and nothing under it.
         """
 
-        async def nothing(*_: object, **__: object) -> list[object]:
-            return []
+        async def nothing(*_: object, **__: object) -> tuple[list[object], list[int]]:
+            return [], []
 
         monkeypatch.setattr(flusher, "_lines", nothing)
         await say(log, logging_thread, "one")
@@ -863,7 +1065,9 @@ async def test_a_thread_that_will_not_take_the_give_up_notice(
             await flusher.flush_once()
             clock[0] = clock[0] + FLUSH_RETRY_AFTER
 
-    assert "could not say in thread" in caplog.text
+    [record] = [r for r in caplog.records if "could not say in thread" in r.getMessage()]
+    assert record.exc_info is not None, "the warning dropped why the notice failed"
+    assert record.exc_info[1] is threads.post_error
     db_session.expire_all()
     assert await waiting(db_session) == 0
 

@@ -32,7 +32,7 @@ The person re-authorises and the row is replaced.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -50,7 +50,8 @@ logger = logging.getLogger(__name__)
 class Granted:
     """An authorisation, as the thing that can act with it plus who it belongs to."""
 
-    token: str
+    # It acts as the person, so a stray %r or a traceback must not print it.
+    token: str = field(repr=False)
     github_login: str
     github_user_id: int
 
@@ -130,7 +131,7 @@ class BoardCredentials:
         moving a card as somebody else is the thing issue #170 exists to stop, so an empty answer
         is a refusal and the caller turns it into one before anything is written.
 
-        Separate from `reading` above because they answer different questions. A board's own reads
+        Separate from `reading` below because they answer different questions. A board's own reads
         belong to the board and happen with nobody present; a write belongs to whoever asked for
         it. One method taking a nullable member would make the difference a runtime detail.
         """
@@ -161,10 +162,12 @@ class BoardCredentials:
             mirroring = await RepositoryStore(session).mirroring(
                 project_number=project_number, owner=owner
             )
-            # Exactly one, or nobody's. Two repositories on one board could be linked before the
-            # owner was resolved, and choosing between them would be reading one server's board
-            # under the other server's member - the thing keying this on the board prevents. So
-            # neither is read until one lets go, and the poll says the board will not open.
+            # Exactly one, or nobody's. Two repositories can still be on one board: a pair linked
+            # before the owner was resolved, or two servers linking the same board at the same
+            # moment, since the taken-check in `assign` is an unlocked read. Choosing between them
+            # would be reading one server's board under the other server's member - the thing
+            # keying this on the board prevents. So neither is read until one lets go, and the
+            # poll says the board will not open.
             linked = mirroring[0] if len(mirroring) == 1 else None
             if linked is None or linked.project_linked_by is None:
                 return ""
@@ -202,10 +205,11 @@ class BoardCredentials:
 
         try:
             token = self._cipher.decrypt(held.secret.encode("ascii")).decode("utf-8")
-        except InvalidToken:
+        except (InvalidToken, UnicodeError):
             # Never the ciphertext itself, and never the key. A row this deployment cannot read is
-            # one written under a key it no longer has, which is a thing an operator fixes by
-            # asking the person to authorise again rather than by inspecting bytes.
+            # one written under a key it no longer has, or a corrupted column: a non-ASCII secret
+            # fails the encode, a plaintext that is not UTF-8 fails the decode. Either way an
+            # operator fixes it by asking the person to authorise again, not by inspecting bytes.
             logger.warning(
                 "the board authorisation discord:%s granted in guild %s cannot be read with the "
                 "current SHANNON_BOARD_CREDENTIAL_KEY, so it counts as absent; that person can "
@@ -238,8 +242,9 @@ def _cipher(keys: str) -> MultiFernet | None:
             usable.append(Fernet(key))
         except (ValueError, TypeError):
             # Said once, at startup, naming the setting rather than the key. A Fernet key is
-            # thirty-two url-safe base64 bytes, and the commonest way to get here is pasting one
-            # with the quotes still on it.
+            # thirty-two url-safe base64 bytes. A key pasted with its quotes still works, because
+            # the base64 decoding drops them. What lands here is a truncated, mistyped or
+            # wrong-length key.
             logger.error(
                 "a key in SHANNON_BOARD_CREDENTIAL_KEY is not a Fernet key, so it was ignored; "
                 'generate one with: python -c "from cryptography.fernet import Fernet; '

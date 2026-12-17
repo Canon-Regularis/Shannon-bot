@@ -17,12 +17,12 @@ from shannon.commands.conversations import (
 )
 from shannon.domain.errors import RepositoryMismatchError
 from shannon.github import people
+from shannon.services.locating import NotAnItemThreadError
 from shannon.services.transcripts.log import (
     AlreadyLoggingError,
     CannotLogError,
     NotLoggingError,
 )
-from shannon.services.workflow import NotAnItemThreadError
 from tests.fakes.discord_objects import FakeInteraction
 from tests.unit.commands.conftest import (
     FakeAccess,

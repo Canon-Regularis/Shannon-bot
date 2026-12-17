@@ -26,10 +26,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.db.models import BoardAuthorization, IdentityVerification, UserLink, VerifiedIdentity
+from shannon.db.stores.board_authorizations import BoardAuthorizationStore
 from shannon.db.stores.repositories import RepositoryStore
 from shannon.db.stores.user_links import LinkedAccount, UserLinkStore
 from shannon.domain.board import ChosenBoard
 from shannon.domain.enums import VerificationPurpose
+from shannon.github.transport import API_VERSION, DEFAULT_BASE_URL
 from shannon.services.board_credentials import BoardCredentials
 from shannon.services.linking import UserLinkingService
 from shannon.services.verification import (
@@ -43,7 +45,15 @@ from tests.fakes.board_links import NoBoardLinks
 from tests.fakes.tiers import FakeTiers
 from tests.support.credentials import BOARD_KEY, OTHER_BOARD_KEY
 from tests.support.db import register_repository
-from tests.support.round_trip import DISCORD_APP, discord_says, round_trip, state_of, to_github
+from tests.support.round_trip import (
+    DISCORD_APP,
+    browser_on,
+    discord_says,
+    followed_in,
+    round_trip,
+    state_of,
+    to_github,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -78,6 +88,8 @@ async def verifying(
     *,
     keys: str = BOARD_KEY,
     discord: OAuthClient = DISCORD_APP,
+    oauth_url: str = "https://github.com",
+    api_url: str = DEFAULT_BASE_URL,
 ) -> AsyncIterator[GitHubIdentityVerification]:
     """The real service over a real linking service, which is the point of this file.
 
@@ -96,9 +108,9 @@ async def verifying(
             # `test_one_click_board_linking.py`'s subject, with the real service behind it.
             board_links=NoBoardLinks(),
             tiers=FakeTiers(),
-            client_id="Iv23liAbC",
-            client_secret="shh",
-            oauth_url="https://github.com",
+            identity=OAuthClient(client_id="Iv23liAbC", client_secret="shh"),
+            oauth_url=oauth_url,
+            api_url=api_url,
             public_base_url="https://shannon.example.com",
             http=http,
             board=OAuthClient(
@@ -184,6 +196,88 @@ class TestFollowingALinkLinksYou:
         store = UserLinkStore(db_session)
         assert await store.account_for(guild_id=GUILD, discord_user_id=BOB) is not None
         assert await store.account_for(guild_id=GUILD, discord_user_id=ALICE) is None
+
+
+class TestAnEnterpriseSignIn:
+    """Issue #273. `SHANNON_GITHUB_OAUTH_URL` and `SHANNON_GITHUB_API_URL` are the Enterprise pair.
+    The token came from the Enterprise host, and who signed in was asked of github.com: a refusal
+    there, and a live credential handed to another host."""
+
+    async def test_who_signed_in_is_asked_of_the_configured_api(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], db_session: AsyncSession
+    ) -> None:
+        asked: list[httpx.Request] = []
+
+        def enterprise(request: httpx.Request) -> httpx.Response:
+            asked.append(request)
+            return github_says()(request)
+
+        async with verifying(
+            db_sessionmaker,
+            enterprise,
+            oauth_url="https://ghe.example.com",
+            api_url="https://ghe.example.com/api/v3/",
+        ) as verification:
+            await followed(verification, purpose=VerificationPurpose.LINK)
+
+        # Every request, so the token cannot leave the host it was issued on by any path.
+        assert [request.url.host for request in asked] == ["ghe.example.com", "ghe.example.com"]
+        whoami = asked[-1]
+        assert str(whoami.url) == "https://ghe.example.com/api/v3/user"
+        # The request rules every other GitHub call follows (#271).
+        assert whoami.headers["Authorization"] == "Bearer gho_abc"
+        assert whoami.headers["User-Agent"] == "shannon-bot"
+        assert whoami.headers["X-GitHub-Api-Version"] == API_VERSION
+        found = await UserLinkStore(db_session).account_for(guild_id=GUILD, discord_user_id=ALICE)
+        assert found == LinkedAccount(login="octocat", github_user_id=583231)
+
+
+def github_unreachable_at(path: str) -> Callable[[httpx.Request], httpx.Response]:
+    """GitHub as usual, except that the call to `path` never connects."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(path):
+            raise httpx.ConnectError("refused")
+        return github_says()(request)
+
+    return handler
+
+
+class TestWhenGitHubCannotBeReached:
+    """Issue #273. The link is spent by then, so the page has to say what to do next, as the
+    Discord leg's does, rather than be a server error. A board is the case that matters most:
+    after the exchange, GitHub holds a grant that nothing here kept."""
+
+    @pytest.mark.parametrize(
+        ("down", "said"),
+        [
+            ("/login/oauth/access_token", "GitHub would not complete the sign-in"),
+            ("/user", "GitHub would not say who signed in"),
+        ],
+        ids=["the-exchange", "who-signed-in"],
+    )
+    async def test_it_is_a_refusal_and_nothing_is_kept(
+        self,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        db_session: AsyncSession,
+        caplog: pytest.LogCaptureFixture,
+        down: str,
+        said: str,
+    ) -> None:
+        async with verifying(db_sessionmaker, github_unreachable_at(down)) as verification:
+            link = await verification.link_for(
+                guild_id=GUILD, discord_user_id=ALICE, purpose=VerificationPurpose.BOARD
+            )
+            with caplog.at_level("WARNING", logger="shannon.services.verification"):
+                async with browser_on(verification) as browser:
+                    page = await followed_in(browser, link, member=ALICE)
+
+        assert page.status_code == 400
+        assert said in page.text
+        assert "github could not be reached for a sign-in: ConnectError" in caplog.text
+        assert await db_session.scalar(select(VerifiedIdentity.github_login)) is None
+        assert await db_session.scalar(select(BoardAuthorization.secret)) is None
+        assert await db_session.scalar(select(IdentityVerification.consumed_at)) is not None
 
 
 class TestAProofBeatsAClaim:
@@ -519,8 +613,7 @@ class TestAuthorisingABoard:
                 BoardCredentials(db_sessionmaker, keys=BOARD_KEY),
                 board_links=NoBoardLinks(),
                 tiers=FakeTiers(),
-                client_id="Iv23liAbC",
-                client_secret="shh",
+                identity=OAuthClient(client_id="Iv23liAbC", client_secret="shh"),
                 oauth_url="https://github.com",
                 public_base_url="https://shannon.example.com",
                 http=http,
@@ -829,6 +922,26 @@ class TestWhoseAuthorisationABoardIsReadUnder:
         await self.linked(db_session, guild_id=1, number=6, owner="acme", linked_by=ALICE)
 
         assert await credentials.reading("acme", 6) == ""
+
+    async def test_a_linker_whose_row_is_damaged_reads_as_nothing(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], db_session: AsyncSession
+    ) -> None:
+        """A hand edit or another tool can put any text in the column. A raise here left the
+        poller's pass, so every board after this one went unread, every pass."""
+        credentials = BoardCredentials(db_sessionmaker, keys=BOARD_KEY)
+        await self.linked(db_session, guild_id=1, number=6, owner="acme", linked_by=ALICE)
+        await BoardAuthorizationStore(db_session).remember(
+            guild_id=1,
+            discord_user_id=ALICE,
+            github_login="octocat",
+            github_user_id=1,
+            secret="gAAAAébc",
+        )
+        await db_session.commit()
+
+        assert await credentials.reading("acme", 6) == ""
+        assert await credentials.granted_to(guild_id=1, discord_user_id=ALICE) is None
+        assert await credentials.moving(guild_id=1, discord_user_id=ALICE) == ""
 
 
 class TestWhoseAuthorisationMovesACard:

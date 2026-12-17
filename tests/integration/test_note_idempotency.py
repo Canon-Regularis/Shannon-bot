@@ -9,11 +9,14 @@ again, so a dropped connection at the wrong moment put the same comment in the t
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from shannon.db.models import MirroredNote, Repository, WebhookEvent
+from shannon.db.models import MirroredNote, Repository, TrackedItem, WebhookEvent
+from shannon.db.stores.mirrored_notes import MirroredNoteStore
 from shannon.discord_bot.errors import (
     DiscordGatewayError,
     DiscordPermissionError,
@@ -394,3 +397,48 @@ class TestBeingOutOfTheServerWhenANoteArrives:
             await container.worker.run_once()
 
             assert await status_of(container, "comment-1") == DeliveryStatus.FAILED
+
+
+class TestANoteThatLandedButWhoseIdWasNotKept:
+    """The post landed, then writing down which message it went out as failed.
+
+    Failing the delivery there skipped shutting the thread again, and the retry could not repair
+    it: its claim was spent, so it stopped at "already in its thread" and never shut it either.
+    A one-off write failure only. In a real outage the shut's own read of the row fails too.
+    """
+
+    async def test_the_thread_is_shut_again_and_the_delivery_finishes(
+        self,
+        registered: Repository,
+        db_engine: AsyncEngine,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        threads = FakeThreadGateway()
+        container = build_stack(
+            db_engine, threads=threads, github=FakeGitHubClient(pull_requests={PR_KEY: REVIEWED_PR})
+        )
+        client = build_http_client(container)
+
+        async with client:
+            await with_a_thread(client, container)
+            # The thread of a merged pull request, which this bot shut.
+            await db_session.execute(update(TrackedItem).values(discord_thread_locked=True))
+            await db_session.commit()
+            thread_id = await db_session.scalar(select(TrackedItem.discord_thread_id))
+
+            async def the_write_fails(*args: object, **kwargs: object) -> None:
+                raise RuntimeError("the connection went away")
+
+            monkeypatch.setattr(MirroredNoteStore, "remember_the_message", the_write_fails)
+            await post(client, "issue_comment", a_comment(), delivery="comment-1")
+            with caplog.at_level(logging.WARNING, logger="shannon.services.notes"):
+                await container.worker.run_once()
+
+            assert await status_of(container, "comment-1") == DeliveryStatus.PROCESSED
+            assert len(comment_posts(threads)) == 1
+            assert threads.shut_calls[-1:] == [(thread_id, True)], "the woken thread stayed open"
+            held = await db_session.scalar(select(func.count()).select_from(MirroredNote))
+            assert held == 1, "the claim of a note that is in the thread was given back"
+            assert "an edit to it cannot be shown" in caplog.text, "the lost id went unsaid"

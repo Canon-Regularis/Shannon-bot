@@ -15,22 +15,21 @@ from typing import Protocol
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.discord_bot.panels import Panel
-from shannon.discord_bot.threads import PostsToThread
 from shannon.domain.enums import ObjectType
 from shannon.domain.json import JsonObject
 from shannon.domain.models import (
     Actor,
     CheckReport,
     CheckRun,
-    CommitRef,
     PullRequestSnapshot,
 )
 from shannon.domain.tracking import TrackedEvent
+from shannon.github.client import ReadsWhoWroteIt
 from shannon.github.webhooks.checks import CheckSuiteEvent
 from shannon.github.webhooks.events import EventHandler, WebhookOutcome
 from shannon.services.audience import everyone_who_worked_on_it, reachable
 from shannon.services.locating import ItemInThread, in_its_thread
-from shannon.services.sync.announcements import ClaimedLine
+from shannon.services.sync.announcements import ClaimedLine, PostsAndKnowsItsServers
 from shannon.services.sync.shutting import KeepsThreadsShut
 
 logger = logging.getLogger(__name__)
@@ -40,11 +39,11 @@ logger = logging.getLogger(__name__)
 FINISHED = "completed"
 
 
-class ReadsChecksAndItems(Protocol):
+class ReadsChecksAndItems(ReadsWhoWroteIt, Protocol):
     """The three reads a check result needs, and nothing that could write anything.
 
-    The third is the commits, and it sits here rather than behind a protocol of its own because
-    one object answers all three: a second handle on it would buy a name and nothing else.
+    One protocol rather than three handles, because one object answers all of them; the commits
+    are the shared `ReadsWhoWroteIt` role.
     """
 
     async def get_pull_request(self, owner: str, name: str, number: int) -> PullRequestSnapshot: ...
@@ -52,10 +51,6 @@ class ReadsChecksAndItems(Protocol):
     async def list_check_runs(
         self, owner: str, name: str, sha: str
     ) -> Sequence[CheckRun] | None: ...
-
-    async def list_pull_request_commits(
-        self, owner: str, name: str, number: int
-    ) -> Sequence[CommitRef] | None: ...
 
 
 class Renders(Protocol):
@@ -91,7 +86,7 @@ class CheckSuiteAnnouncer:
     def __init__(
         self,
         sessionmaker: async_sessionmaker[AsyncSession],
-        threads: PostsToThread,
+        threads: PostsAndKnowsItsServers,
         github: ReadsChecksAndItems,
         *,
         render: Renders,
@@ -139,6 +134,14 @@ class CheckSuiteAnnouncer:
             )
             return False
 
+        # The report before the pull request. GitHub Actions makes one suite per workflow, so most
+        # suites on a commit finish beside siblings still running, and the report alone refuses
+        # those. Reading the pull request first would pay for a call those never use. The price is
+        # that a finished suite the branch has moved off pays for the listing too, which is rarer.
+        report = await self._report(event, owner, name)
+        if report is None:
+            return False
+
         item = await self._github.get_pull_request(owner, name, number)
         if item.head_sha != event.head_sha:
             # Superseded. `cancel-in-progress` stops the previous run on a new push and it
@@ -161,18 +164,14 @@ class CheckSuiteAnnouncer:
             )
             return False
 
-        report = await self._report(event, owner, name)
-        if report is None:
-            return False
-
         return await self._say(event, item, report, found, number)
 
     async def _audience_for(self, item: PullRequestSnapshot, number: int) -> tuple[Actor, ...]:
         """Everybody this result is news to, and the one read that finds them.
 
-        Asked AFTER the report, not before. A repository running two checks apps gets a suite from
-        each, and most of those are refused for a run still pending, so the commonest delivery on
-        this path must not pay for a third GitHub call - nor be able to fail on one.
+        Asked AFTER the report, not before. A repository running several workflows gets a suite
+        from each, and most of those are refused for a run still pending, so the commonest delivery
+        on this path pays one GitHub call, the check runs, and cannot fail on any other.
 
         A draft rings nobody, and the reason has changed. It used to be that reviewers had not
         been asked to look yet; reviewers are no longer rung by CI at all, so that argument is
@@ -211,13 +210,18 @@ class CheckSuiteAnnouncer:
         """
         runs = await self._github.list_check_runs(owner, name, event.head_sha)
         if not runs:
-            logger.info("GitHub listed no checks on %s, so nothing is said", event.head_sha)
+            logger.info(
+                "GitHub listed no checks on %s at %s, so nothing is said",
+                event.repository.full_name,
+                event.head_sha,
+            )
             return None
 
         pending = [run.name for run in runs if run.status != FINISHED]
         if pending:
             logger.info(
-                "%s still has %s running, so its checks are not announced yet",
+                "%s at %s still has %s running, so its checks are not announced yet",
+                event.repository.full_name,
                 event.head_sha,
                 ", ".join(sorted(pending)),
             )
@@ -226,7 +230,11 @@ class CheckSuiteAnnouncer:
         report = CheckReport(sha=event.head_sha, runs=tuple(runs))
         if not report.worth_saying:
             # Nothing ran: a path filter skipped every job, and narrating that is noise.
-            logger.info("nothing ran on %s, so nothing is said about it", event.head_sha)
+            logger.info(
+                "nothing ran on %s at %s, so nothing is said about it",
+                event.repository.full_name,
+                event.head_sha,
+            )
             return None
         return report
 
@@ -258,6 +266,7 @@ class CheckSuiteAnnouncer:
                 roles=audience.roles,
             ),
             notify=audience.notify,
+            guild_id=found.guild_id,
         )
         logger.info(
             "checks on %s#%s: %s of %s passed",

@@ -29,12 +29,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.discord_bot.panels import Panel
-from shannon.discord_bot.threads import PostsToThread
 from shannon.domain.models import Actor, PullRequestSnapshot
 from shannon.domain.tracking import TrackedEvent
 from shannon.github import mapping
 from shannon.services.audience import reachable
-from shannon.services.sync.announcements import Arrival, ClaimedLine
+from shannon.services.sync.announcements import Arrival, ClaimedLine, PostsAndKnowsItsServers
 from shannon.services.sync.shutting import KeepsThreadsShut
 from shannon.services.sync.staleness import is_superseded
 
@@ -85,7 +84,7 @@ class DraftSwitchLine:
     def __init__(
         self,
         sessionmaker: async_sessionmaker[AsyncSession],
-        threads: PostsToThread,
+        threads: PostsAndKnowsItsServers,
         *,
         half: Half,
         render: Renderer,
@@ -159,9 +158,10 @@ class DraftSwitchLine:
                 teams=teams if self._half.rings_roles else (),
             )
 
-        await self._line.say_once(
+        posted = await self._line.say_once(
             tracked_item_id=arrival.tracked_item_id,
             thread_id=arrival.thread_id,
+            guild_id=arrival.guild_id,
             # Keyed on the delivery, like every other announcer, and on the half as well so the
             # two cannot claim each other's. A pull request pushed back into draft and marked
             # ready again is three deliveries and says three things, which is right: the ask was
@@ -176,14 +176,16 @@ class DraftSwitchLine:
             ),
             notify=audience.notify,
         )
-        logger.info(
-            "%s#%s: %s, telling %s and %s",
-            snapshot.repository.full_name,
-            snapshot.number,
-            self._half.action,
-            [person.login for person in people],
-            [team.login for team in teams],
-        )
+        # A retried delivery finds the claim taken and posts nothing, so it told nobody.
+        if posted:
+            logger.info(
+                "%s#%s: %s, telling %s and %s",
+                snapshot.repository.full_name,
+                snapshot.number,
+                self._half.action,
+                [person.login for person in people],
+                [team.login for team in teams],
+            )
 
 
 def _thrown(arrival: Arrival, half: Half) -> PullRequestSnapshot | None:

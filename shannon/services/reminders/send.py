@@ -26,9 +26,8 @@ was not.
 
 from __future__ import annotations
 
-import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
@@ -38,6 +37,7 @@ from shannon.db.stores.reminders import DueReminder, ReminderStore
 from shannon.discord_bot.formatting import format_reminder
 from shannon.discord_bot.threads import PostsInChannels
 from shannon.domain.errors import PermanentError, ShannonError
+from shannon.services.stopping import Readiness, ReadyCheck, StopSignal
 
 logger = logging.getLogger(__name__)
 
@@ -53,9 +53,6 @@ MOST_ATTEMPTS = 24
 
 # How late a reminder has to be before it says so. They are set to the minute.
 LATE_AFTER = timedelta(minutes=1)
-
-# What the lifespan hands over to wait for Discord, in the worker's shape.
-ReadyCheck = Callable[[], Awaitable[None]]
 
 
 class ShutsWhereItPosted(Protocol):
@@ -81,12 +78,10 @@ class ReminderSender:
         self._shut_again = shut_again
         self._tick = tick
         self._now = now
-        self._stopping = False
-        self._stopped = asyncio.Event()
+        self._stop = StopSignal()
 
     def stop(self) -> None:
-        self._stopping = True
-        self._stopped.set()
+        self._stop.stop()
 
     async def run_forever(self, wait_for_ready: ReadyCheck) -> None:
         """Send reminders until stopped, once Discord is there to send them to.
@@ -95,15 +90,19 @@ class ReminderSender:
         every reminder with it until a restart, and nothing else would say so. Cancellation is not
         an `Exception` and goes straight through, which is how a shutdown that ran out of grace
         ends this.
+
+        The wait for Discord has no deadline, unlike the worker's: nothing can be posted while the
+        gateway is down, so going ahead without it would only spend every overdue reminder's
+        attempts on refusals.
         """
-        if not await self._connected_or_stopped(wait_for_ready):
+        if await self._stop.until_ready(wait_for_ready) is Readiness.STOPPED:
             return
-        while not self._stopping:
+        while not self._stop.requested:
             try:
                 await self.send_due()
             except Exception:
                 logger.exception("could not send reminders, carrying on")
-            await self._wait()
+            await self._stop.sleep(self._tick.total_seconds())
 
     async def send_due(self) -> int:
         """Send everything that has fallen due, answering how many were settled.
@@ -112,7 +111,7 @@ class ReminderSender:
         no row is held locked while Discord is asked anything.
         """
         settled = 0
-        while not self._stopping:
+        while not self._stop.requested:
             now = self._now()
             async with self._sessionmaker() as session, session.begin():
                 due = await ReminderStore(session).claim_next(
@@ -190,31 +189,3 @@ class ReminderSender:
     async def _finish(self, reminder_id: int) -> None:
         async with self._sessionmaker() as session, session.begin():
             await ReminderStore(session).finish(reminder_id)
-
-    async def _connected_or_stopped(self, wait_for_ready: ReadyCheck) -> bool:
-        """Wait for Discord, and give up the moment a stop is asked for instead.
-
-        No deadline, unlike the worker's: nothing can be posted while the gateway is down, so going
-        ahead without it would only spend every overdue reminder's attempts on refusals. An error
-        from the wait is raised, since a bot that stopped before it connected is a failure.
-        """
-        ready = asyncio.ensure_future(wait_for_ready())
-        stopped = asyncio.ensure_future(self._stopped.wait())
-        try:
-            await asyncio.wait({ready, stopped}, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            stopped.cancel()
-            if not ready.done():
-                ready.cancel()
-
-        # Checked before the flag, so a gateway that failed is reported rather than read as an
-        # ordinary stop when both finish together.
-        if ready.done() and not ready.cancelled() and (failed := ready.exception()) is not None:
-            raise failed
-        return not self._stopping
-
-    async def _wait(self) -> None:
-        try:
-            await asyncio.wait_for(self._stopped.wait(), timeout=self._tick.total_seconds())
-        except TimeoutError:
-            return

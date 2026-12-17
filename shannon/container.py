@@ -104,13 +104,14 @@ from shannon.services.sync.commit_lines import CommitLine
 from shannon.services.sync.draft_cards import ReadsBoards
 from shannon.services.sync.draft_lines import DRAFTED, READY, DraftSwitchLine
 from shannon.services.sync.items import (
+    ItemKind,
     ItemSyncService,
     Notifier,
     build_item_handler,
     build_item_sync,
 )
 from shannon.services.sync.label_lines import LabelLine
-from shannon.services.sync.manual import build_issue_sync, build_pull_request_sync
+from shannon.services.sync.manual import build_issue_link_sync, build_pull_request_link_sync
 from shannon.services.sync.notifications import ActorNotifier
 from shannon.services.sync.policies import (
     IssuePolicy,
@@ -120,7 +121,7 @@ from shannon.services.sync.policies import (
 )
 from shannon.services.sync.refresh import RepositoryRefresh
 from shannon.services.sync.regenerate import ItemRegeneration
-from shannon.services.sync.relocation import Mirror, ThreadRelocation
+from shannon.services.sync.relocation import ThreadRelocation
 from shannon.services.sync.shutting import KeepsThreadsShut
 from shannon.services.sync.state_lines import StateLine
 from shannon.services.tier_grants import GitHubTierGrants
@@ -136,7 +137,7 @@ from shannon.services.verification import (
     GitHubIdentityVerification,
     OAuthClient,
 )
-from shannon.services.workflow import ItemKind, ItemWorkflow, build_item_workflow
+from shannon.services.workflow import ItemWorkflow, build_item_workflow
 
 logger = logging.getLogger(__name__)
 
@@ -225,6 +226,10 @@ class Container:
 
         Silent about a thread that is not one of ours, which is most of the ones Discord reports.
         """
+        # Whatever was being published out of it stops, issue #103. Before the item lookup: a
+        # conversation keeps the thread it started in after its item moves on, so no item may
+        # point at this thread any more.
+        await self.conversations.forget_threads([thread_id])
         async with self.sessionmaker() as session, session.begin():
             item = await TrackedItemStore(session).get_by_thread(thread_id)
             if item is None:
@@ -234,8 +239,6 @@ class Container:
         logger.info(
             "thread %s was deleted, so tracked item %s lets go of it", thread_id, tracked_item_id
         )
-        # And whatever was being published out of it stops. Issue #103.
-        await self.conversations.forget_threads([thread_id])
 
     async def aclose(self) -> None:
         """Close what was opened.
@@ -304,10 +307,10 @@ class _EveryAnnouncer:
 
     The same shape `_notifying` above gives the notifiers, and for the same reason: which lines a
     thread gets is a wiring decision, and the handler that runs them should not grow a parameter
-    for each. A third is a longer tuple here and no edit to `items.py`.
+    for each. Another line is a longer tuple here and no edit to `items.py`.
 
-    Order is not a behaviour. `labeled`/`unlabeled` and `closed`/`reopened` are disjoint, so at
-    most one of these ever has anything to say about a given delivery.
+    Order is not a behaviour today. Each line answers its own actions, which no other line
+    answers, so at most one of these has anything to say about a given delivery.
     """
 
     announcers: tuple[AnnouncesInThread, ...]
@@ -703,18 +706,18 @@ def _relocation(
     return ThreadRelocation(
         sessionmaker,
         threads,
-        mirrors={
+        kinds={
             # Built with mentions, and it still pings nobody. Every thread this opens replaces
             # one, and a replacement gets the block with the people named in plain text; the
             # threads it only rewrites are edits, which notify nobody either way. Turning them
             # off here as well would give one outcome two owners, and a later edit could undo
             # the one that matters while the tests went on passing on the other.
-            ObjectType.PR: Mirror(
-                service=build_item_sync(sessionmaker, threads, PullRequestPolicy(), relocates=True),
+            ObjectType.PR: ItemKind(
+                sync=build_item_sync(sessionmaker, threads, PullRequestPolicy(), relocates=True),
                 fetch=github.get_pull_request,
             ),
-            ObjectType.ISSUE: Mirror(
-                service=build_item_sync(sessionmaker, threads, IssuePolicy(), relocates=True),
+            ObjectType.ISSUE: ItemKind(
+                sync=build_item_sync(sessionmaker, threads, IssuePolicy(), relocates=True),
                 fetch=github.get_issue,
             ),
         },
@@ -793,8 +796,8 @@ def _commands(
         # of them - withdrawing your own authorisation takes no tier - so it keeps its `gate`, and
         # `/linked` and `/mentions` below are the only commands with none.
         build_board_command(boards, verification, board_credentials, gate),
-        build_pr_command(build_pull_request_sync(sessionmaker, github, pr_sync), gate),
-        build_issue_command(build_issue_sync(sessionmaker, github, issue_sync), gate),
+        build_pr_command(build_pull_request_link_sync(sessionmaker, github, pr_sync), gate),
+        build_issue_command(build_issue_link_sync(sessionmaker, github, issue_sync), gate),
         build_refresh_command(refresh, gate),
         build_regenerate_command(regenerate, gate),
         # Which kinds of line the thread it is run in gets. Issue #163.
@@ -990,11 +993,16 @@ def build_container(
         board_credentials,
         board_links=board_linking,
         tiers=MemberTiers(threads, gate),
-        client_id=settings.github_app_client_id,
-        client_secret=settings.github_app_client_secret.get_secret_value(),
+        # The GitHub App, for `/link`, `/register` and `/unregister`. It asks GitHub for no scope,
+        # so `scope` keeps its empty default.
+        identity=OAuthClient(
+            client_id=settings.github_app_client_id,
+            client_secret=settings.github_app_client_secret.get_secret_value(),
+        ),
         oauth_url=settings.github_oauth_url,
         public_base_url=settings.public_base_url,
         http=app_http,
+        api_url=settings.github_api_url,
         # The second GitHub application, and the only one of the two that asks GitHub for a scope
         # (the Discord application below asks Discord for `identify`). A deployment that has
         # registered no OAuth App gets `NO_APPLICATION` here, which makes `can_authorise_a_board`

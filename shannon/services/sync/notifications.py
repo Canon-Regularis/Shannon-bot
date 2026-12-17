@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Protocol
@@ -134,9 +133,8 @@ class ActorNotifier:
         except BaseException:
             # Nothing was said, so the ping is owed again. BaseException because the worker
             # cancels a delivery on its deadline and discord.py sleeps through rate limits rather
-            # than failing, so cancellation often lands here; shielded so the hand-back survives.
-            with contextlib.suppress(Exception):
-                await asyncio.shield(self._release(tracked_item_id, claimed))
+            # than failing, so cancellation often lands here.
+            await self._hand_back(tracked_item_id, claimed, logins)
             raise
 
         logger.info("pinged %s %s on tracked item %s", self._role, logins, tracked_item_id)
@@ -163,6 +161,31 @@ class ActorNotifier:
         # The accounts go back to the caller too: the hand-back has to find these rows again
         # after a gap long enough for a rename to land in.
         return claimed, mentions, notify
+
+    async def _hand_back(
+        self, tracked_item_id: int, claimed: Mapping[str, int | None], logins: tuple[str, ...]
+    ) -> None:
+        """Give the claim back, shielded, and say so loudly if even that cannot be done.
+
+        Shielded because the usual reason for being here is the delivery's deadline expiring, and
+        an unshielded release would be cancelled at its first await. The failure that brought us
+        here is the one worth raising, so this one is swallowed.
+        """
+        try:
+            await asyncio.shield(self._release(tracked_item_id, claimed))
+        except Exception:
+            # The retry finds them stamped and claims nothing, so nothing else will ever ring them.
+            logger.error(
+                "could not give back the %s ping for %s on tracked item %s, so they are recorded "
+                "as told and never will be; clear notified_at on those item_assignments rows to "
+                "have it said",
+                self._role,
+                logins,
+                tracked_item_id,
+                # The post's error is the one raised, so this is the only place the release's
+                # own error is ever seen.
+                exc_info=True,
+            )
 
     async def _release(self, tracked_item_id: int, claimed: Mapping[str, int | None]) -> None:
         async with self._sessionmaker() as session, session.begin():

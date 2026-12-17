@@ -47,8 +47,7 @@ from shannon.services.sync.draft_cards import (
     once_each,
     snapshot_of,
 )
-from shannon.services.sync.items import SyncOutcome, SyncResult, SyncsItems
-from shannon.services.sync.manual import SyncFailedError
+from shannon.services.sync.items import SyncFailedError, SyncOutcome, SyncResult, SyncsItems
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +74,21 @@ class RefreshScope(StrEnum):
     PULL_REQUESTS = "pull_requests"
     ISSUES = "issues"
     TICKETS = "tickets"
+
+
+# The kinds each scope covers, in the order they are listed. Pull requests first, so a capped run
+# spends it on reviews, not the issue backlog. Tickets last, for that reason and one more: the
+# board is the slowest of the three reads, and the listing phase finishes before anything is
+# mirrored.
+#
+# A table with no default, not a chain of ifs: a new `RefreshScope` member with no row is a
+# KeyError, not a scope that quietly covers every kind. A test holds the table whole.
+_SCOPE_KINDS: dict[RefreshScope, tuple[ObjectType, ...]] = {
+    RefreshScope.EVERYTHING: (ObjectType.PR, ObjectType.ISSUE, ObjectType.TICKET),
+    RefreshScope.PULL_REQUESTS: (ObjectType.PR,),
+    RefreshScope.ISSUES: (ObjectType.ISSUE,),
+    RefreshScope.TICKETS: (ObjectType.TICKET,),
+}
 
 
 class MissedTickets(StrEnum):
@@ -229,7 +243,7 @@ class RepositoryRefresh:
         already = 0
         left_to_the_board = 0
         missed: MissedTickets | None = None
-        for object_type in _kinds(scope):
+        for object_type in _SCOPE_KINDS[scope]:
             if object_type is ObjectType.TICKET:
                 found, missed = await self._drafts(registered)
                 if missed is not None and scope is RefreshScope.TICKETS:
@@ -459,21 +473,12 @@ class RepositoryRefresh:
         try:
             result = await self._syncs[snapshot.object_type].sync(snapshot)
         except ShannonError as refusal:
-            logger.warning(
-                "could not %s %s#%s on a refresh: %s",
-                verb,
-                snapshot.repository.full_name,
-                snapshot.number,
-                refusal,
-            )
+            logger.warning("could not %s %s on a refresh: %s", verb, _named(snapshot), refusal)
             return None
         except Exception:
             # Letting an unexpected failure out would strand the command with no reply.
             logger.exception(
-                "an unexpected failure trying to %s %s#%s on a refresh",
-                verb,
-                snapshot.repository.full_name,
-                snapshot.number,
+                "an unexpected failure trying to %s %s on a refresh", verb, _named(snapshot)
             )
             return None
         if result.outcome is SyncOutcome.NOT_TRACKED:
@@ -514,21 +519,16 @@ class RepositoryRefresh:
         )
 
 
-def _kinds(scope: RefreshScope) -> tuple[ObjectType, ...]:
-    """Pull requests first, so a capped run spends it on reviews, not the issue backlog.
+def _named(snapshot: TrackedSnapshot) -> str:
+    """How a log line names the item, so an operator can find it.
 
-    Tickets last, for that reason and one more: the board is the slowest of the three reads, and
-    the listing phase finishes before anything is mirrored.
-
-    Every scope is matched BY NAME, including EVERYTHING. It used to be the fall-through, which
-    meant a member added to `RefreshScope` without a branch here was silently treated as
-    everything - no exception, nothing red, and a scope that quietly did four kinds. The arms are
-    exhaustive now and the table is derived in a test, so a fifth member fails loudly.
+    A card has no number of its own and carries its board's, so `repo#number` would name every
+    card on the board the same way, and an unrelated issue besides. The title is what the poller
+    names a card by too, quoted the way its `%r` quotes it. Only a log line reads this, so
+    Python's quoting is right here, where a reply would use a code span.
     """
-    if scope is RefreshScope.PULL_REQUESTS:
-        return (ObjectType.PR,)
-    if scope is RefreshScope.ISSUES:
-        return (ObjectType.ISSUE,)
-    if scope is RefreshScope.TICKETS:
-        return (ObjectType.TICKET,)
-    return (ObjectType.PR, ObjectType.ISSUE, ObjectType.TICKET)
+    full_name = snapshot.repository.full_name
+    if snapshot.object_type is ObjectType.TICKET:
+        title = repr(snapshot.title)
+        return f"the card {title} on board {snapshot.number} of {full_name}"
+    return f"{full_name}#{snapshot.number}"

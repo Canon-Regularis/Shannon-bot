@@ -11,7 +11,6 @@ from shannon.db.stores.repositories import RepositoryStore
 from shannon.domain.errors import (
     NotRegisteredError,
     RepositoryMismatchError,
-    ShannonError,
     UnparseableLinkError,
 )
 from shannon.domain.models import Fetcher, RepositoryRef
@@ -19,7 +18,7 @@ from shannon.domain.text import code_span
 from shannon.github.client import GitHubClient, LooksUpRepository
 from shannon.github.errors import GitHubNotFoundError
 from shannon.github.urls import parse_issue_url, parse_pull_request_url
-from shannon.services.sync.items import SyncOutcome, SyncsItems
+from shannon.services.sync.items import SyncFailedError, SyncOutcome, SyncsItems
 
 logger = logging.getLogger(__name__)
 
@@ -32,10 +31,6 @@ class ManualSyncOutcome:
     created: bool
     number: int
     full_name: str
-
-
-class SyncFailedError(ShannonError):
-    """The item was fetched but Discord could not be brought in line with it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,7 +71,7 @@ class ManualSync:
 
     async def _confirm_same_repository(
         self, registered: _Registered, ref: RepositoryRef, *, guild_id: int
-    ) -> str:
+    ) -> None:
         """Settle a link that names a different repository against the id rather than the name.
 
         GitHub keeps a repository's numeric id across a rename, and the stored name only catches
@@ -105,7 +100,6 @@ class ManualSync:
                     private=named.private,
                     owner_id=named.owner_id,
                 )
-        return named.full_name
 
     async def sync_link(self, *, guild_id: int, link: str) -> ManualSyncOutcome:
         """Fetch an item by link and mirror it into this guild's Discord channel.
@@ -114,6 +108,12 @@ class ManualSync:
         raised here.
         """
         ref = self._parse_link(link)
+
+        if ref.number is None:
+            # The link parsers guarantee a number, so this is a contract breach rather than
+            # user error. Not an assert: those vanish under `python -O`. Checked before any read:
+            # the rename check below asks GitHub and writes the new name.
+            raise UnparseableLinkError(f"{code_span(link)} has no {self._noun} number.")
 
         # Plain values out of the session, not the row itself: reading an ORM attribute after
         # its session has closed raises DetachedInstanceError.
@@ -124,14 +124,8 @@ class ManualSync:
         if registered is None:
             raise NotRegisteredError("This server has no repository yet. Run /register first.")
 
-        full_name = registered.full_name
-        if full_name.lower() != ref.full_name.lower():
-            full_name = await self._confirm_same_repository(registered, ref, guild_id=guild_id)
-
-        if ref.number is None:
-            # The link parsers guarantee a number, so this is a contract breach rather than
-            # user error. Not an assert: those vanish under `python -O`.
-            raise UnparseableLinkError(f"{code_span(link)} has no {self._noun} number.")
+        if registered.full_name.lower() != ref.full_name.lower():
+            await self._confirm_same_repository(registered, ref, guild_id=guild_id)
 
         snapshot = await self._fetch(ref.owner, ref.name, ref.number)
 
@@ -160,11 +154,13 @@ class ManualSync:
             thread_id=result.thread_id,
             created=result.created,
             number=snapshot.number,
-            full_name=full_name,
+            # Off the snapshot rather than the row: the sync has just followed any rename, so the
+            # stored name may be the old one.
+            full_name=snapshot.repository.full_name,
         )
 
 
-def build_pull_request_sync(
+def build_pull_request_link_sync(
     sessionmaker: async_sessionmaker[AsyncSession], github: GitHubClient, sync: SyncsItems
 ) -> ManualSync:
     return ManualSync(
@@ -177,7 +173,7 @@ def build_pull_request_sync(
     )
 
 
-def build_issue_sync(
+def build_issue_link_sync(
     sessionmaker: async_sessionmaker[AsyncSession], github: GitHubClient, sync: SyncsItems
 ) -> ManualSync:
     return ManualSync(

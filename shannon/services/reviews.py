@@ -11,7 +11,6 @@ from shannon.db.stores.repositories import RepositoryStore
 from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.rich_text import as_note_text
-from shannon.discord_bot.threads import PostsToThread
 from shannon.domain.enums import ActorRole, ObjectType
 from shannon.domain.models import (
     Actor,
@@ -23,7 +22,7 @@ from shannon.domain.models import (
 from shannon.domain.tracking import TrackedEvent
 from shannon.services.audience import author_and_assignees, reachable
 from shannon.services.locating import in_its_thread
-from shannon.services.sync.announcements import Arrival, ClaimedLine
+from shannon.services.sync.announcements import Arrival, ClaimedLine, PostsAndKnowsItsServers
 from shannon.services.sync.shutting import KeepsThreadsShut
 
 logger = logging.getLogger(__name__)
@@ -185,11 +184,12 @@ class EveryoneApprovedLine:
     Run after the review is mirrored rather than before, so the round-up sits under the approval
     it counts rather than above a message nobody has seen yet.
 
-    Not an announcer and not a notifier. `Arrival` wants a `TrackedSnapshot` and a review is not
-    one; `item_assignments.notified_at` answers once for the life of a row, and a reviewer asked
-    while the pull request was a draft has already spent theirs. The claim in `mirrored_notes` is
-    what makes this say a thing once, the same bargain the CI announcer and the draft switch both
-    struck for the same reason.
+    An announcer on the item route only, where `say` answers `review_request_removed`. On the
+    review route it cannot be one: `Arrival` wants a `TrackedSnapshot` and a review is not one.
+    Never a notifier: `item_assignments.notified_at` answers once for the life of a row, and a
+    reviewer asked while the pull request was a draft has already spent theirs. The claim in
+    `mirrored_notes` is what makes this say a thing once, the same bargain the CI announcer and
+    the draft switch both struck for the same reason.
 
     No staleness guard, deliberately, and the absence is the design. The draft switch needs one
     because it renders from the delivery's own snapshot; everything here is read from GitHub at
@@ -200,7 +200,7 @@ class EveryoneApprovedLine:
     def __init__(
         self,
         sessionmaker: async_sessionmaker[AsyncSession],
-        threads: PostsToThread,
+        threads: PostsAndKnowsItsServers,
         *,
         github: ReadsAPullRequestAndItsReviews,
         render: RendersApproval,
@@ -224,10 +224,8 @@ class EveryoneApprovedLine:
         # The gate, and the cheapest refusal there is. Most reviews on a busy repository are
         # comments, and this is what keeps the two GitHub calls below off all of them.
         #
-        # Load-bearing rather than an optimisation. Without it, a bare comment on a pull request
-        # nobody was asked to review reaches the test below with nothing to test, and every
-        # verdict in an empty mapping is an approval — so the bot would announce agreement on a
-        # pull request nobody had approved.
+        # An optimisation, not the safety net. A pull request nobody has approved is refused in
+        # `_round_up` anyway, because an empty reduction says nothing.
         if snapshot.verdict != "approved":
             return
 
@@ -333,4 +331,5 @@ class EveryoneApprovedLine:
                 roles=audience.roles,
             ),
             notify=audience.notify,
+            guild_id=found.guild_id,
         )

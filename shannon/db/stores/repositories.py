@@ -68,9 +68,11 @@ class RepositoryStore:
         the comparison-as-stored was avoiding. Lowercased on both sides, because GitHub's logins
         are case-insensitive and the person typing one is not careful about it.
 
-        Every match rather than the first. A pair linked before this check existed can still be
-        sitting in the table, and handing back whichever row the database returned first would
-        make that decision for the caller - which, for a credential, is the decision that matters.
+        Every match rather than the first. A pair can still be sitting in the table: one linked
+        before this check existed, or two servers that linked the same board at the same moment,
+        since this is a plain read with no lock behind it. Handing back whichever row the database
+        returned first would make that decision for the caller - which, for a credential, is the
+        decision that matters.
         """
         own_owner = func.split_part(Repository.repo_name, "/", 1)
         effective = func.lower(func.coalesce(Repository.project_owner, own_owner))

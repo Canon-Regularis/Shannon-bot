@@ -17,14 +17,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.db.models import Repository, TrackedItem
 from shannon.db.stores.tracked_items import TrackedItemStore
-from shannon.domain.enums import Priority, Status
+from shannon.domain.enums import Priority, Status, spoken
 from shannon.domain.models import TrackedSnapshot
 from shannon.github.errors import GitHubNotFoundError, GitHubUnavailableError
 from shannon.github.projects import BoardColumn
+from shannon.services.locating import FoundItem
 from shannon.services.sync.items import ItemSyncService
 from shannon.services.sync.one_at_a_time import ItemLock
 from shannon.services.workflow import (
-    FoundItem,
     ItemMovedError,
     ItemWorkflow,
     WorkflowRefusedError,
@@ -382,8 +382,14 @@ class TestAColumnWithNoStatus:
 
         monkeypatch.setattr(workflow, "_fetch", finished_meanwhile)
 
-        with pytest.raises(ItemMovedError, match="somebody finished it"):
+        with pytest.raises(ItemMovedError) as refusal:
             await workflow.set_status(thread_id=thread_id, status=None, column="Ready To Merge")
+
+        assert refusal.value.message == (
+            f"{payloads.OWNER}/{payloads.REPO}#7 is {spoken(Status.DONE)} now: somebody finished "
+            f"it while this was running, so it was left {spoken(Status.DONE)}. Move it to a "
+            "status first if you still want it in that column."
+        )
 
         assert (await stored(db_session)).status is Status.DONE
 
@@ -604,6 +610,21 @@ class TestTheRenameInPlace:
         await workflow.set_priority(thread_id=thread_id, priority=Priority.LOW)
 
         assert github.labels[PR_KEY] == ["backend", "priority: Low"]
+
+    async def test_the_new_name_the_item_already_carries_stays_on(
+        self, workflow: ItemWorkflow, thread_id: int, github: FakeGitHubClient
+    ) -> None:
+        """A repository can keep `HIGH` beside `priority: High`, since GitHub will not rename onto
+        a name that exists, and an item can carry both. Only the old one comes off."""
+        await github.add_label(payloads.OWNER, payloads.REPO, 7, "HIGH")
+        await github.add_label(payloads.OWNER, payloads.REPO, 7, "priority: High")
+        before = len(github.label_calls)
+
+        outcome = await workflow.set_priority(thread_id=thread_id, priority=Priority.HIGH)
+
+        assert outcome.changed is True
+        assert github.label_calls[before:] == [("remove", PR_KEY, "HIGH")]
+        assert github.labels[PR_KEY] == ["backend", "priority: High"]
 
     async def test_a_repeated_priority_converges_and_writes_nothing(
         self, workflow: ItemWorkflow, thread_id: int, github: FakeGitHubClient

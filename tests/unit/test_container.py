@@ -348,6 +348,38 @@ class TestSayingWhenDiscordSignInIsMissing:
         assert self.SECRET not in caplog.text
 
 
+class TestAnEnterpriseDeployment:
+    """Issue #273. Who signed in was asked of github.com whatever `SHANNON_GITHUB_API_URL` said,
+    so an Enterprise deployment sent each new user token to another host and was refused there."""
+
+    async def test_who_signed_in_is_asked_of_its_own_api(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        asked: list[httpx.Request] = []
+
+        def enterprise(request: httpx.Request) -> httpx.Response:
+            asked.append(request)
+            return httpx.Response(200, json={"login": "octocat", "id": 583231})
+
+        real = httpx.AsyncClient
+
+        # The wiring builds its own client, so the stand-in goes in where it is built.
+        def answered_here(**options: Any) -> httpx.AsyncClient:
+            return real(transport=httpx.MockTransport(enterprise), **options)
+
+        monkeypatch.setattr(httpx, "AsyncClient", answered_here)
+        container = container_with(
+            DisposableEngine(),
+            FakeGitHubClient(),
+            Settings(github_webhook_secret="x", github_api_url="https://ghe.example.com/api/v3"),
+        )
+        assert container.verification is not None
+
+        assert await container.verification._whoami("ghu_abc") == ("octocat", 583231)
+        assert [str(request.url) for request in asked] == ["https://ghe.example.com/api/v3/user"]
+        await container.aclose()
+
+
 class TestTheBoardLinksSecondQuestion:
     """Found reviewing #201. Following a board link asks Discord, through the gateway the bot
     already holds, whether the member still holds the tier the command was gated on."""

@@ -17,6 +17,7 @@ from shannon.domain.errors import (
     NotProvenError,
 )
 from shannon.domain.models import RepositorySnapshot
+from shannon.github import people
 from shannon.github.installations import Installation
 from shannon.github.urls import parse_repository_url
 
@@ -25,12 +26,6 @@ from shannon.github.urls import parse_repository_url
 INSTALL_URL = "https://github.com/apps/{slug}/installations/new"
 
 logger = logging.getLogger(__name__)
-
-# The only permission that may bind a repository, and the same bar `/unregister` sets to unbind
-# one. Symmetric on purpose: mirroring a repository into a Discord channel is a disclosure, and
-# whoever owns the repository is the one entitled to make it. GitHub folds `maintain` into
-# `write` and `triage` into `read` before answering, so this is the whole of the admin tier.
-ADMIN = "admin"
 
 
 class ReadsRepositories(Protocol):
@@ -133,9 +128,12 @@ class RepositoryRegistrationService:
                 )
             except IntegrityError as conflict:
                 # Two people running /register at the same moment both get past the checks
-                # above, so the database settles it and the loser hears the same refusal.
+                # above, so the database settles it. Either unique index can refuse: this server
+                # taken, or this repository taken by another server. Which one is only in the
+                # driver's error, so the loser is told it was one of the two and a retry says which.
                 raise DuplicateRegistrationError(
-                    "This server was registered a moment ago. Try /register again to see where."
+                    "This server or this repository was registered a moment ago. "
+                    "Run /register again to see which."
                 ) from conflict
             await ChannelMappingStore(session).set(
                 repository_id=repository.id,
@@ -187,12 +185,16 @@ class RepositoryRegistrationService:
     ) -> None:
         """Whether GitHub says this account administers the repository about to be bound.
 
+        Admin is the only permission that may bind, and the same bar `/unregister` sets to unbind.
+        Symmetric on purpose: mirroring a repository into a Discord channel is a disclosure, and
+        whoever owns the repository is the one entitled to make it.
+
         Asked of GitHub every time rather than recorded, which is what makes the answer worth
         anything: a proof says who somebody is, and what they may do is re-derived. `permission_for`
         answers `none` to a 404, so an account GitHub has never heard of fails closed.
         """
         permission = await self._github.permission_for(owner, name, login)
-        if permission == ADMIN:
+        if permission == people.ADMIN:
             return
         logger.info(
             "refusing to register %s/%s for github:%s, who has %r", owner, name, login, permission

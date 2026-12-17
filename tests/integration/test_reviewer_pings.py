@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import pytest
 from sqlalchemy import select, update
@@ -359,6 +360,41 @@ class TestNobodyIsPingedTwice:
         result = await service.sync(pr_event("review_requested"))
 
         assert result.notified == ("monalisa",)
+
+    async def test_a_ping_whose_claim_cannot_be_given_back_is_said_loudly(
+        self,
+        registered: Repository,
+        db_sessionmaker,
+        caplog: pytest.LogCaptureFixture,
+        pr_event,
+    ) -> None:
+        """Both halves failing at once leaves them stamped as told, and no retry rings them.
+
+        Rare and unrecoverable, so the one thing owed is a line saying which rows to clear, and
+        why the hand-back failed.
+        """
+        threads = _RefusingToPost()
+        notifier = ActorNotifier(
+            db_sessionmaker, threads, role=ActorRole.REVIEWER, render=format_reviewer_ping
+        )
+
+        async def the_database_went_away(*args: object, **kwargs: object) -> None:
+            raise RuntimeError("could not check out a connection")
+
+        notifier._release = the_database_went_away
+        service = build_item_sync(db_sessionmaker, threads, PullRequestPolicy(), notifier)
+        await opened_with_nobody_asked(service, pr_event)
+
+        with caplog.at_level(logging.ERROR), pytest.raises(DiscordGatewayError):
+            await service.sync(pr_event("review_requested"))
+
+        said = [
+            r for r in caplog.records if r.levelno == logging.ERROR and "notified_at" in r.message
+        ]
+        assert said, f"the ping was lost in silence: {caplog.text}"
+        assert "monalisa" in said[0].message, "it did not say who was never told"
+        assert said[0].exc_info, "it named the rows but not why they could not be given back"
+        assert "could not check out a connection" in caplog.text
 
 
 class _RefusingToPost(FakeThreadGateway):

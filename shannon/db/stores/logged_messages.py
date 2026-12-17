@@ -5,11 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 
-from sqlalchemy import delete, select
+from sqlalchemy import ColumnElement, delete, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from shannon.db.models import LoggedMessage
+from shannon.db.models import LoggedConversation, LoggedMessage
 
 
 def mentioned_in(message: LoggedMessage) -> dict[int, str]:
@@ -80,12 +80,51 @@ class LoggedMessageStore:
         )
         return list(found)
 
+    async def delete(self, conversation_id: int, ids: Sequence[int]) -> None:
+        """Drop the rows a published batch was read from, by row id, and nothing else."""
+        if not ids:
+            return
+        await self._session.execute(
+            delete(LoggedMessage).where(
+                LoggedMessage.conversation_id == conversation_id,
+                LoggedMessage.id.in_(ids),
+            )
+        )
+
     async def delete_through(self, conversation_id: int, through_id: int) -> None:
-        """Drop the batch that has been published, and nothing that arrived after it."""
+        """Drop everything a claim reaches, for a batch that is given up on rather than published.
+
+        Nothing that arrived after the claim goes with it.
+        """
         await self._session.execute(
             delete(LoggedMessage).where(
                 LoggedMessage.conversation_id == conversation_id,
                 LoggedMessage.id <= through_id,
+            )
+        )
+
+    async def delete_for_threads(self, thread_ids: Sequence[int]) -> None:
+        """Drop everything waiting from these threads, a batch being flushed included.
+
+        Every conversation captured in them counts, not only a running one: a stopped
+        conversation holds its tail until the flusher publishes it.
+        """
+        if not thread_ids:
+            return
+        await self._delete_held_by(LoggedConversation.discord_thread_id.in_(thread_ids))
+
+    async def delete_for_items(self, tracked_item_ids: Sequence[int]) -> None:
+        """The same, for every conversation of these items."""
+        if not tracked_item_ids:
+            return
+        await self._delete_held_by(LoggedConversation.tracked_item_id.in_(tracked_item_ids))
+
+    async def _delete_held_by(self, conversations: ColumnElement[bool]) -> None:
+        await self._session.execute(
+            delete(LoggedMessage).where(
+                LoggedMessage.conversation_id.in_(
+                    select(LoggedConversation.id).where(conversations)
+                )
             )
         )
 

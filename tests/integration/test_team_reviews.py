@@ -11,6 +11,8 @@ closes every open team request on the item, which is deliberately wrong in the s
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -111,6 +113,15 @@ def posts(threads: FakeThreadGateway) -> list[str]:
 
 def told(threads: FakeThreadGateway) -> int:
     return sum("Review requested from" in body for body in posts(threads))
+
+
+def reopened_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "shannon.services.sync.items"
+        and record.getMessage().startswith("review requested again")
+    ]
 
 
 class TestTellingATeam:
@@ -491,6 +502,43 @@ class TestAskingATeamAgain:
         await notifying.sync(asked_of("backend", at="2026-08-13T09:00:00Z"))
 
         assert told(threads) == first + 1, "the ask never reached the team"
+
+    async def test_an_ask_again_is_logged_against_its_pull_request(
+        self,
+        registered: Repository,
+        notifying: ItemSyncService,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """With several pull requests in flight, a line naming only the logins is no use."""
+        await notifying.sync(asked_of("backend", now="backend", at="2026-08-10T12:00:00Z"))
+        again = asked_of("backend", now="backend", at="2026-08-12T09:00:00Z")
+
+        with caplog.at_level(logging.INFO, logger="shannon.services.sync.items"):
+            await notifying.sync(again)
+
+        assert reopened_lines(caplog) == [
+            f"review requested again on {again.repository.full_name}#{again.number} "
+            "from backend (REVIEWER_TEAM)"
+        ]
+
+    async def test_an_ask_on_an_out_of_date_delivery_is_logged_against_its_pull_request(
+        self,
+        registered: Repository,
+        notifying: ItemSyncService,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        await notifying.sync(asked_of("backend", now="backend", at="2026-08-10T12:00:00Z"))
+        await notifying.sync(asked_of("backend", at="2026-08-12T09:00:00Z"))
+        late = asked_of("backend", now="backend", at="2026-08-11T09:00:00Z")
+
+        with caplog.at_level(logging.INFO, logger="shannon.services.sync.items"):
+            await notifying.sync(late)
+
+        assert reopened_lines(caplog) == [
+            f"review requested again on {late.repository.full_name}#{late.number} "
+            "from backend (REVIEWER_TEAM), on a delivery that was out of date about everything "
+            "else"
+        ]
 
     async def test_the_same_delivery_arriving_twice_tells_them_once(
         self, registered: Repository, notifying: ItemSyncService, threads: FakeThreadGateway

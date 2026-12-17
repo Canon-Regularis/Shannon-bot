@@ -22,6 +22,7 @@ from shannon.db.models import Repository
 from shannon.db.stores.identities import ProvedAccount
 from shannon.github import people
 from shannon.github.errors import GitHubUnavailableError
+from shannon.github.people import Standing
 from shannon.services.access import GitHubAccess
 from tests.support.round_trip import without_discord
 
@@ -29,11 +30,16 @@ pytestmark = pytest.mark.integration
 
 LOGIN = "monalisa"
 WHO = 424242
+PROVED_ID = 7
 
 
 class FakeProof:
-    def __init__(self, login: str | None = LOGIN, *, configured: bool = True) -> None:
+    def __init__(
+        self, login: str | None = LOGIN, *, configured: bool = True, through_discord: bool = True
+    ) -> None:
         self.login = login
+        # A proof from before links went through Discord may name somebody else's account.
+        self.through_discord = through_discord
         # Whether the App's half of the round trip is set up - its client id and secret and a
         # public URL.
         # Separate from whether anybody has used it, because `require_proved` has to tell a
@@ -47,20 +53,33 @@ class FakeProof:
     async def ever_proved(self, *, guild_id: int, discord_user_id: int) -> ProvedAccount | None:
         if self.login is None:
             return None
-        return ProvedAccount(login=self.login, github_user_id=7, verified_at=datetime.now(UTC))
+        return ProvedAccount(
+            login=self.login,
+            github_user_id=PROVED_ID,
+            verified_at=datetime.now(UTC),
+            through_discord=self.through_discord,
+        )
 
 
 class FakePermissions:
-    def __init__(self, permission: str = people.WRITE, error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        permission: str = people.WRITE,
+        error: Exception | None = None,
+        *,
+        account_id: int | None = PROVED_ID,
+    ) -> None:
         self.permission = permission
         self.error = error
+        # Whose answer it is. The proved account's own unless a test says the login has moved on.
+        self.account_id = account_id
         self.asked: list[tuple[str, str, str]] = []
 
-    async def permission_for(self, owner: str, name: str, login: str) -> str:
+    async def collaborator_standing(self, owner: str, name: str, login: str) -> Standing:
         self.asked.append((owner, name, login))
         if self.error is not None:
             raise self.error
-        return self.permission
+        return Standing(self.permission, self.account_id)
 
 
 def access(
@@ -226,6 +245,49 @@ class TestTheOneWayItSaysNo:
         assert permissions.asked == [("Canon-Regularis", "Shannon-bot", LOGIN)]
 
 
+class TestALoginNowHeldByAnotherAccount:
+    """Issue #273, identity#3. GitHub is asked by login, and a renamed account's old login goes to
+    whoever claims it next. Their standing is not the caller's, so it must not let them in."""
+
+    async def test_a_stranger_with_write_on_the_old_login_does_not_let_them_in(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], registered: Repository
+    ) -> None:
+        service = access(
+            db_sessionmaker, permissions=FakePermissions(people.WRITE, account_id=PROVED_ID + 1)
+        )
+
+        said = await refusal(service)
+
+        assert said == (
+            f"The name {LOGIN} now belongs to a different account from the one you proved, so "
+            "this bot will not change anything on Canon-Regularis/Shannon-bot for you. Run /link "
+            "again."
+        )
+
+    async def test_it_is_refused_even_when_the_stranger_cannot_write(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], registered: Repository
+    ) -> None:
+        """The sentence about read access would describe the stranger, not the caller."""
+        service = access(
+            db_sessionmaker,
+            permissions=FakePermissions(people.READ_ONLY, account_id=PROVED_ID + 1),
+        )
+
+        said = await refusal(service)
+
+        assert said is not None
+        assert "different account" in said
+
+    async def test_an_answer_that_names_no_account_is_judged_on_its_permission(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], registered: Repository
+    ) -> None:
+        """GitHub names nobody on a 404, and that is no access, not somebody else. A 200 that
+        leaves the account out is judged as before, because this gate fails open."""
+        service = access(db_sessionmaker, permissions=FakePermissions(account_id=None))
+
+        assert await refusal(service) is None
+
+
 class TestTheLadder:
     @pytest.mark.parametrize(
         ("permission", "wanted", "allowed"),
@@ -317,5 +379,57 @@ class TestWhenTheServerInsistsOnAProvedAccount:
     ) -> None:
         """What every existing deployment does, and the behaviour this must not change silently."""
         service = access(db_sessionmaker, proof=FakeProof(login=None))
+
+        assert await refusal(service) is None
+
+
+class TestAProofFromBeforeLinksWentThroughDiscord:
+    """Issue #273, identity#2. Before 0033 a forwarded link signed in whoever clicked it, so an
+    old proof may name somebody else's account. Under `require_proved` the proof is what lets a
+    caller through, so such a proof must not count, as it does not for a grant."""
+
+    async def test_it_does_not_meet_the_requirement(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], registered: Repository
+    ) -> None:
+        permissions = FakePermissions()
+        service = access(
+            db_sessionmaker,
+            proof=FakeProof(through_discord=False),
+            permissions=permissions,
+            require_proved=True,
+        )
+
+        said = await refusal(service)
+
+        assert said is not None, "an old proof let the caller in on another account's standing"
+        assert LOGIN in said
+        assert "/link once more" in said
+        assert permissions.asked == [], "GitHub was asked about an account nobody vouched for"
+
+    async def test_with_the_setting_off_it_is_judged_as_before(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], registered: Repository
+    ) -> None:
+        """Off, an old proof can only take access away, so it still counts."""
+        permissions = FakePermissions(people.READ_ONLY)
+        service = access(
+            db_sessionmaker, proof=FakeProof(through_discord=False), permissions=permissions
+        )
+
+        said = await refusal(service)
+
+        assert said is not None
+        assert "cannot write" in said
+        assert [login for _, _, login in permissions.asked] == [LOGIN]
+
+    async def test_a_deployment_with_no_app_sign_in_still_judges_it(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], registered: Repository
+    ) -> None:
+        """No round trip means /link once more cannot be run, so refusing would lock the caller
+        out for ever. The same pairing as for a caller with no proof."""
+        service = access(
+            db_sessionmaker,
+            proof=FakeProof(through_discord=False, configured=False),
+            require_proved=True,
+        )
 
         assert await refusal(service) is None

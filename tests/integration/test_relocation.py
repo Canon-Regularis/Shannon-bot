@@ -1,6 +1,6 @@
 """Moving the threads a changed channel mapping left behind. Issues #78 and #134.
 
-Three tests here carry a change and each fails without it.
+The tests to read first. Each carries a change and fails without it.
 
 `test_a_kind_that_was_borrowing_is_left_where_it_is` is #134: one kind's channel moves that kind
 and nothing else.
@@ -27,7 +27,7 @@ from shannon.db.stores.channel_mappings import ChannelMappingStore
 from shannon.db.stores.user_links import UserLinkStore
 from shannon.discord_bot.panels import Panel
 from shannon.domain.enums import ObjectType
-from shannon.domain.errors import NotRegisteredError
+from shannon.domain.errors import NotRegisteredError, RepositoryMismatchError
 from shannon.domain.models import (
     Actor,
     IssueSnapshot,
@@ -35,13 +35,13 @@ from shannon.domain.models import (
     RepositorySnapshot,
 )
 from shannon.services.channels import ChannelMappingService
-from shannon.services.sync.items import SyncOutcome, SyncResult, build_item_sync
+from shannon.services.sync.items import ItemKind, SyncOutcome, SyncResult, build_item_sync
 from shannon.services.sync.policies import IssuePolicy, PullRequestPolicy, channel_fallbacks
-from shannon.services.sync.relocation import Mirror, ThreadRelocation
+from shannon.services.sync.relocation import ThreadRelocation
 from tests.fakes.github import FakeGitHubClient
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
-from tests.support.db import register_repository
+from tests.support.db import map_channel, register_repository
 
 pytestmark = pytest.mark.integration
 
@@ -107,13 +107,13 @@ def relocation_with(
     return ThreadRelocation(
         sessionmaker,
         threads,
-        mirrors={
-            ObjectType.PR: Mirror(
-                service=build_item_sync(sessionmaker, threads, PullRequestPolicy(), relocates=True),
+        kinds={
+            ObjectType.PR: ItemKind(
+                sync=build_item_sync(sessionmaker, threads, PullRequestPolicy(), relocates=True),
                 fetch=github.get_pull_request,
             ),
-            ObjectType.ISSUE: Mirror(
-                service=build_item_sync(sessionmaker, threads, IssuePolicy(), relocates=True),
+            ObjectType.ISSUE: ItemKind(
+                sync=build_item_sync(sessionmaker, threads, IssuePolicy(), relocates=True),
                 fetch=github.get_issue,
             ),
         },
@@ -659,6 +659,7 @@ class TestABoardCard:
         card = await db_session.scalar(
             select(TrackedItem).where(TrackedItem.github_object_type == ObjectType.TICKET)
         )
+        assert card is not None
         await db_session.refresh(card)
         assert card.discord_thread_id is None, "the poller has nothing to rebuild"
         said = [body for thread_id, body in threads.posts if thread_id == old]
@@ -706,8 +707,8 @@ class TestWhenNothingWasDisplaced:
         db_sessionmaker: async_sessionmaker[AsyncSession],
         threads: FakeThreadGateway,
     ) -> None:
-        """Something attached a thread in the right channel while this was in flight, or the sync
-        turned the item away for a reason of its own. Either way nothing was left behind.
+        """Something attached a thread in the right channel while this was in flight, so nothing
+        was left behind.
         """
         snapshot = an_issue()
         old = await strand_an_issue(db_sessionmaker, threads, snapshot)
@@ -722,10 +723,95 @@ class TestWhenNothingWasDisplaced:
         service = ThreadRelocation(
             db_sessionmaker,
             threads,
-            mirrors={ObjectType.ISSUE: Mirror(service=_MovedNothing(), fetch=github.get_issue)},
+            kinds={ObjectType.ISSUE: ItemKind(sync=_MovedNothing(), fetch=github.get_issue)},
         )
 
         outcome = await service.relocate(guild_id=1, object_type=ObjectType.ISSUE, channel_id=NEW)
 
         assert outcome.moved == 1
         assert threads.posts[posted:] == [], "it signposted a thread nothing left"
+
+
+class TestASyncThatMovedNothing:
+    @pytest.mark.parametrize("outcome", [SyncOutcome.STALE, SyncOutcome.NOT_TRACKED])
+    async def test_it_is_a_failure_and_the_item_is_still_left(
+        self,
+        outcome: SyncOutcome,
+        registered: Repository,
+        db_session: AsyncSession,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        threads: FakeThreadGateway,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A sync that came back STALE or NOT_TRACKED wrote nothing, so the thread is where it
+        was. Counting it as moved told the admin it had gone and dropped it from what a later run
+        would try again.
+        """
+        snapshot = an_issue()
+        await strand_an_issue(db_sessionmaker, threads, snapshot)
+        await remap(db_session, registered, ObjectType.ISSUE, channel_id=NEW)
+
+        class _Refused:
+            async def sync(self, snapshot, **_):
+                return SyncResult(outcome=outcome)
+
+        github = github_with(issues=[snapshot])
+        service = ThreadRelocation(
+            db_sessionmaker,
+            threads,
+            kinds={ObjectType.ISSUE: ItemKind(sync=_Refused(), fetch=github.get_issue)},
+        )
+
+        with caplog.at_level(logging.WARNING):
+            moved = await service.relocate(guild_id=1, object_type=ObjectType.ISSUE, channel_id=NEW)
+
+        assert (moved.moved, moved.failed, moved.left) == (0, 1, 1)
+        assert f"{REPO.full_name}#{snapshot.number} could not be moved" in caplog.text
+
+
+class TestARepositoryRenamedAway:
+    async def test_a_name_somebody_else_holds_now_is_refused_and_nothing_written(
+        self,
+        registered: Repository,
+        db_session: AsyncSession,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        threads: FakeThreadGateway,
+    ) -> None:
+        """GitHub frees a name the moment a repository is renamed away, and no webhook corrects
+        the stored one. Unchecked, the sync places the stranger's item by its own repository id,
+        so a command in this server opened a thread in another server's channel.
+
+        The run ends at the first refusal: every later item is fetched by the same name.
+        """
+        ours = [an_issue(12), an_issue(13)]
+        for snapshot in ours:
+            await strand_an_issue(db_sessionmaker, threads, snapshot)
+        await remap(db_session, registered, ObjectType.ISSUE, channel_id=NEW)
+
+        # The new holder of the name, registered by another server.
+        stranger = replace(REPO, github_repo_id=REPO.github_repo_id + 1)
+        theirs = await register_repository(
+            db_session, guild_id=2, github_repo_id=stranger.github_repo_id
+        )
+        await map_channel(db_session, theirs, ObjectType.ISSUE, channel_id=555)
+        github = github_with(
+            issues=[
+                an_issue(item.number, repository=stranger, github_object_id=900_000 + item.number)
+                for item in ours
+            ]
+        )
+        opened = len(threads.created)
+        posted = len(threads.posts)
+
+        with pytest.raises(RepositoryMismatchError, match="Register the repository again"):
+            await relocation_with(db_sessionmaker, threads, github).relocate(
+                guild_id=1, object_type=ObjectType.ISSUE, channel_id=NEW
+            )
+
+        assert len(github.issue_calls) == 1, "it went on fetching by a name it knew was wrong"
+        assert len(threads.created) == opened, "it opened a thread for somebody else's item"
+        assert threads.posts[posted:] == []
+        written = await db_session.scalar(
+            select(TrackedItem).where(TrackedItem.repository_id == theirs.id)
+        )
+        assert written is None, "it wrote another server's item"

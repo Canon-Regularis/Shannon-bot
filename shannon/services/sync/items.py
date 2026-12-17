@@ -27,9 +27,9 @@ from shannon.discord_bot.threads import (
     ShutsThread,
 )
 from shannon.domain.enums import ActorRole, ObjectType, Status
-from shannon.domain.errors import PermanentError
+from shannon.domain.errors import PermanentError, ShannonError
 from shannon.domain.json import JsonObject
-from shannon.domain.models import Actor, TrackedSnapshot
+from shannon.domain.models import Actor, Fetcher, TrackedSnapshot
 from shannon.domain.tracking import TrackedEvent, Tracking
 from shannon.github.webhooks.events import EventHandler, WebhookOutcome
 from shannon.services.sync.announcements import AnnouncesInThread, Arrival
@@ -65,6 +65,10 @@ class WrongPolicyError(PermanentError):
     """
 
 
+class SyncFailedError(ShannonError):
+    """The item was fetched but Discord could not be brought in line with it."""
+
+
 @dataclass(frozen=True, slots=True)
 class SyncResult:
     """What a sync did.
@@ -76,6 +80,9 @@ class SyncResult:
     outcome: SyncOutcome
     tracked_item_id: int | None = None
     thread_id: int | None = None
+    # The server the thread is in, for a line said afterwards to check a refused post against.
+    # Set wherever `thread_id` is.
+    guild_id: int | None = None
     message_id: int | None = None
     created: bool = False
     notified: tuple[str, ...] = ()
@@ -104,20 +111,67 @@ class SyncsItems(Protocol):
         settles_the_lock: bool = True,
         arrived: int | None = None,
     ) -> SyncResult:
-        """`arrived` is the number the queue gave this delivery, which is the order it reached
+        """Bring Discord in line with one snapshot, holding the item to this one writer.
+
+        Answers NOT_TRACKED for a repository nobody registered or a channel nobody mapped, STALE
+        with the existing thread for a delivery older than what an item with a thread shows, and
+        SYNCED for the rest. A lock a permission refused is not raised. SYNCED carries it as
+        `shut_refused`, because the closing header is the only place anybody reads it, and STALE
+        only logs it.
+
+        Raises `WrongPolicyError` for a snapshot of the wrong kind, which is wiring and
+        permanent. Raises `ItemBusyError` when another writer held the item past the wait, and
+        `ItemNotReadyError` when the item was removed while its thread was being opened, both
+        transient. A Discord failure raises `DiscordGatewayError`, unless it is stepped over
+        below. A permanent refusal that is not stepped over passes through as permanent from a
+        server this bot is in. From a server it is no longer in, it is raised as transient,
+        because being let back in is what fixes it. Database errors pass through unwrapped.
+
+        Stepped over rather than raised: a deleted thread on unlock, silently, since the write
+        rebuilds it; a refused unlock, a failed re-archive, and a lock refused in a server this
+        bot is in, all logged.
+
+        A STALE answer still has side effects. A review request the payload made again is
+        reopened in the database, and a thread the row says should be shut is shut. Discord is
+        called under the item lock, with no row held.
+
+        `arrived` is the number the queue gave this delivery, which is the order it reached
         this bot. It separates two deliveries carrying the same `updated_at`, which GitHub stamps
         to the second so they routinely do. None for a sync that came from a command or the board
         rather than from a delivery, and for one whose caller has no number to offer.
 
         `settles_the_lock` is False for a caller that takes the lock itself afterwards.
 
-        Only `/status Done` and the commands beside it do, and they own it: they decide the status
-        the lock follows from, they report a refusal to the person who ran them rather than
-        failing everything before it, and they lock the thread the render actually wrote to. A
-        second attempt from in here would take the refusal away from them and fail the command
+        Only `/status Done` and the commands beside it do. The flag hands them two things:
+        lifting a lock, and the shut decided from the row for a pull request at DONE. They decide
+        the status the lock follows from, they report a refusal to the person who ran them rather
+        than failing everything before it, and they lock the thread the render actually wrote to.
+        A second attempt from in here would take the refusal away from them and fail the command
         for something they were built to survive.
+
+        Two shuts still run whatever the flag says: the one a closed item's payload asks for, and
+        the one a stale answer finds still owed. A closed item moved between two statuses that
+        are not DONE gets no lock from the caller, which touches it only when DONE is on one side
+        of the move, so the sync's is the only one. The one owed on a stale answer follows the
+        row, which the caller has just written. Where the caller does lock as well, its lock is a
+        second attempt, and a bad moment on the sync's fails the command like any other failed
+        render.
         """
         ...
+
+
+@dataclass(frozen=True, slots=True)
+class ItemKind:
+    """How to read and re-render one kind of item.
+
+    Both halves differ by object type: fetching is the client's, and rendering is the sync
+    service's. Picking the kind is the caller's job, because a command only knows which thread it
+    is in. A draft board card has no endpoint to fetch it by number, so some kinds are absent from
+    the map.
+    """
+
+    fetch: Fetcher
+    sync: SyncsItems
 
 
 class ShutsAndKnowsServers(ShutsThread, KnowsItsServers, Protocol):
@@ -244,7 +298,10 @@ class ItemSyncService:
         settles_the_lock: bool = True,
         arrived: int | None = None,
     ) -> SyncResult:
-        """Bring Discord in line with a snapshot."""
+        """Bring Discord in line with a snapshot.
+
+        What it answers, raises and steps over is written on `SyncsItems.sync`.
+        """
         if snapshot.object_type is not self._policy.object_type:
             # Wiring, not input: a policy paired with the wrong kind of snapshot would file the
             # item under the wrong type and read fields the snapshot may not have. Nothing can
@@ -340,23 +397,26 @@ class ItemSyncService:
         woken: _Woken,
     ) -> SyncResult:
         """The calls themselves, in order, noting what `_show_it` needs to put a thread back."""
-        # Discord is called outside the transaction. Holding one open across a network call
-        # would let a slow gateway block the database, and a rollback would throw away work
-        # Discord had already done.
+        # Discord is called after the row's transaction has committed. Holding the row across a
+        # network call would let a slow gateway block every other writer of it, and a rollback
+        # would throw away work Discord had already done. The item lock's transaction is still
+        # open here, but it holds an advisory key and no row, and it has written nothing.
         wants_shut = state.wants_shut
 
         # Unlocking comes first and locking last, so that everything in between happens on an
         # open thread. Not because the bot cannot write to a locked one, which it can and which
         # `test_a_locked_thread_still_accepts_metadata_updates` pins: because a reader arriving
         # mid-sync should never find a thread locked against a state it has not been given yet.
-        # `settles_the_lock` gates this as well as the shut at the end, and the two are the same
-        # promise read in both directions. A caller that says it will take the lock itself owns
-        # both halves of it: `/status Done` and the commands beside it decide the status the lock
-        # follows from and report a refusal to the person who ran them. Reaching in here to give
-        # a thread back would take that refusal away from them, and worse, it fails the command
-        # outright, because a transient refusal is not caught below. Nothing noticed until a
-        # pull request started answering False on every open delivery; before that this branch
-        # was reached only by an issue, and a command may not put an open issue anywhere.
+        # `settles_the_lock` gates this as well as `shut_by_the_row` at the end, and the two are
+        # the same promise read in both directions. The shut a closed payload asks for is not
+        # gated, for the reason `SyncsItems.sync` gives. A caller that says it will take the lock
+        # itself owns both of those: `/status Done` and the commands beside it decide
+        # the status the lock follows from and report a refusal to the person who ran them.
+        # Reaching in here to give a thread back would take that refusal away from them, and
+        # worse, it fails the command outright, because a transient refusal is not caught below.
+        # Nothing noticed until `PullRequestPolicy.shut` started answering False for an open one
+        # off DONE; before that this branch was reached only by an issue, and a command may not
+        # put an open issue anywhere.
         if settles_the_lock and wants_shut is False and state.thread_id is not None:
             # A thread that has been deleted is rebuilt by the write below, and a new thread is
             # never locked. Letting this raise instead would stop the rebuild ever running: an
@@ -426,18 +486,18 @@ class ItemSyncService:
         )
 
         # Or a thread has just been opened, and one this bot opens belongs in the state the item
-        # is in. For a pull request the payload cannot say what that is: its lock is taken by
-        # `/status Done` alone and lives in the row. So a finished pull request whose thread
-        # somebody deleted came back with a replacement anybody could post in, above a block
-        # reading DONE, and nothing here ever shut one, because `PullRequestPolicy.locked`
-        # answers None for every snapshot and both calls that could have are skipped on that.
-        # Running `/status Done` again does restore it, and nothing tells anybody to.
+        # is in. For an open pull request the payload cannot say what that is: its lock is taken
+        # by `/status Done` alone and lives in the row. So a pull request finished that way whose
+        # thread somebody deleted came back with a replacement anybody could post in, above a
+        # block reading DONE, and nothing here ever shut one, because `PullRequestPolicy.shut`
+        # answers None for an open one at DONE and both calls that could have are skipped on
+        # that. Running `/status Done` again does restore it, and nothing tells anybody to.
         #
-        # The policy is asked rather than read off `locked` answering None, which a ticket does
+        # The policy is asked rather than read off `shut` answering None, which a ticket does
         # too and for the opposite reason. A card in the Done column is DONE on the row because
         # the board says so and nobody shut its thread; shutting a replacement would invent a
         # lock the original never had, and nothing would ever take it off again, which is the
-        # thread nobody can answer in that `TicketPolicy.locked` refuses to make.
+        # thread nobody can answer in that `TicketPolicy.shut` refuses to make.
         #
         # Decided from what the row remembers rather than from whether this attempt was the one
         # that opened the thread. That was true for exactly one delivery attempt, and three
@@ -446,8 +506,9 @@ class ItemSyncService:
         # written to. Any of them and the retry found the thread already there, asked for
         # nothing, and recorded the delivery handled, which left the replacement open for good.
         #
-        # An ordinary delivery for a finished pull request still costs no Discord call, because
-        # the row says the thread is already shut. That is what answering None was protecting.
+        # An ordinary delivery for an open pull request at DONE still costs no Discord call,
+        # because the row says the thread is already shut. That is what answering None was
+        # protecting.
         #
         # `written.created` as well as the row, because the row was read before the write and a
         # thread opened since is not the thread it was describing. `claim_thread` clears the
@@ -473,6 +534,7 @@ class ItemSyncService:
             outcome=SyncOutcome.SYNCED,
             tracked_item_id=state.tracked_item_id,
             thread_id=handle.thread_id,
+            guild_id=state.guild_id,
             message_id=handle.message_id,
             created=written.created,
             notified=notified,
@@ -548,9 +610,12 @@ class ItemSyncService:
                 )
                 if reopened:
                     logger.info(
-                        "review requested again from %s, on a delivery that was out of date "
-                        "about everything else",
+                        "review requested again on %s#%s from %s (%s), on a delivery that was "
+                        "out of date about everything else",
+                        snapshot.repository.full_name,
+                        snapshot.number,
                         ", ".join(reopened),
+                        role.value,
                     )
 
     async def _settle_a_lock_still_owed(self, tracked_item_id: int, thread_id: int | None) -> None:
@@ -673,12 +738,14 @@ class ItemSyncService:
         return False
 
     async def _record(
-        self, snapshot: TrackedSnapshot, arrived: int | None = None
+        self, snapshot: TrackedSnapshot, arrived: int | None
     ) -> _SyncState | SyncResult:
         """The database half, in one transaction: work out where this goes, then write it.
 
-        Split in two because the two halves fail differently. Resolving can decide there is
-        nothing to do at all, and writing cannot.
+        Split in two because resolving only reads, and writing is where the row changes. Either
+        half can answer without writing. Resolving answers for an unregistered repository, an
+        unmapped channel or a stale delivery to a row that exists. Writing answers for a stale
+        delivery it could only judge once the row existed.
         """
         async with self._sessionmaker() as session, session.begin():
             placement = await self._resolve(session, snapshot, arrived)
@@ -687,7 +754,7 @@ class ItemSyncService:
             return await self._write(session, snapshot, placement, arrived)
 
     async def _resolve(
-        self, session: AsyncSession, snapshot: TrackedSnapshot, arrived: int | None = None
+        self, session: AsyncSession, snapshot: TrackedSnapshot, arrived: int | None
     ) -> _Placement | SyncResult:
         """Find the repository, the channel and the item, or give a reason there is no work."""
         object_type = self._policy.object_type
@@ -720,9 +787,13 @@ class ItemSyncService:
             return SyncResult(outcome=SyncOutcome.NOT_TRACKED)
 
         # Held for the rest of the transaction, because everything below is decided from what
-        # this read says and then written. Two syncs of one item overlap by design: `/pr` runs
-        # while the worker is mid-delivery, GitHub sends several events for one item at once, and
-        # a second replica leases in parallel. Without the lock both read the row before either
+        # this read says and then written. Two syncs of one item still arrive together: `/pr`
+        # runs while the worker is mid-delivery, GitHub sends several events for one item at
+        # once, and a second replica leases in parallel. `ItemLock` makes every sync and status
+        # command of this build take turns, so the second reads what the first committed. This
+        # lock is the second line, for a writer outside `ItemLock`, such as a replica still on
+        # the previous build for as long as a rolling deploy lasts. The holder transactions in
+        # test_concurrent_sync.py stand in for one. Without it both read the row before either
         # commits, so both answer "not superseded" and the one carrying the older payload writes
         # its whole snapshot over the newer one, down to deleting a reviewer's row with its
         # `notified_at` and putting back somebody the newer payload had removed, who is then
@@ -744,22 +815,7 @@ class ItemSyncService:
         # `item is not None` is what `superseded` already implies; it is written out because the
         # checker cannot carry that through the local, and everything read below is the row.
         if item is not None and superseded and item.discord_thread_id is not None:
-            logger.info(
-                "ignoring a stale %s.%s for %s#%s",
-                object_type.value,
-                snapshot.action,
-                snapshot.repository.full_name,
-                snapshot.number,
-            )
-            return SyncResult(
-                outcome=SyncOutcome.STALE,
-                tracked_item_id=item.id,
-                thread_id=item.discord_thread_id,
-                message_id=item.discord_message_id,
-                # A superseded delivery is still announced - a tag line says what happened, not
-                # what is - so it carries the thread's choice as much as a current one does.
-                tracking=Tracking.of(item.tracking),
-            )
+            return self._stale(item, snapshot, repository)
 
         return _Placement(
             repository=repository,
@@ -768,14 +824,50 @@ class ItemSyncService:
             superseded=superseded,
         )
 
+    def _stale(
+        self,
+        item: TrackedItem,
+        snapshot: TrackedSnapshot,
+        repository: Repository,
+        *,
+        why: str = "",
+    ) -> SyncResult:
+        """Turn away a delivery older than what the item already shows.
+
+        Both stale checks answer through here, so a field added to the answer reaches both. The
+        checks stay at their call sites, because each decides `superseded` at a different moment.
+        """
+        logger.info(
+            "ignoring a stale %s.%s for %s#%s%s",
+            self._policy.object_type.value,
+            snapshot.action,
+            snapshot.repository.full_name,
+            snapshot.number,
+            why,
+        )
+        return SyncResult(
+            outcome=SyncOutcome.STALE,
+            tracked_item_id=item.id,
+            thread_id=item.discord_thread_id,
+            guild_id=repository.discord_guild_id,
+            message_id=item.discord_message_id,
+            # A superseded delivery is still announced - a tag line says what happened, not what
+            # is - so it carries the thread's choice as much as a current one does.
+            tracking=Tracking.of(item.tracking),
+        )
+
     async def _write(
         self,
         session: AsyncSession,
         snapshot: TrackedSnapshot,
         placement: _Placement,
-        arrived: int | None = None,
+        arrived: int | None,
     ) -> _SyncState | SyncResult:
-        """Bring the stored item in line with the snapshot, and render what Discord will show."""
+        """Bring the stored item in line with the snapshot, and render what Discord will show.
+
+        Or answer STALE, when another writer created the row first, from a newer delivery, and
+        has already given it a thread.
+        """
         object_type = self._policy.object_type
         repositories = RepositoryStore(session)
         items = TrackedItemStore(session)
@@ -796,18 +888,20 @@ class ItemSyncService:
                 github_updated_at=snapshot.updated_at,
             )
             # The same question `_resolve` asks, asked again because it could not be asked there.
-            # A brand-new item has no row to lock, so both syncs of one arrive here believing they
-            # are current, and the loser then wrote the older payload over the newer: the title
-            # and the state, and the reviewers, whose rows `replace` deletes outright along with
-            # the `notified_at` saying they had already been told. An item opened with a reviewer
-            # on it is two deliveries milliseconds apart, so this is the ordinary case, not a
-            # corner of one.
+            # A brand-new item has no row to lock. Two syncs of this build never meet here:
+            # `ItemLock` has the second wait for the first to commit, and then `_resolve` finds
+            # the row. A sync can still meet a writer outside `ItemLock` here, such as a replica
+            # still on the previous build during a rolling deploy. Both then arrive believing they
+            # are current, and the loser wrote the older payload over the newer: the title and the
+            # state, and the reviewers, whose rows `replace` deletes outright along with the
+            # `notified_at` saying they had already been told. An item opened with a reviewer on
+            # it is two deliveries milliseconds apart, so such a writer meets this race easily.
             #
-            # Asking here works because the insert above is what serialises them. On a conflict
-            # it waits on the unique index until the sync that got there first commits, so by the
-            # time it returns, that sync's timestamp is on the row and held. Nothing to compare
-            # against means this sync wrote the row itself, and a mark equal to its own snapshot
-            # reads as current, which it is.
+            # Asking here works because, against that writer, the insert above is what serialises
+            # the two. On a conflict it waits on the unique index until the writer that got there
+            # first commits, so by the time it returns, that writer's timestamp is on the row and
+            # held. Nothing to compare against means this sync wrote the row itself, and a mark
+            # equal to its own snapshot reads as current, which it is.
             superseded = is_superseded(
                 snapshot.updated_at,
                 item.github_updated_at,
@@ -815,19 +909,8 @@ class ItemSyncService:
                 applied=item.last_delivery_id,
             )
             if superseded and item.discord_thread_id is not None:
-                logger.info(
-                    "ignoring a stale %s.%s for %s#%s, another sync created it first",
-                    object_type.value,
-                    snapshot.action,
-                    snapshot.repository.full_name,
-                    snapshot.number,
-                )
-                return SyncResult(
-                    outcome=SyncOutcome.STALE,
-                    tracked_item_id=item.id,
-                    thread_id=item.discord_thread_id,
-                    message_id=item.discord_message_id,
-                    tracking=Tracking.of(item.tracking),
+                return self._stale(
+                    item, snapshot, placement.repository, why=", another sync created it first"
                 )
 
         # Only once the delivery is known to be current. Every payload carries the repository's
@@ -1025,9 +1108,10 @@ class ItemSyncService:
         item.status = self._policy.status_for(snapshot, item.status)
         item.priority = snapshot.priority
         if snapshot.updated_at is not None:
-            # An item with no thread is deliberately never treated as stale, so a snapshot older
-            # than what is stored can reach here. The store is what keeps the mark from moving
-            # backwards when it does.
+            # Only a current delivery reaches here. One older than the locked row has already been
+            # turned away, or sent down the rebuild branch in `_write`, so on this path the mark
+            # never falls. GREATEST in `raise_updated_at` stays as the backstop for a write that
+            # skips that judgement or reads the row without its lock.
             items.raise_updated_at(item, snapshot.updated_at)
 
     async def _store_people(
@@ -1067,7 +1151,13 @@ class ItemSyncService:
                 ),
             ]
             if reopened:
-                logger.info("review requested again from %s", ", ".join(reopened))
+                logger.info(
+                    "review requested again on %s#%s from %s (%s)",
+                    snapshot.repository.full_name,
+                    snapshot.number,
+                    ", ".join(reopened),
+                    role.value,
+                )
 
 
 def build_item_sync(
@@ -1148,14 +1238,15 @@ def build_item_handler(
         # line was never posted is exactly that case. An announcer that wants a narrower answer
         # than that asks its own question.
         #
-        # `tracked_item_id` is in the same test to narrow it rather than because it happens: the
-        # two are written together everywhere a thread is recorded, and nothing has one without
-        # the other.
+        # `tracked_item_id` and `guild_id` are in the same test to narrow them rather than because
+        # it happens: the three are written together everywhere a thread is recorded, and nothing
+        # has one without the others.
         if (
             announce is not None
             and arrived is not None
             and result.thread_id is not None
             and result.tracked_item_id is not None
+            and result.guild_id is not None
         ):
             await announce.say(
                 Arrival(
@@ -1164,6 +1255,7 @@ def build_item_handler(
                     payload=payload,
                     tracked_item_id=result.tracked_item_id,
                     thread_id=result.thread_id,
+                    guild_id=result.guild_id,
                     arrived=arrived,
                     shut_refused=result.shut_refused,
                     tracking=result.tracking,

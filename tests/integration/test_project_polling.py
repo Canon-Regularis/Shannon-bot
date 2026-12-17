@@ -34,15 +34,13 @@ from shannon.github.errors import (
     GitHubRateLimitError,
     GitHubUnavailableError,
 )
-from shannon.github.projects import BoardColumn
-from shannon.services.projects import (
+from shannon.github.projects import BoardColumn, BoardItem
+from shannon.services.card_fates import (
     ARCHIVED_CARD_RECHECK_SECONDS,
     CARD_READ_SPACING_SECONDS,
     MISSED_CARD_RECHECK_SECONDS,
-    UNVALIDATED_POLL_SECONDS,
-    BoardItem,
-    ProjectPoller,
 )
+from shannon.services.projects import UNVALIDATED_POLL_SECONDS, ProjectPoller
 from shannon.services.sync.items import SyncResult, build_item_sync
 from shannon.services.sync.policies import IssuePolicy, PullRequestPolicy, TicketPolicy
 from shannon.services.workflow import (
@@ -356,6 +354,65 @@ class TestABoardAndMoreThanOneServer:
 
         assert sorted(board.reads) == [("Canon-Regularis", PROJECT), ("other", 77)]
 
+    @pytest.fixture
+    async def two_boards(self, db_session: AsyncSession, registered: Repository) -> FakeBoard:
+        """Two servers' boards, the older repository's read first, so the other is only reached
+        past it."""
+        other = await register_repository(
+            db_session, guild_id=2, channel_id=500, github_repo_id=999, repo_name="other/repo"
+        )
+        registered.project_number = PROJECT
+        other.project_number = 77
+        await db_session.commit()
+        return FakeBoard()
+
+    async def test_one_boards_failure_leaves_the_boards_after_it_read(
+        self,
+        board_channel: None,
+        poller_for,
+        two_boards: FakeBoard,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A failure that keeps hitting one board, such as a big board's listing timing out, used
+        to end every pass at that board. It is read first every pass, so the boards after it were
+        never read, and the loop's traceback named none of them."""
+        two_boards.errors = {("Canon-Regularis", PROJECT): GitHubUnavailableError("Server Error")}
+        poller = poller_for(two_boards)
+
+        with caplog.at_level(logging.DEBUG, logger=POLLER):
+            for _ in range(3):
+                await poller.run_once()
+
+        assert two_boards.reads.count(("other", 77)) == 3, "the boards after it were not read"
+        warned = logged(caplog, logging.WARNING)
+        assert len(warned) == 1, "a board that keeps failing was loud on every pass"
+        assert f"board {PROJECT} belonging to 'Canon-Regularis'" in warned[0]
+        assert REPO_FULL.split("/")[1] in warned[0].lower(), "it did not name the repository"
+        assert "Server Error" in warned[0], "it did not say what went wrong"
+        assert len(logged(caplog, logging.DEBUG)) == 2
+        assert "Traceback" not in caplog.text
+
+    async def test_a_board_that_reads_again_is_news_when_it_fails_again(
+        self,
+        board_channel: None,
+        poller_for,
+        two_boards: FakeBoard,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Once per failure, not once per process."""
+        failing = ("Canon-Regularis", PROJECT)
+        poller = poller_for(two_boards)
+
+        with caplog.at_level(logging.WARNING, logger=POLLER):
+            two_boards.errors = {failing: GitHubUnavailableError("Server Error")}
+            await poller.run_once()
+            two_boards.errors = {}
+            await poller.run_once()
+            two_boards.errors = {failing: GitHubUnavailableError("Server Error again")}
+            await poller.run_once()
+
+        assert len(logged(caplog, logging.WARNING)) == 2
+
 
 class TestNotDoingWorkTwice:
     """A board answers with everything every time. Most of a poll is deciding to do nothing."""
@@ -566,6 +623,9 @@ class TestTheLoop:
         interval for the whole window: a full board read every poll that cannot succeed, and for a
         secondary limit GitHub lengthens the block for every request made during one.
 
+        The board is held, not the loop: the loop goes on at its interval, and this board sits
+        each pass out until the window GitHub named is over.
+
         The sleep below is not waiting for something to happen, which is why it is a sleep. It
         gives the failure two hundred intervals of room to appear in, against a wait of thirty
         seconds, and the point is that nothing happens in it.
@@ -582,28 +642,47 @@ class TestTheLoop:
 
         assert len(board.reads) == 1, "it read the board again inside the window GitHub named"
 
-    async def test_a_stop_does_not_wait_out_the_interval(
+    async def test_a_rate_limit_on_one_boards_read_holds_that_board_alone(
         self,
         board_channel: None,
-        db_sessionmaker: async_sessionmaker[AsyncSession],
-        threads: FakeThreadGateway,
-        workflow: ItemWorkflow,
+        poller_for,
+        db_session: AsyncSession,
+        registered: Repository,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """At a minute between reads, sleeping through a shutdown outlasts the grace period."""
-        poller = ProjectPoller(
-            db_sessionmaker,
-            FakeBoard(card()),
-            build_item_sync(db_sessionmaker, threads, TicketPolicy()),
-            workflow,
-            threads,
-            interval=600.0,
+        """Each board is read under its own linker's grant, so a spent limit is that person's
+        budget and nobody else's. It used to stop every board in every server for the window."""
+        other = await register_repository(
+            db_session, guild_id=2, channel_id=500, github_repo_id=999, repo_name="other/repo"
         )
+        registered.project_number = PROJECT
+        other.project_number = 77
+        await db_session.commit()
+        board = FakeBoard()
+        # The older repository's board, which is read first, so the other is only reached past it.
+        board.errors = {
+            ("Canon-Regularis", PROJECT): GitHubRateLimitError("rate limit", retry_after=30)
+        }
+        clock = Clock()
+        poller = poller_for(board, clock=clock)
 
-        running = asyncio.create_task(poller.run_forever())
-        await asyncio.sleep(0.1)
-        poller.stop()
+        with caplog.at_level("WARNING", logger=POLLER):
+            assert await poller.run_once() == 0
+        clock.advance(29)
+        await poller.run_once()
 
-        await asyncio.wait_for(running, timeout=5)
+        assert board.reads.count(("other", 77)) == 2, (
+            "the other board waited out a limit not its own"
+        )
+        assert board.reads.count(("Canon-Regularis", PROJECT)) == 1, "read inside its window"
+        warned = logged(caplog, logging.WARNING)
+        assert len(warned) == 1
+        assert f"board {PROJECT} belonging to 'Canon-Regularis'" in warned[0]
+        assert REPO_FULL.split("/")[1] in warned[0].lower(), "it did not name the repository"
+
+        clock.advance(1)
+        await poller.run_once()
+        assert board.reads.count(("Canon-Regularis", PROJECT)) == 2, "held past its window"
 
 
 class TestHowOftenTheBoardIsRead:
@@ -743,6 +822,46 @@ class TestHowOftenTheBoardIsRead:
         now[0] += 1
         await poller.run_once()
         assert len(board.reads) == 2, "it was not read again once its slow wait was over"
+
+    async def test_a_big_board_whose_read_fails_stays_on_the_slow_clock(
+        self, board_channel: None, poller_for
+    ) -> None:
+        """A read that fails on a later page has already paid for the pages before it. The slow
+        clock used to be set only after a read came back, so a failing big board was read in full
+        every pass until GitHub recovered."""
+        board = FakeBoard(cheap=False)
+        now = [1000.0]
+        poller = poller_for(board, clock=lambda: now[0])
+
+        await poller.run_once()
+        now[0] += UNVALIDATED_POLL_SECONDS
+        board.error = GitHubUnavailableError("Server Error")
+        await poller.run_once()
+        assert len(board.reads) == 2
+
+        now[0] += UNVALIDATED_POLL_SECONDS - 1
+        await poller.run_once()
+        assert len(board.reads) == 2, "a big board whose read failed was read at the fast interval"
+
+        now[0] += 1
+        await poller.run_once()
+        assert len(board.reads) == 3, "it was not read again once its slow wait was over"
+
+    async def test_a_board_never_read_whole_is_not_slowed_by_a_failing_read(
+        self, board_channel: None, poller_for
+    ) -> None:
+        """Only a board a read has shown to be big goes on the slow clock. One that has never
+        been read whole has shown nothing, so its failures are retried at the interval."""
+        board = FakeBoard(cheap=False)
+        board.error = GitHubUnavailableError("Server Error")
+        now = [1000.0]
+        poller = poller_for(board, clock=lambda: now[0])
+
+        await poller.run_once()
+        now[0] += 2.0
+        await poller.run_once()
+
+        assert len(board.reads) == 2, "a board never read whole was put on the slow clock"
 
 
 class TestABoardThatMayNotSetAStatus:
@@ -1591,6 +1710,91 @@ class TestASecondReviewFound:
         assert item.project_column == "In Progress"
 
 
+class TestABoardWhoseStatusFieldCannotBeRead:
+    """Said once per board, not once per card every pass.
+
+    Nothing is written while the field is gone, so every pass finds the same cards in the same
+    state. A line per card was one every 2 seconds for each of them, for as long as it lasted.
+    """
+
+    @pytest.fixture
+    async def mirrored(
+        self,
+        registered: Repository,
+        threads: FakeThreadGateway,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        pr_event,
+        issue_event,
+    ) -> tuple[int, int]:
+        """A pull request and an issue, both already mirrored from their own webhooks."""
+        pull = pr_event("opened")
+        issue = issue_event("opened")
+        await build_item_sync(db_sessionmaker, threads, PullRequestPolicy()).sync(pull)
+        await build_item_sync(db_sessionmaker, threads, IssuePolicy()).sync(issue)
+        return pull.github_object_id, issue.github_object_id
+
+    @staticmethod
+    def cards(mirrored: tuple[int, int], column: str | None) -> list[BoardItem]:
+        pull, issue = mirrored
+        return [
+            wraps(ObjectType.PR, pull, column=column, item_id=700),
+            wraps(ObjectType.ISSUE, issue, column=column, item_id=701),
+        ]
+
+    @staticmethod
+    def said_blank(caplog: pytest.LogCaptureFixture) -> list[str]:
+        return [line for line in logged(caplog) if "Status field that cannot be read" in line]
+
+    async def test_two_blank_passes_say_it_once(
+        self, mirrored: tuple[int, int], poller_for, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        board = FakeBoard(*self.cards(mirrored, "In Progress"))
+        poller = poller_for(board)
+        await poller.run_once()
+        board.items = self.cards(mirrored, None)
+
+        with caplog.at_level(logging.DEBUG, logger=POLLER):
+            await poller.run_once()
+            await poller.run_once()
+
+        said = self.said_blank(caplog)
+        assert len(said) == 1, said
+        assert f"board {PROJECT}" in said[0], "it did not name the board"
+        assert REPO_FULL.split("/")[1] in said[0].lower(), "it did not name the repository"
+        # Still there for whoever turns DEBUG on, one per card per pass.
+        kept = [line for line in logged(caplog, logging.DEBUG) if "not forgetting" in line]
+        assert len(kept) == 4
+
+    async def test_a_board_that_reads_again_and_goes_blank_says_it_again(
+        self, mirrored: tuple[int, int], poller_for, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        board = FakeBoard(*self.cards(mirrored, "In Progress"))
+        poller = poller_for(board)
+        await poller.run_once()
+
+        with caplog.at_level(logging.INFO, logger=POLLER):
+            board.items = self.cards(mirrored, None)
+            await poller.run_once()
+            board.items = self.cards(mirrored, "In Progress")
+            await poller.run_once()
+            board.items = self.cards(mirrored, None)
+            await poller.run_once()
+
+        assert len(self.said_blank(caplog)) == 2
+
+    async def test_a_board_whose_cards_never_had_a_column_says_nothing(
+        self, mirrored: tuple[int, int], poller_for, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Not readable either, but nothing is refused, so there is nothing to report."""
+        poller = poller_for(FakeBoard(*self.cards(mirrored, None)))
+
+        with caplog.at_level(logging.INFO, logger=POLLER):
+            await poller.run_once()
+            await poller.run_once()
+
+        assert self.said_blank(caplog) == []
+
+
 class TestABoardNobodyFinishedSettingUp:
     """Tickets have no channel fallback, so a board configured before `/set_channel` mirrors
     nothing at all. What it must not do is say so once per card, once a poll, for ever."""
@@ -1959,6 +2163,24 @@ class TestProgressRecordedForAStepThatFailed:
             await poller.run_once()
 
         assert caught.value.retry_after == 60, "the wait GitHub asked for did not come out"
+
+    async def test_a_rate_limit_on_a_card_is_waited_out_by_every_board(
+        self, mirrored_pr: int, poller_for, github_client
+    ) -> None:
+        """A card is moved through the App installation, not a linker's grant, so its limit holds
+        the whole loop, not one board. The sleep gives two hundred intervals of room for a read
+        that must not happen."""
+        board = FakeBoard(wraps(ObjectType.PR, mirrored_pr, column="In Review"))
+        poller = poller_for(board)
+        github_client.write_error = GitHubRateLimitError("slow down", retry_after=60)
+
+        running = asyncio.create_task(poller.run_forever())
+        await until(lambda: len(board.reads) >= 1)
+        await asyncio.sleep(0.2)
+        poller.stop()
+        await asyncio.wait_for(running, timeout=5)
+
+        assert len(board.reads) == 1, "it read a board again inside the window GitHub named"
 
     async def test_a_wrapped_card_listed_twice_is_only_acted_on_once(
         self, mirrored_pr: int, poller_for, github_client
@@ -2746,6 +2968,25 @@ def said_in(threads: FakeThreadGateway, thread_id: int) -> list[str]:
     return [body for where, body in threads.posts if where == thread_id]
 
 
+async def let_go_elsewhere(sessionmaker: async_sessionmaker[AsyncSession], card_id: int) -> None:
+    """Let go of a card's thread from outside the pass, as a thread deleted on Discord is.
+
+    Nothing the pass read before this can see it. Only the guard on the pointer can.
+    """
+    async with sessionmaker() as session, session.begin():
+        row = await session.scalar(
+            select(TrackedItem).where(
+                TrackedItem.github_object_type == ObjectType.TICKET,
+                TrackedItem.github_object_id == card_id,
+            )
+        )
+        assert row is not None
+        if row.discord_thread_id is not None:
+            await ThreadPointerStore(session).forget_thread(
+                row.id, dead_thread_id=row.discord_thread_id
+            )
+
+
 class TestHandingTheThreadOver:
     @pytest.fixture
     async def mirrored_draft(
@@ -2890,7 +3131,13 @@ class TestHandingTheThreadOver:
         assert len(said) == 1, "the signpost went down with the lock"
         assert "https://github.com/" in said[0], "it stopped saying where the work went"
         assert "locked" not in said[0], "it claimed a lock Discord refused"
-        assert "could not shut thread" in caplog.text
+        # Whole, because the line is a helper shared with a deleted card's thread and finished
+        # by its caller: the fragment alone would pass with the caller's half gone.
+        handed_to = converted.items[0].html_url
+        assert (
+            f"could not shut thread {mirrored_draft} before handing it over to {handed_to}"
+            in caplog.text
+        )
 
         assert threads.threads[mirrored_draft].locked is False
 
@@ -2935,6 +3182,71 @@ class TestHandingTheThreadOver:
         # And it is still a thread somebody can reply in. The hand-over shuts before it speaks, so
         # a draft wrongly taken for converted would be locked on every poll while saying nothing.
         assert threads.threads[mirrored_draft].locked is False
+
+    async def test_a_pass_reads_what_the_repository_tracks_once(
+        self,
+        mirrored_draft: int,
+        poller_for,
+        converted: FakeBoard,
+        threads: FakeThreadGateway,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The hand-over reads the same map the moves compare against. That read is every tracked
+        item of the repository, on every pass of every board, so a second one is a cost paid every
+        couple of seconds for an answer the first already gave."""
+        reads = 0
+        board_state = TrackedItemStore.board_state
+
+        async def counted(store: TrackedItemStore, *, repository_id: int) -> object:
+            nonlocal reads
+            reads += 1
+            return await board_state(store, repository_id=repository_id)
+
+        monkeypatch.setattr(TrackedItemStore, "board_state", counted)
+
+        await poller_for(converted).run_once()
+
+        assert reads == 1
+        assert len(said_in(threads, mirrored_draft)) == 1, "the hand-over stopped happening"
+
+    async def test_a_thread_let_go_of_before_its_turn_is_not_told(
+        self,
+        registered: Repository,
+        board_channel: None,
+        poller_for,
+        threads: FakeThreadGateway,
+        db_session: AsyncSession,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Two cards converted in one pass, and the second's thread let go of elsewhere while the
+        first is handed over. The map the pass read still points at it, so only the guard on the
+        pointer knows: a thread it did not let go of is not this pass's to shut or tell."""
+        other = CARD + 1
+        await poller_for(FakeBoard(card(item_id=CARD), card(item_id=other))).run_once()
+        first = await thread_of(db_session, CARD)
+        second = await thread_of(db_session, other)
+        assert first is not None and second is not None
+
+        set_shut = threads.set_shut
+
+        async def letting_the_other_go(*, thread_id: int, shut: bool) -> None:
+            if thread_id == first:
+                await let_go_elsewhere(db_sessionmaker, other)
+            await set_shut(thread_id=thread_id, shut=shut)
+
+        monkeypatch.setattr(threads, "set_shut", letting_the_other_go)
+
+        await poller_for(
+            FakeBoard(
+                wraps(ObjectType.ISSUE, ISSUE_BEHIND_IT, item_id=CARD),
+                wraps(ObjectType.ISSUE, ISSUE_BEHIND_IT + 1, item_id=other),
+            )
+        ).run_once()
+
+        assert len(said_in(threads, first)) == 1
+        assert said_in(threads, second) == [], "a thread let go of elsewhere was told"
+        assert (second, True) not in threads.shut_calls
 
 
 class TestRememberingWhichCardWrapsWhat:
@@ -3172,6 +3484,18 @@ async def thread_of(session: AsyncSession, card_id: int) -> int | None:
             TrackedItem.github_object_id == card_id,
         )
     )
+
+
+# The poller's logger, by name: operators read the poller as one stream, so its lines keep this
+# name wherever the code that says them lives.
+POLLER = "shannon.services.projects"
+
+
+def logged(caplog: pytest.LogCaptureFixture, level: int = logging.INFO) -> list[str]:
+    """What the poller said at exactly `level`, under its own logger name and no other."""
+    return [
+        one.getMessage() for one in caplog.records if (one.name, one.levelno) == (POLLER, level)
+    ]
 
 
 def missing(*cards: BoardItem) -> FakeBoard:
@@ -3675,12 +3999,18 @@ class TestDeletingACard:
         assert (thread.locked, thread.archived) == (True, True)
 
     async def test_a_refused_shut_still_lets_go_and_says_nothing_about_locks(
-        self, draft_thread: int, poller_for, threads: FakeThreadGateway, db_session: AsyncSession
+        self,
+        draft_thread: int,
+        poller_for,
+        threads: FakeThreadGateway,
+        db_session: AsyncSession,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         threads.refuses_every_shut = True
         poller = poller_for(FakeBoard(), clock=Hourly())
-        await poller.run_once()
-        await poller.run_once()
+        with caplog.at_level("WARNING", logger="shannon.services.projects"):
+            await poller.run_once()
+            await poller.run_once()
 
         row = await ticket(db_session)
         assert row is not None
@@ -3688,6 +4018,10 @@ class TestDeletingACard:
         said = said_in(threads, draft_thread)
         assert len(said) == 1
         assert "locked" not in said[0]
+        assert (
+            f"could not shut thread {draft_thread} before saying its card {CARD} was deleted"
+            in caplog.text
+        )
 
     async def test_a_refused_line_costs_the_line_not_the_hand_off(
         self, draft_thread: int, poller_for, threads: FakeThreadGateway, db_session: AsyncSession
@@ -3800,6 +4134,43 @@ class TestDeletingACard:
         assert (row.github_state, row.discord_thread_id) == ("deleted", None)
         assert f"could not follow card {CARD}" in caplog.text
 
+    async def test_a_thread_let_go_of_while_github_was_asked_is_not_told(
+        self,
+        draft_thread: int,
+        poller_for,
+        threads: FakeThreadGateway,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The thread is let go of elsewhere between the pass reading its tickets and GitHub's
+        second answer. The pass's copy still points at it, so only the guard on the pointer knows
+        the thread is no longer this card's to shut or tell."""
+        board = LetGoWhileAsked(db_sessionmaker)
+        poller = poller_for(board, clock=Hourly())
+        await poller.run_once()
+        board.armed = True
+
+        with caplog.at_level("INFO", logger=POLLER):
+            await poller.run_once()
+
+        assert said_in(threads, draft_thread) == []
+        assert threads.shut_calls == []
+        assert not any("was let go of" in line for line in logged(caplog))
+
+
+class LetGoWhileAsked(FakeBoard):
+    """A board whose card is let go of elsewhere while GitHub is asked about it, once armed."""
+
+    def __init__(self, sessionmaker: async_sessionmaker[AsyncSession]) -> None:
+        super().__init__()
+        self._sessionmaker = sessionmaker
+        self.armed = False
+
+    async def read_card(self, owner: str, project_number: int, card_id: int) -> BoardItem | None:
+        if self.armed:
+            await let_go_elsewhere(self._sessionmaker, card_id)
+        return await super().read_card(owner, project_number, card_id)
+
 
 class TestAThreadThatTurnedStateOff:
     """Issue #163. A card archived, restored, deleted or converted is the board's answer to
@@ -3815,23 +4186,33 @@ class TestAThreadThatTurnedStateOff:
         return draft_thread
 
     async def test_an_archived_card_is_shut_once_and_says_nothing(
-        self, quiet_thread: int, poller_for, threads: FakeThreadGateway
+        self, quiet_thread: int, poller_for, threads: FakeThreadGateway, caplog
     ) -> None:
-        await poller_for(FakeBoard(card(item_id=CARD, archived=True))).run_once()
+        with caplog.at_level("INFO", logger=POLLER):
+            await poller_for(FakeBoard(card(item_id=CARD, archived=True))).run_once()
 
         assert said_in(threads, quiet_thread) == []
+        assert (
+            f"thread {quiet_thread} has state off, so this did not tell thread {quiet_thread} "
+            "its card was archived"
+        ) in logged(caplog)
         thread = threads.threads[quiet_thread]
         assert (thread.locked, thread.archived) == (True, True)
         assert threads.shut_calls == [(quiet_thread, True)]
 
     async def test_a_restored_card_is_opened_again_and_says_nothing(
-        self, quiet_thread: int, poller_for, threads: FakeThreadGateway
+        self, quiet_thread: int, poller_for, threads: FakeThreadGateway, caplog
     ) -> None:
         await poller_for(FakeBoard(card(item_id=CARD, archived=True))).run_once()
 
-        await poller_for(FakeBoard(card(item_id=CARD))).run_once()
+        with caplog.at_level("INFO", logger=POLLER):
+            await poller_for(FakeBoard(card(item_id=CARD))).run_once()
 
         assert said_in(threads, quiet_thread) == []
+        assert (
+            f"thread {quiet_thread} has state off, so this did not tell thread {quiet_thread} "
+            "its card is back on the board"
+        ) in logged(caplog)
         thread = threads.threads[quiet_thread]
         assert (thread.locked, thread.archived) == (False, False)
 
@@ -3841,12 +4222,18 @@ class TestAThreadThatTurnedStateOff:
         poller_for,
         threads: FakeThreadGateway,
         db_session: AsyncSession,
+        caplog,
     ) -> None:
         poller = poller_for(FakeBoard(), clock=Hourly())
-        await poller.run_once()
-        await poller.run_once()
+        with caplog.at_level("INFO", logger=POLLER):
+            await poller.run_once()
+            await poller.run_once()
 
         assert said_in(threads, quiet_thread) == []
+        assert (
+            f"thread {quiet_thread} has state off, so this did not tell thread {quiet_thread} "
+            "its card was deleted"
+        ) in logged(caplog)
         row = await ticket(db_session)
         assert row is not None
         assert (row.github_state, row.discord_thread_id) == ("deleted", None)
@@ -3859,12 +4246,17 @@ class TestAThreadThatTurnedStateOff:
         poller_for,
         threads: FakeThreadGateway,
         db_session: AsyncSession,
+        caplog,
     ) -> None:
-        await poller_for(
-            FakeBoard(wraps(ObjectType.ISSUE, ISSUE_BEHIND_IT, item_id=CARD))
-        ).run_once()
+        converted = wraps(ObjectType.ISSUE, ISSUE_BEHIND_IT, item_id=CARD)
+        with caplog.at_level("INFO", logger=POLLER):
+            await poller_for(FakeBoard(converted)).run_once()
 
         assert said_in(threads, quiet_thread) == []
+        assert (
+            f"thread {quiet_thread} has state off, so this did not hand thread {quiet_thread} "
+            f"over to {converted.html_url}"
+        ) in logged(caplog)
         row = await ticket(db_session)
         assert row is not None and row.discord_thread_id is None
         thread = threads.threads[quiet_thread]
@@ -3923,6 +4315,25 @@ class TestACardTheReadMissed:
         assert (row.github_state, row.discord_thread_id) == ("open", draft_thread)
         assert "could not ask GitHub about card" in caplog.text
 
+    async def test_a_question_github_could_not_answer_waits_its_turn_again(
+        self, draft_thread: int, poller_for
+    ) -> None:
+        """Counted as asked before the answer, so a GitHub that is down is not asked on every
+        pass the spacing allows."""
+        clock = Clock()
+        board = FakeBoard()
+        board.card_error = GitHubUnavailableError("Server Error")
+        poller = poller_for(board, clock=clock)
+        await poller.run_once()
+
+        clock.advance(CARD_READ_SPACING_SECONDS)
+        await poller.run_once()
+        assert len(board.card_reads) == 1, "a failed question was asked again before its wait"
+
+        clock.advance(MISSED_CARD_RECHECK_SECONDS - CARD_READ_SPACING_SECONDS)
+        await poller.run_once()
+        assert len(board.card_reads) == 2
+
     async def test_a_refusal_is_not_a_deletion(
         self, draft_thread: int, poller_for, db_session: AsyncSession
     ) -> None:
@@ -3936,12 +4347,41 @@ class TestACardTheReadMissed:
         assert row is not None
         assert (row.github_state, row.discord_thread_id) == ("open", draft_thread)
 
-    async def test_a_rate_limit_ends_the_pass(self, draft_thread: int, poller_for) -> None:
-        board = FakeBoard()
+    async def test_a_rate_limit_holds_the_board_and_the_pass_goes_on(
+        self, draft_thread: int, poller_for, threads: FakeThreadGateway, db_session: AsyncSession
+    ) -> None:
+        """The question spends the linker's budget, as the listing does, so its limit holds this
+        board alone. The listing already came back, and the rest of the pass is Discord and the
+        installation, so it still runs: a new card on the board is mirrored all the same."""
+        board = FakeBoard(card(item_id=CARD + 1, title="A card added meanwhile"))
         board.card_error = GitHubRateLimitError("API rate limit exceeded", retry_after=60)
+        clock = Clock()
+        poller = poller_for(board, clock=clock)
 
-        with pytest.raises(GitHubRateLimitError):
-            await poller_for(board, clock=Hourly()).run_once()
+        assert await poller.run_once() == 1, "the rest of the pass did not run"
+        assert await thread_of(db_session, CARD + 1) is not None
+
+        clock.advance(59)
+        await poller.run_once()
+        assert len(board.reads) == 1, "the board was read inside the window GitHub named"
+
+        clock.advance(1)
+        await poller.run_once()
+        assert len(board.reads) == 2, "the board was held past its window"
+
+    async def test_a_rate_limit_does_not_cut_a_big_boards_slow_wait_short(
+        self, draft_thread: int, poller_for
+    ) -> None:
+        board = FakeBoard(cheap=False)
+        board.card_error = GitHubRateLimitError("API rate limit exceeded", retry_after=1)
+        clock = Clock()
+        poller = poller_for(board, clock=clock)
+
+        await poller.run_once()
+        clock.advance(UNVALIDATED_POLL_SECONDS - 1)
+        await poller.run_once()
+
+        assert len(board.reads) == 1, "a short limit put a big board back on the fast clock"
 
     async def test_a_card_that_became_an_issue_is_left_to_the_hand_over(
         self, draft_thread: int, poller_for, threads: FakeThreadGateway, db_session: AsyncSession
@@ -4039,6 +4479,56 @@ class TestOnlyThisBoardsCardsAreAskedAbout:
         assert board.card_reads == [("acme", PROJECT, CARD)]
 
 
+class BoardsApart(FakeBoard):
+    """Each board lists only its own cards. `FakeBoard` lists the same ones on every board."""
+
+    def __init__(self, boards: dict[tuple[str, int], list[BoardItem]]) -> None:
+        super().__init__()
+        self.boards = boards
+
+    async def list_board_items(self, owner: str, project_number: int) -> Sequence[BoardItem]:
+        self.reads.append((owner, project_number))
+        return list(self.boards.get((owner, project_number), []))
+
+
+class TestEachBoardSpacesItsOwnQuestions:
+    """The spacing is against the linker's budget, and each board is read under whoever linked it,
+    so one board's question never makes another board wait."""
+
+    async def test_two_boards_are_both_asked_in_one_pass(
+        self,
+        registered: Repository,
+        board_channel: None,
+        poller_for,
+        db_session: AsyncSession,
+    ) -> None:
+        other = await register_repository(
+            db_session, guild_id=2, channel_id=500, github_repo_id=999, repo_name="other/repo"
+        )
+        await map_channel(db_session, other, ObjectType.TICKET, channel_id=TICKET_CHANNEL + 1)
+        await link_board(db_session, other, project_number=PROJECT + 1)
+        on_other = f"https://github.com/users/other/projects/{PROJECT + 1}"
+        other_card = replace(card(item_id=CARD + 1), html_url=on_other)
+        await poller_for(
+            BoardsApart(
+                {
+                    (payloads.OWNER, PROJECT): [card(item_id=CARD)],
+                    ("other", PROJECT + 1): [other_card],
+                }
+            )
+        ).run_once()
+        assert await thread_of(db_session, CARD) is not None
+        assert await thread_of(db_session, CARD + 1) is not None
+        board = FakeBoard()
+
+        await poller_for(board, clock=Clock()).run_once()
+
+        assert sorted(board.card_reads) == [
+            (payloads.OWNER, PROJECT, CARD),
+            ("other", PROJECT + 1, CARD + 1),
+        ]
+
+
 class TestABotOutOfItsServer:
     """Discord refuses a bot that has been removed exactly as it refuses a missing permission, and
     that refusal is written off - so while the bot is out, nothing is tried, and nothing is
@@ -4103,6 +4593,29 @@ class TestABotOutOfItsServer:
         await poller_for(FakeBoard(card(item_id=CARD, archived=True))).run_once()
 
         assert threads.shut_calls == []
+
+    async def test_a_missing_card_is_not_asked_about_or_let_go(
+        self, draft_thread: int, poller_for, threads: FakeThreadGateway, db_session: AsyncSession
+    ) -> None:
+        """Two answers of "no such card" would let its thread go, and the shut that goes with it
+        is one Discord would refuse and the poller would write off."""
+        threads.removed_from = {1}
+        board = FakeBoard()
+        poller = poller_for(board, clock=Hourly())
+        for _ in range(3):
+            await poller.run_once()
+
+        assert board.card_reads == []
+        assert threads.shut_calls == []
+        assert said_in(threads, draft_thread) == []
+        row = await ticket(db_session)
+        assert row is not None
+        assert (row.github_state, row.discord_thread_id) == ("open", draft_thread)
+
+        threads.removed_from = set()
+        await poller.run_once()
+
+        assert board.card_reads == [(payloads.OWNER, PROJECT, CARD)]
 
 
 class TestKeepingACardsBoardPage:
@@ -4240,3 +4753,81 @@ class TestOneCardsSurpriseIsOnlyThatCard:
             await poller_for(missing(card(item_id=CARD, archived=True))).run_once()
 
         assert f"could not follow card {CARD}" in caplog.text
+
+
+class TestWhatFollowingACardSaysInTheLog:
+    """Issue #198. The lines an operator reads to learn what became of a card's thread, at INFO
+    and under the poller's own logger, word for word."""
+
+    async def test_an_archived_card(self, draft_thread: int, poller_for, caplog) -> None:
+        with caplog.at_level("INFO", logger=POLLER):
+            await poller_for(FakeBoard(card(item_id=CARD, archived=True))).run_once()
+
+        assert f"card {CARD} was archived, so thread {draft_thread} was shut" in logged(caplog)
+
+    async def test_a_deleted_card_is_said_at_each_of_its_two_answers(
+        self, draft_thread: int, poller_for, caplog
+    ) -> None:
+        poller = poller_for(FakeBoard(), clock=Hourly())
+
+        with caplog.at_level("INFO", logger=POLLER):
+            await poller.run_once()
+            first = logged(caplog)
+            await poller.run_once()
+
+        asked_again = (
+            f"card {CARD} is not on its board any more; asking once more before letting thread "
+            f"{draft_thread} go"
+        )
+        let_go = f"card {CARD} was deleted from the board, so thread {draft_thread} was let go of"
+        assert asked_again in first and let_go not in first
+        assert let_go in logged(caplog)
+
+
+class TestARelinkTypedInAnotherCase:
+    """GitHub logins are case-insensitive, so a board relinked as `canon-regularis` is the board
+    that was linked as `Canon-Regularis`, and keeps the clocks the poller holds for it."""
+
+    async def test_the_cards_asked_about_share_one_spacing(
+        self,
+        draft_thread: int,
+        poller_for,
+        registered: Repository,
+        db_session: AsyncSession,
+    ) -> None:
+        clock = Clock()
+        board = FakeBoard()
+        poller = poller_for(board, clock=clock)
+        await poller.run_once()
+        await link_board(db_session, registered, project_owner=payloads.OWNER.lower())
+
+        clock.advance(CARD_READ_SPACING_SECONDS - 1)
+        await poller.run_once()
+        assert len(board.card_reads) == 1, "the relink asked inside the board's spacing"
+
+        clock.advance(1)
+        await poller.run_once()
+        assert board.card_reads[1] == (payloads.OWNER.lower(), PROJECT, CARD)
+
+    async def test_a_big_board_stays_on_its_slow_clock(
+        self,
+        board_channel: None,
+        poller_for,
+        registered: Repository,
+        db_session: AsyncSession,
+    ) -> None:
+        clock = Clock()
+        board = FakeBoard(cheap=False)
+        poller = poller_for(board, clock=clock)
+        await poller.run_once()
+        await link_board(db_session, registered, project_owner=payloads.OWNER.lower())
+
+        clock.advance(UNVALIDATED_POLL_SECONDS - 1)
+        await poller.run_once()
+        assert board.reads == [(payloads.OWNER, PROJECT)], (
+            "the relink was read at the fast interval"
+        )
+
+        clock.advance(1)
+        await poller.run_once()
+        assert board.reads[1] == (payloads.OWNER.lower(), PROJECT)

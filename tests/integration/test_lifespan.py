@@ -14,7 +14,7 @@ from shannon.config import Settings
 from shannon.container import Container, build_container
 from shannon.runtime import lifespan as lifespan_module
 from shannon.runtime.lifespan import build_lifespan
-from shannon.services.delivery.worker import ReadyCheck
+from shannon.services.stopping import ReadyCheck
 from tests.fakes.github import ClosingGitHub
 from tests.fakes.threads import FakeThreadGateway
 from tests.support.waiting import until

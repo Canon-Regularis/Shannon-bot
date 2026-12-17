@@ -13,8 +13,11 @@ So an unusable key answers "boards are off", loudly, and the process carries on.
 from __future__ import annotations
 
 import pytest
+from cryptography.fernet import Fernet
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from shannon.services.board_credentials import BoardCredentials, _cipher
+from shannon.db.stores.board_authorizations import HeldAuthorization
+from shannon.services.board_credentials import BoardCredentials, Granted, _cipher
 from tests.support.credentials import BOARD_KEY, OTHER_BOARD_KEY
 
 
@@ -31,9 +34,9 @@ class TestWhetherADeploymentCanKeepOne:
         ids=["unset", "whitespace", "comma", "commas", "prose", "quoted"],
     )
     def test_nothing_usable_cannot(self, keys: str) -> None:
-        """Every shape of nothing, and the one that actually happens: a key pasted with the quotes
-        still around it, which is a string Fernet refuses rather than a string of the wrong
-        length."""
+        """Every shape of nothing, and text that is not a key at all, quoted or not. A real key
+        with quotes around it is not in this list: Fernet's base64 decoding drops the quotes, so
+        that one works."""
         assert BoardCredentials(None, keys=keys).usable is False  # type: ignore[arg-type]
 
     def test_a_usable_key_beside_a_broken_one_still_works(self) -> None:
@@ -58,8 +61,8 @@ class TestWhatAnUnusableKeyIsReportedAs:
         assert "Fernet.generate_key()" in caplog.text
 
     def test_a_broken_key_is_never_itself_logged(self, caplog: pytest.LogCaptureFixture) -> None:
-        """A malformed key is still somebody's attempt at a secret, and the commonest malformation
-        is a real key with punctuation around it."""
+        """A malformed key is still somebody's attempt at a secret. The quoted key here is in fact
+        accepted, so nothing is logged at all."""
         with caplog.at_level("DEBUG"):
             _cipher(f"'{BOARD_KEY}'")
 
@@ -101,3 +104,45 @@ class TestTheCipherItself:
         assert rotated is not None
         assert newest is not None
         assert newest.decrypt(rotated.encrypt(b"gho_abc")) == b"gho_abc"
+
+
+class TestADamagedRow:
+    """A row this deployment did not write can hold anything. It reads as absent, like a row under
+    a key that is gone. Raising instead stops the poller for every board after this one."""
+
+    @pytest.mark.parametrize(
+        "secret",
+        [
+            "gAAAAébc",
+            # A real token whose plaintext is not UTF-8, which only a foreign writer can make.
+            Fernet(BOARD_KEY).encrypt(b"\xff\xfe").decode("ascii"),
+        ],
+        ids=["not-ascii", "not-utf-8"],
+    )
+    def test_it_reads_as_absent_and_is_said_once(
+        self, secret: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Never opened: deciding what a row means needs no database.
+        credentials = BoardCredentials(async_sessionmaker(), keys=BOARD_KEY)
+        held = HeldAuthorization(secret=secret, github_login="octocat", github_user_id=1)
+
+        with caplog.at_level("WARNING"):
+            assert credentials._opened(held, guild_id=1, discord_user_id=555) is None
+
+        assert caplog.text.count("counts as absent") == 1
+
+
+class TestAGrantedToken:
+    """The plaintext acts as the person. A careless `%r`, an assertion diff or a traceback that
+    shows locals must not print it."""
+
+    def test_it_stays_out_of_repr_and_str(self) -> None:
+        granted = Granted(token="gho_x", github_login="a", github_user_id=1)
+
+        assert "gho_x" not in repr(granted)
+        assert "gho_x" not in str(granted)
+
+    def test_it_still_counts_for_equality(self) -> None:
+        assert Granted(token="gho_x", github_login="a", github_user_id=1) != Granted(
+            token="gho_y", github_login="a", github_user_id=1
+        )

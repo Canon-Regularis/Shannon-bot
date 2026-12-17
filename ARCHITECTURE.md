@@ -73,6 +73,8 @@ shannon/
     delivery/   the queue and the worker that drains it
     reminders/  writing a reminder down, and sending it when it falls due
     transcripts/  logging a Discord conversation and publishing it to GitHub
+    locating.py   which thread an item is in, and which item a thread is
+    stopping.py   how the worker, the poller, the flusher and the sender are asked to stop
     ...         boards, linking, verification (sign-in links), registration, reviews, notes and more
   api/          the FastAPI app and its routes: webhooks, health, OAuth sign-in
   commands/     the slash commands, which drive services the way the routes do
@@ -87,9 +89,9 @@ an adapter.
 
 ### The import rule
 
-The rule is mostly kept by hand. Three tests check `config.py`, `domain/` and `github/`, and nothing
-checks the other layers. #203 is a draft issue that proposes a checker for all of them. These things
-hold it:
+The rule is mostly kept by hand. Four tests check `config.py`, `domain/`, `github/` and `services/`,
+and nothing checks the other layers. #203 is a draft issue that proposes a checker for all of them.
+These things hold it:
 
 - `domain/` imports nothing but the standard library and itself. This lets the unit tests run with
   no database and no network. A test checks it
@@ -100,6 +102,11 @@ hold it:
   database. It reads what GitHub says, and a service writes it down: the account-to-installation
   map is kept by [services/installations.py](shannon/services/installations.py). A test checks it
   ([test_github_imports_no_database.py](tests/unit/github/test_github_imports_no_database.py)).
+- `services/` imports nothing above it: not `api/`, `commands/`, `runtime/`, `container.py` or
+  `main.py`, and not discord.py, FastAPI, Starlette or uvicorn. Its one `httpx` import is the
+  sign-in flow's. `db/` and `discord_bot/` never import services. Inside services, `sync/` never
+  imports the workflow, which drives it. A test checks all three
+  ([test_services_import_nothing_above_them.py](tests/unit/services/test_services_import_nothing_above_them.py)).
 - Libraries stay in their layer:
   - FastAPI is only used by `api/`, `runtime/` and `main.py`.
   - discord.py is only imported by `discord_bot/` and `commands/`.
@@ -251,7 +258,7 @@ is no gateway and no reminder sender, and with `SHANNON_POLL_BOARDS` off there i
 | --- | --- | --- | --- |
 | Discord gateway | The bot's connection to Discord. discord.py reconnects a dropped one by itself | Always | The process stops itself, and Docker restarts it |
 | Delivery worker | Works the webhook queue. Once an hour it also prunes (deletes) old deliveries and spent sign-in links | Every 2 s when idle | The process stops itself, and Docker restarts it |
-| Board poller ([services/projects.py](shannon/services/projects.py)) | Reads every linked project board and syncs card moves | Every 2 s. A board too big for one page is read every 60 s, and the others keep 2 s | Logged, shown in `/health`, not restarted |
+| Board poller ([services/projects.py](shannon/services/projects.py), [services/card_fates.py](shannon/services/card_fates.py)) | Reads every linked project board and syncs card moves. Follows a mirrored draft card that is archived, restored or deleted. A board whose GitHub or Discord call fails is logged, and the boards after it are still read | Every 2 s. A board too big for one page is read every 60 s. A board whose own read hits GitHub's rate limit is held until the limit is over. The others keep 2 s. A rate limit on moving a card is the App's, so it holds every board | Logged, shown in `/health`, not restarted |
 | Transcript flusher ([services/transcripts/flush.py](shannon/services/transcripts/flush.py)) | Publishes logged Discord conversations to GitHub as one comment per batch | Checks every 5 s | Logged, shown in `/health`, not restarted |
 | Reminder sender ([services/reminders/send.py](shannon/services/reminders/send.py)) | Sends `/remind` reminders when they fall due | Checks every 5 s | Logged, shown in `/health`, not restarted |
 
@@ -282,7 +289,10 @@ connection after the cancel can take longer. Until startup is over the process s
 acts on no stop signal.
 
 The worker waits for the gateway before its first batch, because a delivery tried before Discord
-connects only burns an attempt. It waits 5 minutes at most, then works the queue anyway.
+connects only burns an attempt. It waits 5 minutes at most, then works the queue anyway. The
+reminder sender waits for the gateway too, with no limit. The four loops share one stop signal,
+`StopSignal` in [services/stopping.py](shannon/services/stopping.py), so a stop ends a wait for the
+gateway, or a wait between passes, at once.
 
 Shutdown starts with a SIGTERM, from Docker or from the process itself. The steps run one after
 another:
@@ -290,7 +300,7 @@ another:
 | Step | Longest wait |
 | --- | --- |
 | 1. uvicorn closes the port and waits for the requests still open. It cancels the rest | 10 s (`HTTP_GRACE_SECONDS`) |
-| 2. Ask all four loops (worker, poller, flusher, reminder sender) to stop, then wait for each in turn. The worker finishes the delivery in hand and hands back the ones it has not started | 5 s for each loop (`SHANNON_WORKER_SHUTDOWN_GRACE_SECONDS`), so 20 s |
+| 2. Ask all four loops (worker, poller, flusher, reminder sender) to stop, then wait for each in turn. The worker finishes the delivery in hand and hands back the ones it has not started. The flusher finishes the conversation in hand and starts no other | 5 s for each loop (`SHANNON_WORKER_SHUTDOWN_GRACE_SECONDS`), so 20 s |
 | 3. Cancel the loops still running, all together. A worker cut off here still hands back the rest of its batch | 12 s in all (`CANCEL_GRACE_SECONDS`) |
 | 4. Close the Discord client, then end the bot's task, then close the HTTP clients and the database pool | 5 s for each of the three (`CLOSE_SECONDS`) |
 

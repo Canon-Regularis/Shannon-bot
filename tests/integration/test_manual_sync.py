@@ -19,12 +19,16 @@ from shannon.domain.models import (
 )
 from shannon.github.errors import GitHubNotFoundError
 from shannon.github.urls import parse_pull_request_url
-from shannon.services.sync.items import ItemSyncService, SyncOutcome, SyncResult
+from shannon.services.sync.items import (
+    ItemSyncService,
+    SyncFailedError,
+    SyncOutcome,
+    SyncResult,
+)
 from shannon.services.sync.manual import (
     ManualSync,
-    SyncFailedError,
-    build_issue_sync,
-    build_pull_request_sync,
+    build_issue_link_sync,
+    build_pull_request_link_sync,
 )
 from tests.fakes.github import FakeGitHubClient
 from tests.fakes.threads import FakeThreadGateway
@@ -82,7 +86,7 @@ def manual(
     github: FakeGitHubClient,
     sync_service: ItemSyncService,
 ) -> ManualSync:
-    return build_pull_request_sync(db_sessionmaker, github, sync_service)
+    return build_pull_request_link_sync(db_sessionmaker, github, sync_service)
 
 
 async def test_a_valid_link_opens_a_thread(
@@ -211,6 +215,33 @@ class TestWhenACollaboratorBreaksItsWord:
 
         assert github.pull_request_calls == [], "GitHub was asked for an item with no number"
 
+    async def test_a_renamed_looking_link_with_no_number_is_refused_before_github(
+        self,
+        registered: Repository,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        db_session: AsyncSession,
+    ) -> None:
+        """A name that differs from the stored one sends the link through the rename check,
+        which asks GitHub and writes the new name. A link with no number must stop first."""
+        moved = replace(REPO, name="Shannon", html_url="https://github.com/Canon-Regularis/Shannon")
+        github = FakeGitHubClient(repositories={"canon-regularis/shannon": moved})
+        manual = self._manual(
+            db_sessionmaker,
+            github,
+            _Syncs(),
+            parse_link=lambda link: RepositoryRef(owner=payloads.OWNER, name="Shannon"),
+        )
+        repository_id = registered.id
+
+        with pytest.raises(UnparseableLinkError, match="has no pull request number"):
+            await manual.sync_link(guild_id=1, link=LINK)
+
+        assert github.repository_calls == [], "GitHub was asked about a link with no number"
+        db_session.expire_all()
+        stored = await db_session.get(Repository, repository_id)
+        assert stored is not None
+        assert stored.repo_name == "Canon-Regularis/Shannon-bot"
+
     async def test_nothing_to_sync_into_is_reported_as_a_missing_channel(
         self,
         registered: Repository,
@@ -282,11 +313,31 @@ class TestARenamedRepository:
         renamed: FakeGitHubClient,
         moved_link: str,
     ) -> None:
-        service = build_pull_request_sync(db_sessionmaker, renamed, sync_service)
+        service = build_pull_request_link_sync(db_sessionmaker, renamed, sync_service)
 
         outcome = await service.sync_link(guild_id=1, link=moved_link)
 
         assert outcome.thread_id is not None
+        assert outcome.full_name == "Canon-Regularis/Shannon"
+
+    async def test_a_link_under_the_old_name_is_answered_with_the_new_one(
+        self,
+        registered: Repository,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        sync_service: ItemSyncService,
+    ) -> None:
+        """The old name matches the stale row, and GitHub redirects the fetch to the new one.
+
+        The sync follows the rename, so the reply must not name a path GitHub has freed.
+        """
+        moved = replace(REPO, name="Shannon", html_url="https://github.com/Canon-Regularis/Shannon")
+        github = FakeGitHubClient(
+            pull_requests={("canon-regularis/shannon-bot", 7): replace(SNAPSHOT, repository=moved)}
+        )
+        service = build_pull_request_link_sync(db_sessionmaker, github, sync_service)
+
+        outcome = await service.sync_link(guild_id=1, link=LINK)
+
         assert outcome.full_name == "Canon-Regularis/Shannon"
 
     async def test_the_stored_name_is_brought_up_to_date(
@@ -298,7 +349,7 @@ class TestARenamedRepository:
         renamed: FakeGitHubClient,
         moved_link: str,
     ) -> None:
-        service = build_pull_request_sync(db_sessionmaker, renamed, sync_service)
+        service = build_pull_request_link_sync(db_sessionmaker, renamed, sync_service)
         repository_id = registered.id
 
         await service.sync_link(guild_id=1, link=moved_link)
@@ -329,7 +380,7 @@ class TestARenamedRepository:
             pull_requests={("someone-else/shannon-bot", 7): replace(SNAPSHOT, repository=moved)},
             repositories={"someone-else/shannon-bot": moved},
         )
-        service = build_pull_request_sync(db_sessionmaker, github, sync_service)
+        service = build_pull_request_link_sync(db_sessionmaker, github, sync_service)
         repository_id = registered.id
 
         await service.sync_link(
@@ -362,7 +413,7 @@ class TestARenamedRepository:
             pull_requests={("canon-renamed/shannon-bot", 7): replace(SNAPSHOT, repository=moved)},
             repositories={"canon-renamed/shannon-bot": moved},
         )
-        service = build_pull_request_sync(db_sessionmaker, github, sync_service)
+        service = build_pull_request_link_sync(db_sessionmaker, github, sync_service)
         repository_id = registered.id
 
         await service.sync_link(
@@ -411,7 +462,7 @@ class TestARenamedRepository:
             return answer
 
         renamed.get_repository = unregister_mid_call
-        manual = build_pull_request_sync(db_sessionmaker, renamed, _Syncs())
+        manual = build_pull_request_link_sync(db_sessionmaker, renamed, _Syncs())
 
         outcome = await manual.sync_link(guild_id=1, link=moved_link)
 
@@ -427,7 +478,7 @@ class TestARenamedRepository:
     ) -> None:
         elsewhere = replace(REPO, github_repo_id=999999, owner="someone", name="else")
         github = FakeGitHubClient(repositories={"someone/else": elsewhere})
-        service = build_pull_request_sync(db_sessionmaker, github, sync_service)
+        service = build_pull_request_link_sync(db_sessionmaker, github, sync_service)
 
         with pytest.raises(RepositoryMismatchError, match="not someone/else"):
             await service.sync_link(guild_id=1, link="https://github.com/someone/else/pull/7")
@@ -438,7 +489,7 @@ class TestARenamedRepository:
         db_sessionmaker: async_sessionmaker[AsyncSession],
         sync_service: ItemSyncService,
     ) -> None:
-        service = build_pull_request_sync(db_sessionmaker, FakeGitHubClient(), sync_service)
+        service = build_pull_request_link_sync(db_sessionmaker, FakeGitHubClient(), sync_service)
 
         with pytest.raises(RepositoryMismatchError):
             await service.sync_link(guild_id=1, link="https://github.com/nobody/nothing/pull/7")
@@ -447,7 +498,7 @@ class TestARenamedRepository:
 class TestSyncingAnIssueByLink:
     """The /issue service path, which no test had ever constructed.
 
-    FakeGitHubClient had no get_issue, so nothing could drive build_issue_sync at all, and the
+    FakeGitHubClient had no get_issue, so nothing could drive build_issue_link_sync at all, and the
     Protocol being structural meant nothing complained. /pr was covered throughout.
     """
 
@@ -465,7 +516,7 @@ class TestSyncingAnIssueByLink:
         issue_github: FakeGitHubClient,
         issue_service: ItemSyncService,
     ) -> ManualSync:
-        return build_issue_sync(db_sessionmaker, issue_github, issue_service)
+        return build_issue_link_sync(db_sessionmaker, issue_github, issue_service)
 
     async def test_a_valid_link_opens_a_thread(
         self, registered: Repository, issues: ManualSync, threads: FakeThreadGateway
@@ -562,7 +613,7 @@ class TestTheNameTakenBySomebodyElse:
         somebody_elses: FakeGitHubClient,
         db_session: AsyncSession,
     ) -> None:
-        service = build_pull_request_sync(db_sessionmaker, somebody_elses, sync_service)
+        service = build_pull_request_link_sync(db_sessionmaker, somebody_elses, sync_service)
 
         with pytest.raises(RepositoryMismatchError, match="different repository"):
             await service.sync_link(guild_id=1, link=LINK)
@@ -577,7 +628,7 @@ class TestTheNameTakenBySomebodyElse:
         somebody_elses: FakeGitHubClient,
     ) -> None:
         """Refusing without saying what happened leaves the admin re-pasting the same link."""
-        service = build_pull_request_sync(db_sessionmaker, somebody_elses, sync_service)
+        service = build_pull_request_link_sync(db_sessionmaker, somebody_elses, sync_service)
 
         with pytest.raises(RepositoryMismatchError) as refusal:
             await service.sync_link(guild_id=1, link=LINK)
