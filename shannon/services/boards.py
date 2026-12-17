@@ -271,7 +271,7 @@ class BoardLinkingService:
                 repository = await RepositoryStore(session).get_by_guild(guild_id)
                 if repository is None:
                     return ()
-                owner = repository.repo_name.partition("/")[0]
+                owner = board_owner(project_owner=None, repo_name=repository.repo_name)
         return await self._boards.listed(owner, guild_id=guild_id, member=acting)
 
     async def assign(
