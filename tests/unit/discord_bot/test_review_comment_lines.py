@@ -7,6 +7,7 @@ somebody chose to be awkward about.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 
@@ -39,9 +40,9 @@ COMMENT = ReviewCommentSnapshot(
 )
 
 
-def said(snapshot: ReviewCommentSnapshot, **kwargs: object) -> str:
+def said(snapshot: ReviewCommentSnapshot, mentions: Mapping[str, int] | None = None) -> str:
     """The heading, which is where the file and the line are."""
-    return format_review_comment(snapshot, **kwargs).blocks[0].text
+    return format_review_comment(snapshot, mentions=mentions).blocks[0].text
 
 
 class TestWhereTheCommentIs:

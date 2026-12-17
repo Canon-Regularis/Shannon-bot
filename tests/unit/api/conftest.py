@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from tests.support.webhooks import RecordingHandler
+from tests.fakes.handlers import RecordingHandler
 
 
 @pytest.fixture

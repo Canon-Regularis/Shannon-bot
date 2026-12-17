@@ -8,7 +8,8 @@ from pydantic import SecretStr
 from shannon.api.routes.webhooks import MAX_BODY_BYTES
 from shannon.config import Settings
 from shannon.github.webhooks.signature import sign
-from tests.support.webhooks import SECRET, RecordingHandler, build_client, post
+from tests.fakes.handlers import RecordingHandler
+from tests.support.webhooks import SECRET, build_client, post
 
 WEBHOOKS = "shannon.api.routes.webhooks"
 

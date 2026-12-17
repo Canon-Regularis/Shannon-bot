@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
+from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
@@ -13,8 +18,17 @@ from shannon.api.app import create_app
 from shannon.config import Settings
 from shannon.container import Container, build_container
 from shannon.runtime import lifespan as lifespan_module
-from shannon.runtime.lifespan import build_lifespan
+from shannon.runtime.lifespan import (
+    FlushesTranscripts,
+    Gateway,
+    PollsABoard,
+    ReloadsConversations,
+    RunsDeliveries,
+    SendsReminders,
+    build_lifespan,
+)
 from shannon.services.stopping import ReadyCheck
+from shannon.services.verification import GitHubIdentityVerification
 from tests.fakes.github import ClosingGitHub
 from tests.fakes.threads import FakeThreadGateway
 from tests.support.waiting import until
@@ -123,20 +137,57 @@ class FakeConversations:
             raise self.fails
 
 
-def container_for(engine: AsyncEngine, worker: FakeWorker, github: ClosingGitHub) -> Container:
+@dataclass
+class Swapped:
+    """The real Container as the lifespan is handed it, with the parts a test swaps laid over it.
+
+    The parts a test swaps are fields here, and every other one is read off the real Container.
+    The lifespan is handed `ProcessParts`, so a part added to that tomorrow is refused here by the
+    type checker until it is read through as well, rather than left out without anybody noticing.
+    """
+
+    real: Container
+    worker: RunsDeliveries
+    poller: PollsABoard
+    conversations: ReloadsConversations
+    reminders: SendsReminders
+
+    @property
+    def engine(self) -> AsyncEngine:
+        return self.real.engine
+
+    @property
+    def flusher(self) -> FlushesTranscripts:
+        return self.real.flusher
+
+    @property
+    def verification(self) -> GitHubIdentityVerification | None:
+        return self.real.verification
+
+    async def aclose(self) -> None:
+        await self.real.aclose()
+
+
+def container_for(engine: AsyncEngine, worker: FakeWorker, github: ClosingGitHub) -> Swapped:
     """The real Container, with only the worker swapped.
 
     A hand-rolled stand-in holding the attributes the lifespan uses today would silently stop
-    covering whatever gets added tomorrow.
+    covering whatever gets added tomorrow. Laid over rather than written into, because the
+    Container's fields hold the real types and a fake is none of them.
     """
     container = build_container(
         threads=FakeThreadGateway(),
-        settings=Settings(github_webhook_secret="x"),
+        settings=Settings(github_webhook_secret=SecretStr("x")),
         engine=engine,
         github=github,
     )
-    container.worker = worker
-    return container
+    return Swapped(
+        real=container,
+        worker=worker,
+        poller=container.poller,
+        conversations=container.conversations,
+        reminders=container.reminders,
+    )
 
 
 @pytest.fixture
@@ -151,7 +202,9 @@ async def migrated(db_engine: AsyncEngine) -> AsyncEngine:
 
 def settings_with(token: str = "") -> Settings:
     return Settings(
-        github_webhook_secret="x", discord_token=token, worker_shutdown_grace_seconds=0.05
+        github_webhook_secret=SecretStr("x"),
+        discord_token=SecretStr(token),
+        worker_shutdown_grace_seconds=0.05,
     )
 
 
@@ -170,7 +223,12 @@ class Halts:
         self.asked += 1
 
 
-async def runbuild_lifespan(bot: Any, container: Any, settings: Settings, halt: Any = None):
+async def runbuild_lifespan(
+    bot: Gateway,
+    container: Swapped,
+    settings: Settings,
+    halt: Callable[[], None] | None = None,
+) -> tuple[FastAPI, AbstractAsyncContextManager[None]]:
     app = create_app(settings=settings)
     return app, build_lifespan(bot, container, settings, halt or Halts())(app)
 
@@ -225,24 +283,26 @@ class TestStartingUp:
         """
         monkeypatch.setattr(lifespan_module, "STARTUP_CHECK_SECONDS", 0.05)
 
-        class NeverAnswers:
-            def connect(self):
-                return self
-
-            async def __aenter__(self):
-                await asyncio.Event().wait()
-
-            async def __aexit__(self, *exc: object) -> None:
-                return None
+        # A server that takes the connection and then answers nothing at all: the case itself
+        # rather than a stand-in for the engine, so asyncpg is left waiting on a reply that never
+        # comes, the way it would be against the real thing.
+        loop = asyncio.get_running_loop()
+        quiet = await loop.create_server(asyncio.Protocol, "127.0.0.1", 0)
+        port: int = quiet.sockets[0].getsockname()[1]
+        engine = create_async_engine(f"postgresql+asyncpg://nobody:nobody@127.0.0.1:{port}/nothing")
 
         # The outer bound only stops this test hanging for ever if the deadline is not there.
         # What says the deadline fired is that it fired a hundred times sooner, so the elapsed
         # time is the assertion: `wait_for` raises the same TimeoutError and proves nothing.
-        started = asyncio.get_running_loop().time()
-        with pytest.raises(TimeoutError):
-            await asyncio.wait_for(lifespan_module.require_database(NeverAnswers()), timeout=5)
+        started = loop.time()
+        try:
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(lifespan_module.require_database(engine), timeout=5)
 
-        assert asyncio.get_running_loop().time() - started < 1, "it waited on the outer bound"
+            assert loop.time() - started < 1, "it waited on the outer bound"
+        finally:
+            quiet.close()
+            await engine.dispose()
 
     async def test_without_a_token_the_worker_still_runs(self, migrated: AsyncEngine) -> None:
         worker = FakeWorker()
@@ -405,7 +465,9 @@ class TestShuttingDown:
         """
         worker = FakeWorker()
         bot = FakeBot()
-        settings = Settings(github_webhook_secret="x", discord_token="a-token")
+        settings = Settings(
+            github_webhook_secret=SecretStr("x"), discord_token=SecretStr("a-token")
+        )
         _, lifespan = await runbuild_lifespan(
             bot, container_for(migrated, worker, ClosingGitHub()), settings
         )
@@ -688,10 +750,10 @@ class FakeSender:
             await asyncio.sleep(0.01)
 
 
-def container_sending(engine: AsyncEngine, sender: FakeSender) -> tuple[Container, FakeWorker]:
+def container_sending(engine: AsyncEngine, sender: FakeSender) -> tuple[Swapped, FakeWorker]:
     worker = FakeWorker()
     container = container_for(engine, worker, ClosingGitHub())
-    container.reminders = sender  # type: ignore[assignment]
+    container.reminders = sender
     return container, worker
 
 

@@ -86,7 +86,7 @@ async def test_a_burst_of_deliveries_still_leaves_one_item(
 
     failures = [r for r in results if isinstance(r, BaseException)]
     assert failures == [], f"a concurrent delivery raised: {failures}"
-    assert all(r.outcome is SyncOutcome.SYNCED for r in results)
+    assert all(r.outcome is SyncOutcome.SYNCED for r in results if not isinstance(r, BaseException))
     assert await db_session.scalar(select(func.count()).select_from(TrackedItem)) == 1
 
 
@@ -229,6 +229,7 @@ async def test_a_rename_does_not_take_back_a_ping_claimed_while_it_ran(
     service = build_item_sync(db_sessionmaker, FakeThreadGateway(), PullRequestPolicy())
     await service.sync(pr_event("opened"))
     item_id = await db_session.scalar(select(ItemAssignment.tracked_item_id))
+    assert item_id is not None
 
     may_read = asyncio.Event()
     claim_done = asyncio.Event()
@@ -267,6 +268,7 @@ async def test_a_rename_does_not_take_back_a_ping_claimed_while_it_ran(
     row = await db_session.scalar(
         select(ItemAssignment).where(ItemAssignment.role_type == ActorRole.REVIEWER)
     )
+    assert row is not None
     assert row.github_username == "mona-lisa", "the rename never landed, so this proves nothing"
     assert row.notified_at is not None, "the rename put the claim back and will ping them twice"
 
@@ -291,6 +293,7 @@ async def test_a_later_sync_cannot_push_the_high_water_mark_back_down(
     await service.sync(pr_event("opened", updated_at="2026-08-10T12:00:00Z"))
 
     item_id = await db_session.scalar(select(TrackedItem.id))
+    assert item_id is not None
 
     async with db_sessionmaker() as ahead, db_sessionmaker() as behind:
         await ahead.begin()
@@ -299,6 +302,8 @@ async def test_a_later_sync_cannot_push_the_high_water_mark_back_down(
         # Both read the same mark, because neither has written yet.
         newer = await TrackedItemStore(ahead).get_by_id(item_id)
         older = await TrackedItemStore(behind).get_by_id(item_id)
+        assert newer is not None and newer.github_updated_at is not None
+        assert older is not None and older.github_updated_at is not None
         assert as_utc(newer.github_updated_at) == as_utc(older.github_updated_at)
 
         TrackedItemStore(ahead).raise_updated_at(newer, datetime(2026, 8, 10, 18, 0, tzinfo=UTC))
@@ -310,6 +315,7 @@ async def test_a_later_sync_cannot_push_the_high_water_mark_back_down(
 
     db_session.expunge_all()
     stored = await db_session.scalar(select(TrackedItem.github_updated_at))
+    assert stored is not None
     assert as_utc(stored) == datetime(2026, 8, 10, 18, 0, tzinfo=UTC), (
         "an older sync pushed the mark back down, so the next late delivery reads as current"
     )
@@ -391,6 +397,7 @@ async def test_a_sync_decides_it_is_current_only_once_nobody_else_is_writing(
     assert result.outcome is SyncOutcome.STALE, "it decided from what it read before the write"
     db_session.expire_all()
     item = await db_session.scalar(select(TrackedItem))
+    assert item is not None and item.github_updated_at is not None
     assert as_utc(item.github_updated_at) == newer, "the older payload wrote over the newer one"
 
 
@@ -448,6 +455,7 @@ async def test_a_brand_new_item_is_judged_against_whoever_created_it_first(
 
     db_session.expire_all()
     stored = await db_session.scalar(select(TrackedItem))
+    assert stored is not None and stored.github_updated_at is not None
     assert stored.title == "What the newer delivery called it", "the older payload won"
     assert as_utc(stored.github_updated_at) == datetime(2026, 8, 10, 18, 0, 5, tzinfo=UTC)
 
@@ -558,6 +566,7 @@ async def test_a_brand_new_item_the_loser_knows_more_about_is_still_written(
     assert result.outcome is SyncOutcome.SYNCED, "the newer delivery was thrown away"
     db_session.expire_all()
     stored = await db_session.scalar(select(TrackedItem))
+    assert stored is not None and stored.github_updated_at is not None
     assert stored.title == "What it is really called"
     assert as_utc(stored.github_updated_at) == datetime(2026, 8, 10, 18, 0, 5, tzinfo=UTC)
 

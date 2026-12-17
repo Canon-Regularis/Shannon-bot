@@ -69,7 +69,8 @@ async def test_the_thread_ids_are_written_back(
     result = await sync_service.sync(pr_event("opened"))
 
     item = await db_session.scalar(select(TrackedItem))
-    assert result is not None and item is not None
+    assert result is not None
+    assert item is not None
     assert item.discord_thread_id == result.thread_id
     assert item.discord_message_id == result.message_id
 
@@ -101,7 +102,8 @@ async def test_the_discord_thread_id_survives_an_update(
     first = await sync_service.sync(pr_event("opened"))
     second = await sync_service.sync(pr_event("edited", title="Renamed"))
 
-    assert first is not None and second is not None
+    assert first is not None
+    assert second is not None
     assert second.thread_id == first.thread_id
     assert second.message_id == first.message_id
     assert len(threads.created) == 1
@@ -211,6 +213,7 @@ async def test_a_label_change_reaches_the_thread(
 ) -> None:
     result = await sync_service.sync(pr_event("opened"))
     assert result is not None
+    assert result.thread_id is not None
     assert "`backend`" in threads.metadata_of(result.thread_id)
 
     await sync_service.sync(
@@ -302,6 +305,7 @@ async def test_removing_a_reviewer_clears_them_from_the_thread(
     """The removed reviewer is named in the payload, and must not be put straight back."""
     result = await sync_service.sync(pr_event("opened"))
     assert result is not None
+    assert result.thread_id is not None
 
     payload = payloads.pull_request_event("review_request_removed", requested_reviewers=[])
     payload["requested_reviewer"] = payloads.user("monalisa", 200)

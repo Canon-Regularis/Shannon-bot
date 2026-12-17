@@ -92,7 +92,9 @@ def filled() -> BoardItem:
     )
 
 
-def wraps(kind: ObjectType, content_id: int, column: str = "Done", item_id: int = 700) -> BoardItem:
+def wraps(
+    kind: ObjectType, content_id: int, column: str | None = "Done", item_id: int = 700
+) -> BoardItem:
     """A card that wraps something already mirrored from its own webhooks.
 
     The counterpart to `card`, and the negative every ticket test needs: a scope that mirrors

@@ -207,6 +207,7 @@ class TestClosingATeamsRequest:
         """
         await notifying.sync(asked_of("backend", "design"))
         review = parse_review_event("submitted", payloads.pull_request_review_event("submitted"))
+        assert review is not None
 
         await ReviewRequestLedger(db_sessionmaker).fulfilled(review)
 
@@ -252,6 +253,7 @@ class TestClosingATeamsRequest:
         delivery captured before the review and retried after it still lists the team."""
         await notifying.sync(asked_of("backend"))
         review = parse_review_event("submitted", payloads.pull_request_review_event("submitted"))
+        assert review is not None
         await ReviewRequestLedger(db_sessionmaker).fulfilled(review)
         before = told(threads)
 
@@ -439,6 +441,7 @@ class TestATeamIsNotToldTwice:
         """
         await notifying.sync(asked_of("backend", "design"))
         review = parse_review_event("submitted", payloads.pull_request_review_event("submitted"))
+        assert review is not None
         await ReviewRequestLedger(db_sessionmaker).fulfilled(review)
         before = told(threads)
 
@@ -623,6 +626,7 @@ class TestATeamIsNotAPerson:
         await notifying.sync(asked_of("security"))
 
         thread = threads.created[0]
+        assert thread.metadata_message_id is not None
         block = thread.messages[thread.metadata_message_id]
         assert "**Reviewers:** security" in block
         assert "<@424242>" not in block, "a team was rendered as somebody who claimed its name"

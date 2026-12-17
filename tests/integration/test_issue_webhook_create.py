@@ -5,7 +5,6 @@ from collections.abc import AsyncIterator
 
 import pytest
 import pytest_asyncio
-from httpx import AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -14,7 +13,7 @@ from shannon.db.stores.user_links import UserLinkStore
 from shannon.domain.enums import ActorRole, ObjectType, Priority, Status
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
-from tests.support.stack import deliver, registered_stack
+from tests.support.stack import DeliveryClient, deliver, registered_stack
 
 pytestmark = pytest.mark.integration
 
@@ -22,13 +21,13 @@ pytestmark = pytest.mark.integration
 @pytest_asyncio.fixture
 async def client(
     db_engine: AsyncEngine, db_session: AsyncSession, threads: FakeThreadGateway
-) -> AsyncIterator[AsyncClient]:
+) -> AsyncIterator[DeliveryClient]:
     async with registered_stack(db_engine, db_session, threads) as client:
         yield client
 
 
 async def test_an_opened_issue_creates_a_thread(
-    client: AsyncClient, threads: FakeThreadGateway
+    client: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     response = await deliver(client, "issues", payloads.issue_event("opened"))
 
@@ -39,7 +38,7 @@ async def test_an_opened_issue_creates_a_thread(
 
 
 async def test_the_thread_is_named_after_the_issue(
-    client: AsyncClient, threads: FakeThreadGateway
+    client: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     await deliver(client, "issues", payloads.issue_event("opened"))
 
@@ -47,7 +46,7 @@ async def test_the_thread_is_named_after_the_issue(
 
 
 async def test_the_thread_opens_with_the_full_metadata_block(
-    client: AsyncClient, threads: FakeThreadGateway
+    client: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     await deliver(
         client, "issues", payloads.issue_event("opened", labels=[{"name": "priority: high"}])
@@ -68,7 +67,7 @@ async def test_the_thread_opens_with_the_full_metadata_block(
 
 
 async def test_the_tracked_item_is_written(
-    client: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+    client: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
 ) -> None:
     await deliver(client, "issues", payloads.issue_event("opened"))
 
@@ -83,7 +82,7 @@ async def test_the_tracked_item_is_written(
 
 
 async def test_the_author_and_assignees_are_recorded(
-    client: AsyncClient, db_session: AsyncSession
+    client: DeliveryClient, db_session: AsyncSession
 ) -> None:
     await deliver(client, "issues", payloads.issue_event("opened"))
 
@@ -95,7 +94,7 @@ async def test_the_author_and_assignees_are_recorded(
 
 
 async def test_the_assignee_is_reached_by_the_block_and_nothing_else(
-    client: AsyncClient, threads: FakeThreadGateway
+    client: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     """The block that opens a thread is a real message, so it notifies everyone it names. A
     second line saying the same thing reached the same person twice, which is issue #81."""
@@ -106,7 +105,7 @@ async def test_the_assignee_is_reached_by_the_block_and_nothing_else(
 
 
 async def test_a_linked_assignee_is_pinged_by_mention(
-    client: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+    client: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
 ) -> None:
     """A mention only notifies from a message Discord delivered. The opening block is sent, so
     the `<@id>` in it is the ping; every later block is an edit and reaches nobody."""
@@ -121,7 +120,7 @@ async def test_a_linked_assignee_is_pinged_by_mention(
     assert threads.posts == []
 
 
-async def test_the_delivery_is_logged(client: AsyncClient, db_session: AsyncSession) -> None:
+async def test_the_delivery_is_logged(client: DeliveryClient, db_session: AsyncSession) -> None:
     await deliver(client, "issues", payloads.issue_event("opened"), delivery="issue-1")
 
     event = await db_session.scalar(select(WebhookEvent))
@@ -131,7 +130,7 @@ async def test_the_delivery_is_logged(client: AsyncClient, db_session: AsyncSess
 
 
 async def test_the_same_delivery_twice_creates_one_thread(
-    client: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+    client: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
 ) -> None:
     payload = payloads.issue_event("opened")
     first = await deliver(client, "issues", payload, delivery="same")
@@ -144,7 +143,7 @@ async def test_the_same_delivery_twice_creates_one_thread(
 
 
 async def test_a_redelivery_under_a_new_id_still_creates_one_thread(
-    client: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+    client: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
 ) -> None:
     payload = payloads.issue_event("opened")
     await deliver(client, "issues", payload, delivery="one")
@@ -155,7 +154,7 @@ async def test_a_redelivery_under_a_new_id_still_creates_one_thread(
 
 
 async def test_an_unsigned_delivery_never_reaches_the_database(
-    client: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+    client: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
 ) -> None:
     response = await client.post(
         "/webhooks/github",
@@ -169,7 +168,7 @@ async def test_an_unsigned_delivery_never_reaches_the_database(
 
 
 async def test_an_issue_from_another_repository_is_ignored(
-    client: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+    client: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
 ) -> None:
     payload = payloads.issue_event("opened")
     payload["repository"]["id"] = 999999
@@ -181,7 +180,7 @@ async def test_an_issue_from_another_repository_is_ignored(
 
 
 async def test_an_out_of_scope_action_is_ignored(
-    client: AsyncClient, threads: FakeThreadGateway
+    client: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     response = await deliver(client, "issues", payloads.issue_event("milestoned"))
 

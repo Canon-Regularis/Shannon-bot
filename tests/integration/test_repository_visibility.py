@@ -32,15 +32,17 @@ GUILD = 1
 LINKER = 555
 
 
-async def a_repository(session: AsyncSession, **overrides: object):
-    arguments: dict[str, object] = {
-        "github_repo_id": 500,
-        "repo_name": "acme/widget",
-        "repo_url": "https://github.com/acme/widget",
-        "discord_guild_id": GUILD,
-    }
-    arguments.update(overrides)
-    return await RepositoryStore(session).add(**arguments)
+async def a_repository(
+    session: AsyncSession, *, private: bool | None = None, owner_id: int | None = None
+) -> Repository:
+    return await RepositoryStore(session).add(
+        github_repo_id=500,
+        repo_name="acme/widget",
+        repo_url="https://github.com/acme/widget",
+        discord_guild_id=GUILD,
+        private=private,
+        owner_id=owner_id,
+    )
 
 
 class TestWhatIsWrittenDownAtRegistration:

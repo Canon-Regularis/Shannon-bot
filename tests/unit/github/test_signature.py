@@ -144,9 +144,9 @@ class TestVerifyingAgainstSeveralSecrets:
         counted: list[str] = []
         real_sign = signature.sign
 
-        def counting(payload: bytes, secret: str) -> str:
+        def counting(body: bytes, secret: str) -> str:
             counted.append(secret)
-            return real_sign(payload, secret)
+            return real_sign(body, secret)
 
         signature.sign = counting
         try:

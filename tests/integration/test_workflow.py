@@ -208,10 +208,9 @@ class TestSettingAStatus:
     ) -> None:
         await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
 
-        assert (
-            "In review"
-            in threads.threads[thread_id].messages[threads.threads[thread_id].metadata_message_id]
-        )
+        metadata_message_id = threads.threads[thread_id].metadata_message_id
+        assert metadata_message_id is not None
+        assert "In review" in threads.threads[thread_id].messages[metadata_message_id]
 
     async def test_a_thread_that_belongs_to_nothing_is_refused(
         self, workflow: ItemWorkflow, registered: Repository
@@ -262,6 +261,7 @@ class TestFinishing:
         await workflow.set_status(thread_id=thread_id, status=Status.DONE)
 
         thread = threads.threads[thread_id]
+        assert thread.metadata_message_id is not None
         assert "Done" in thread.messages[thread.metadata_message_id]
 
     async def test_an_open_issue_is_sent_to_close_it_instead(
@@ -504,6 +504,7 @@ class TestTheAwkwardOnes:
         thread_id: int,
         github: FakeGitHubClient,
         db_sessionmaker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """GitHub is written before the stored copy, so the row can go in between. Deleted from
         inside the label write, which is where that gap actually is.
@@ -517,7 +518,7 @@ class TestTheAwkwardOnes:
             async with db_sessionmaker() as session, session.begin():
                 await session.execute(delete(Repository))
 
-        github.add_label = unregister_mid_write
+        monkeypatch.setattr(github, "add_label", unregister_mid_write)
 
         with pytest.raises(ItemMovedError) as refusal:
             await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
@@ -548,6 +549,7 @@ class TestWhatAReviewFound:
         closed = issue_event("closed", state="closed", closed_at="2026-08-11T12:00:00Z")
         github.issues[ISSUE_KEY] = closed
         result = await issue_service.sync(closed)
+        assert result.thread_id is not None
 
         with pytest.raises(WorkflowRefusedError, match="Reopen it there"):
             await workflow.set_status(thread_id=result.thread_id, status=Status.BACKLOG)
@@ -602,11 +604,12 @@ class TestWhatAReviewFound:
         reached, release = asyncio.Event(), asyncio.Event()
         github.before_read = (reached, release)
 
+        row_id = await db_session.scalar(select(TrackedItem.id))
+        assert row_id is not None
         async with db_sessionmaker() as holder:
             await holder.begin()
-            item = await TrackedItemStore(holder).get_by_id(
-                await db_session.scalar(select(TrackedItem.id)), lock=True
-            )
+            item = await TrackedItemStore(holder).get_by_id(row_id, lock=True)
+            assert item is not None
             item.status = Status.DONE
             await holder.flush()
 
@@ -873,6 +876,7 @@ class TestAMoveWhoseLastStepFailed:
 
         db_session.expire_all()
         item = await db_session.scalar(select(TrackedItem))
+        assert item is not None
         assert item.status is Status.NOT_REVIEWED, "the row kept a move nothing carried out"
 
     async def test_somebody_else_moving_it_first_keeps_their_answer(
@@ -882,6 +886,7 @@ class TestAMoveWhoseLastStepFailed:
         threads: FakeThreadGateway,
         db_sessionmaker: async_sessionmaker[AsyncSession],
         db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Putting it back is only right where the row still says what this wrote. Two commands
         and the poller overlap here by design, and the newer answer is theirs."""
@@ -890,16 +895,18 @@ class TestAMoveWhoseLastStepFailed:
         async def moved_by_somebody_else(*args: object, **kwargs: object) -> int | None:
             async with db_sessionmaker() as session, session.begin():
                 item = await TrackedItemStore(session).get_by_id(1, lock=True)
+                assert item is not None
                 item.status = Status.BACKLOG
             raise DiscordGatewayError("Discord refused to update the thread")
 
-        workflow._rerender = moved_by_somebody_else
+        monkeypatch.setattr(workflow, "_rerender", moved_by_somebody_else)
 
         with pytest.raises(DiscordGatewayError):
             await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
 
         db_session.expire_all()
         item = await db_session.scalar(select(TrackedItem))
+        assert item is not None
         assert item.status is Status.BACKLOG, "it trampled a newer answer"
 
     async def test_being_cancelled_at_the_render_still_puts_the_row_back(
@@ -907,6 +914,7 @@ class TestAMoveWhoseLastStepFailed:
         workflow: ItemWorkflow,
         thread_id: int,
         db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """The process being asked to stop is the one failure that is not an error.
 
@@ -919,13 +927,14 @@ class TestAMoveWhoseLastStepFailed:
         async def stopped(*args: object, **kwargs: object) -> int | None:
             raise asyncio.CancelledError
 
-        workflow._rerender = stopped
+        monkeypatch.setattr(workflow, "_rerender", stopped)
 
         with pytest.raises(asyncio.CancelledError):
             await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
 
         db_session.expire_all()
         item = await db_session.scalar(select(TrackedItem))
+        assert item is not None
         assert item.status is Status.NOT_REVIEWED, "shutting down left a move nobody can see"
 
     async def test_failing_to_put_it_back_is_said_rather_than_raised(
@@ -943,7 +952,9 @@ class TestAMoveWhoseLastStepFailed:
         locked_reads = 0
 
         class _TheSecondWriteFails(TrackedItemStore):
-            async def get_by_id(self, tracked_item_id: int, *, lock: bool = False) -> TrackedItem:
+            async def get_by_id(
+                self, tracked_item_id: int, *, lock: bool = False
+            ) -> TrackedItem | None:
                 nonlocal locked_reads
                 locked_reads += lock
                 if lock and locked_reads > 1:
@@ -976,6 +987,7 @@ class TestHoldingTheItemWhileItSetsTheLock:
         threads: FakeThreadGateway,
         db_sessionmaker: async_sessionmaker[AsyncSession],
         db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         # A pull request has to be ready for merge before it can be marked done.
         await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
@@ -991,7 +1003,7 @@ class TestHoldingTheItemWhileItSetsTheLock:
             await release.wait()
             return await setting_it(**kwargs)
 
-        threads.set_shut = waits_inside
+        monkeypatch.setattr(threads, "set_shut", waits_inside)
 
         command = asyncio.create_task(workflow.set_status(thread_id=thread_id, status=Status.DONE))
         await asyncio.wait_for(reached.wait(), timeout=5)
@@ -1021,6 +1033,7 @@ class TestHoldingTheItemWhileItSetsTheLock:
         github: FakeGitHubClient,
         db_sessionmaker: async_sessionmaker[AsyncSession],
         db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Waiting for the item is only half of it. The other half is looking again afterwards.
 
@@ -1050,7 +1063,7 @@ class TestHoldingTheItemWhileItSetsTheLock:
             read_it.set()
             return found
 
-        github.get_pull_request = says_when_it_has_been_read
+        monkeypatch.setattr(github, "get_pull_request", says_when_it_has_been_read)
 
         blocker = asyncio.create_task(somebody_else_has_the_item())
         await asyncio.wait_for(holding.wait(), timeout=5)
@@ -1061,6 +1074,7 @@ class TestHoldingTheItemWhileItSetsTheLock:
         await asyncio.wait_for(read_it.wait(), timeout=5)
         async with db_sessionmaker() as session, session.begin():
             moved = await TrackedItemStore(session).get_by_id(row_id)
+            assert moved is not None
             moved.status = Status.IN_REVIEW
 
         asked = len(threads.shut_calls)

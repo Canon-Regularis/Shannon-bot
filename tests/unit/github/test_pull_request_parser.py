@@ -370,6 +370,7 @@ class TestAReviewAskedOfATeam:
 
         snapshot = parse_pull_request_event("opened", payload)
 
+        assert snapshot is not None
         assert [r.login for r in snapshot.reviewer_teams] == ["backend-team"]
         assert snapshot.reviewers == (), "a team was recorded as a person to ping"
 
@@ -379,6 +380,7 @@ class TestAReviewAskedOfATeam:
 
         snapshot = parse_pull_request_event("opened", payload)
 
+        assert snapshot is not None
         assert [r.login for r in snapshot.reviewers] == ["monalisa"]
         assert [r.login for r in snapshot.reviewer_teams] == ["backend-team"]
         assert snapshot.reviewers != snapshot.reviewer_teams, "the two were not kept apart"
@@ -388,13 +390,19 @@ class TestAReviewAskedOfATeam:
         payload = payloads.pull_request_event("opened", requested_reviewers=[])
         payload["pull_request"]["requested_teams"] = [{"slug": "core", "name": "Core Team"}]
 
-        assert parse_pull_request_event("opened", payload).reviewer_teams[0].login == "core"
+        snapshot = parse_pull_request_event("opened", payload)
+
+        assert snapshot is not None
+        assert snapshot.reviewer_teams[0].login == "core"
 
     def test_a_team_with_only_a_name_still_counts(self) -> None:
         payload = payloads.pull_request_event("opened", requested_reviewers=[])
         payload["pull_request"]["requested_teams"] = [{"name": "Core Team"}]
 
-        assert parse_pull_request_event("opened", payload).reviewer_teams[0].login == "Core Team"
+        snapshot = parse_pull_request_event("opened", payload)
+
+        assert snapshot is not None
+        assert snapshot.reviewer_teams[0].login == "Core Team"
 
     def test_a_team_asked_by_the_event_itself_is_folded_in(self) -> None:
         """`review_requested` names whoever was just added at the top level, and for a team that
@@ -404,6 +412,7 @@ class TestAReviewAskedOfATeam:
 
         snapshot = parse_pull_request_event("review_requested", payload)
 
+        assert snapshot is not None
         assert [r.login for r in snapshot.reviewer_teams] == ["security"]
 
     def test_a_team_already_on_the_list_is_not_doubled(self) -> None:
@@ -420,6 +429,7 @@ class TestAReviewAskedOfATeam:
 
         snapshot = parse_pull_request_event("review_requested", payload)
 
+        assert snapshot is not None
         assert [r.login for r in snapshot.reviewer_teams] == ["security"]
 
     @pytest.mark.parametrize("teams", [None, "nope", [], [{}], [{"slug": ""}], [7]])
@@ -427,7 +437,10 @@ class TestAReviewAskedOfATeam:
         payload = payloads.pull_request_event("opened", requested_reviewers=[])
         payload["pull_request"]["requested_teams"] = teams
 
-        assert parse_pull_request_event("opened", payload).reviewer_teams == ()
+        snapshot = parse_pull_request_event("opened", payload)
+
+        assert snapshot is not None
+        assert snapshot.reviewer_teams == ()
 
 
 class TestWhenItWasOpened:

@@ -48,7 +48,7 @@ JOB_NAME_LIMIT = 80
 JOB_NAME_LIMIT_JOINED = 40
 
 
-def cut(text: str, *, limit: int) -> str:
+def cut(text: str | None, *, limit: int) -> str:
     """GitHub-authored text cut to length, before it is made safe.
 
     Empty for text that is nothing but whitespace, which callers read as a section to leave out
@@ -60,7 +60,7 @@ def cut(text: str, *, limit: int) -> str:
     return text
 
 
-def clipped(body: str, *, limit: int) -> str:
+def clipped(body: str | None, *, limit: int) -> str:
     """GitHub-authored text, cut to length and made safe, with nothing wrapped round it.
 
     The raw text is cut and only then escaped, never the other way: cutting escaped text looks

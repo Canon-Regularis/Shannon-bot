@@ -70,6 +70,7 @@ async def test_reading_the_relationship_is_an_error_rather_than_a_silent_query(
     """If someone reaches for it later, they should find out immediately."""
     service = build_item_sync(db_sessionmaker, FakeThreadGateway(), IssuePolicy())
     result = await service.sync(issue_event("opened"))
+    assert result.tracked_item_id is not None
 
     async with db_sessionmaker() as session:
         item = await TrackedItemStore(session).get_by_id(result.tracked_item_id)

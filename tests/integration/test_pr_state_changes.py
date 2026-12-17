@@ -23,6 +23,7 @@ async def test_a_new_pull_request_shows_as_open(
     result = await sync_service.sync(pr_event("opened"))
 
     assert result is not None
+    assert result.thread_id is not None
     assert "**State:** Open" in threads.metadata_of(result.thread_id)
 
 
@@ -35,7 +36,9 @@ async def test_closing_updates_the_existing_thread(
     opened = await sync_service.sync(pr_event("opened"))
     closed = await sync_service.sync(pr_event("closed", state="closed"))
 
-    assert opened is not None and closed is not None
+    assert opened is not None
+    assert closed is not None
+    assert closed.thread_id is not None
     assert closed.thread_id == opened.thread_id
     assert closed.created is False
     assert len(threads.created) == 1
@@ -52,6 +55,7 @@ async def test_a_merged_pull_request_says_merged(
     merged = await sync_service.sync(pr_event("closed", **MERGED))
 
     assert merged is not None
+    assert merged.thread_id is not None
     assert "**State:** Merged" in threads.metadata_of(merged.thread_id)
 
 
@@ -66,6 +70,7 @@ async def test_reopening_goes_back_to_open(
     reopened = await sync_service.sync(pr_event("reopened", state="open"))
 
     assert reopened is not None
+    assert reopened.thread_id is not None
     assert "**State:** Open" in threads.metadata_of(reopened.thread_id)
     assert len(threads.created) == 1
 
@@ -110,6 +115,7 @@ async def test_a_closed_pull_request_is_shut(
     opened = await sync_service.sync(pr_event("opened"))
     await sync_service.sync(pr_event("closed", state="closed"))
 
+    assert opened.thread_id is not None
     thread = threads.threads[opened.thread_id]
     assert (thread.locked, thread.archived) == (True, True)
 
@@ -123,6 +129,7 @@ async def test_a_merged_pull_request_is_shut(
     opened = await sync_service.sync(pr_event("opened"))
     await sync_service.sync(pr_event("closed", **MERGED))
 
+    assert opened.thread_id is not None
     thread = threads.threads[opened.thread_id]
     assert (thread.locked, thread.archived) == (True, True)
 
@@ -139,5 +146,6 @@ async def test_a_reopened_pull_request_gets_its_thread_back(
     await sync_service.sync(pr_event("closed", **MERGED))
     await sync_service.sync(pr_event("reopened", state="open"))
 
+    assert opened.thread_id is not None
     thread = threads.threads[opened.thread_id]
     assert (thread.locked, thread.archived) == (False, False)

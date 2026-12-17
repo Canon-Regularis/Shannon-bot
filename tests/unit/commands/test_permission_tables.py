@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib
 import inspect
 import pkgutil
+from collections.abc import Callable
 
 import pytest
 
@@ -153,13 +154,13 @@ def test_denial_message_with_every_tier_blanked_names_nothing() -> None:
     assert gate.denial("register", REGISTER_ROLES) == "You are not allowed to use /register."
 
 
-def every_command_factory() -> dict[str, object]:
+def every_command_factory() -> dict[str, Callable[..., object]]:
     """Every `build_*_command` in the commands package, by the name Discord will show.
 
     Walked rather than listed, because a list is the thing that drifts. A factory building
     several commands answers for each of them.
     """
-    found: dict[str, object] = {}
+    found: dict[str, Callable[..., object]] = {}
     for module in pkgutil.iter_modules(shannon.commands.__path__):
         imported = importlib.import_module(f"shannon.commands.{module.name}")
         for name, value in vars(imported).items():
@@ -171,7 +172,7 @@ def every_command_factory() -> dict[str, object]:
     return found
 
 
-def commands_from(factory: object) -> list[str]:
+def commands_from(factory: Callable[..., object]) -> list[str]:
     """The Discord names a factory produces, taking whatever stubs its arguments need.
 
     Every runnable command, a group's subcommands under their full names. A group is not a

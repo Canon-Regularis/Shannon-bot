@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.db.models import Repository
 from shannon.db.stores.user_links import UserLinkStore
+from shannon.discord_bot.threads import Notify
 from shannon.services.sync.items import build_item_sync
 from shannon.services.sync.policies import PullRequestPolicy
 from tests.fakes.threads import FakeThreadGateway
@@ -33,7 +34,7 @@ async def link(session: AsyncSession, login: str, account: int, discord_id: int)
     await session.commit()
 
 
-def written(threads: FakeThreadGateway) -> tuple[str, tuple | None]:
+def written(threads: FakeThreadGateway) -> tuple[str, Notify]:
     """The content and the allow-list of the last thing that reached Discord."""
     _, _, content, notify = threads.allowed[-1]
     return content, notify

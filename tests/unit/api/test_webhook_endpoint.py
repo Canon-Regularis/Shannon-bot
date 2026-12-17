@@ -5,7 +5,8 @@ from collections.abc import AsyncIterator
 import pytest_asyncio
 from httpx import AsyncClient
 
-from tests.support.webhooks import RecordingHandler, build_client, post
+from tests.fakes.handlers import RecordingHandler
+from tests.support.webhooks import build_client, post
 
 
 @pytest_asyncio.fixture

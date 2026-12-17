@@ -17,11 +17,12 @@ from __future__ import annotations
 
 import inspect
 import re
+from collections.abc import Callable
 
 import pytest
 
 from shannon.discord_bot import formatting
-from shannon.discord_bot.panels import PANEL_BUDGET, Accent
+from shannon.discord_bot.panels import PANEL_BUDGET, Accent, Panel
 from shannon.discord_bot.rich_text import COMMIT_LINK_LIMIT
 from shannon.discord_bot.safe_text import COMMIT_MESSAGE_LIMIT, COMMIT_TITLE_LIMIT
 from shannon.domain.models import Actor, Commit, CommitStats, ForcePush, RepositorySnapshot
@@ -202,7 +203,9 @@ class TestNobodyIsPinged:
         "render",
         [formatting.format_commit, formatting.format_force_push, formatting.format_commits_left],
     )
-    def test_none_of_them_will_even_accept_a_mentions_map(self, render: object) -> None:
+    def test_none_of_them_will_even_accept_a_mentions_map(
+        self, render: Callable[..., Panel]
+    ) -> None:
         """The guarantee, at the seam where it is enforceable. Every other renderer in this module
         takes a mapping of login to Discord id and that mapping is what makes a `<@id>`; these
         take none, so no amount of wiring can make one of them ping."""

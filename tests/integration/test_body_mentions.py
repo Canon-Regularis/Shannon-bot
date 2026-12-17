@@ -15,14 +15,13 @@ from collections.abc import AsyncIterator
 
 import pytest
 import pytest_asyncio
-from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from shannon.db.stores.team_links import TeamLinkStore
 from shannon.db.stores.user_links import UserLinkStore
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
-from tests.support.stack import deliver, registered_stack
+from tests.support.stack import DeliveryClient, deliver, registered_stack
 
 pytestmark = pytest.mark.integration
 
@@ -40,7 +39,7 @@ SUB_ISSUE = {
 @pytest_asyncio.fixture
 async def tracked(
     db_engine: AsyncEngine, db_session: AsyncSession, threads: FakeThreadGateway
-) -> AsyncIterator[AsyncClient]:
+) -> AsyncIterator[DeliveryClient]:
     async with registered_stack(db_engine, db_session, threads) as http_client:
         await deliver(http_client, "issues", payloads.issue_event("opened"), delivery="i0")
         yield http_client
@@ -75,7 +74,7 @@ class TestTheReaderAndTheRendererReadOneString:
     """
 
     async def test_a_name_behind_a_template_comment_is_still_reached(
-        self, tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
     ) -> None:
         """The case that separates the two preparations, which is why it is this one.
 
@@ -102,7 +101,7 @@ class TestTheReaderAndTheRendererReadOneString:
         assert "x" not in said, "the template comment was published"
 
     async def test_a_name_inside_a_code_span_is_reached_by_neither(
-        self, tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
     ) -> None:
         """The other direction. GitHub does not resolve a mention inside a code span and neither
         does this now, so the reader must not fetch a row for one either - the two share a budget
@@ -129,7 +128,7 @@ class TestTheReaderAndTheRendererReadOneString:
 
 
 async def test_a_linked_name_in_a_body_is_mentioned(
-    tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+    tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
 ) -> None:
     await link_person(db_session, "hubot", github_user_id=100, discord=909)
 
@@ -144,7 +143,7 @@ async def test_a_linked_name_in_a_body_is_mentioned(
 
 
 async def test_a_name_nobody_linked_is_left_as_written(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     await deliver(
         tracked,
@@ -159,7 +158,7 @@ async def test_a_name_nobody_linked_is_left_as_written(
 
 
 async def test_a_linked_team_in_a_body_pings_the_role(
-    tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+    tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
 ) -> None:
     await TeamLinkStore(db_session).link(guild_id=1, github_team="backend", discord_role_id=4242)
     await db_session.commit()
@@ -175,7 +174,7 @@ async def test_a_linked_team_in_a_body_pings_the_role(
 
 
 async def test_a_comment_from_a_deleted_account_still_reaches_who_it_names(
-    tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+    tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
 ) -> None:
     """GitHub sends a null user for an account that has since been deleted, so there is nobody to
     name in the header. The people that comment asked for are still somebody, and the lookup has
@@ -196,7 +195,7 @@ async def test_a_comment_from_a_deleted_account_still_reaches_who_it_names(
 
 
 async def test_a_mass_mention_still_reaches_nobody(
-    tracked: AsyncClient, threads: FakeThreadGateway
+    tracked: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     await deliver(
         tracked,
@@ -218,7 +217,7 @@ class TestASubIssue:
     """
 
     async def test_it_gets_its_own_thread(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         await deliver(
             tracked, "issues", payloads.issue_event("opened", **SUB_ISSUE), delivery="i-child"
@@ -227,7 +226,7 @@ class TestASubIssue:
         assert len(threads.created) == 2, "the child did not get a thread of its own"
 
     async def test_a_tag_in_a_comment_on_it_reaches_the_person(
-        self, tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
     ) -> None:
         await link_person(db_session, "hubot", github_user_id=100, discord=909)
         await deliver(
@@ -257,7 +256,7 @@ class TestALoginThatChangedHands:
     """
 
     async def test_the_author_is_not_mentioned_when_the_id_disagrees(
-        self, tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
     ) -> None:
         await link_person(db_session, "monalisa", github_user_id=200, discord=909)
 
@@ -271,7 +270,7 @@ class TestALoginThatChangedHands:
         assert "<@909>" not in last_post(threads), "a stranger inherited somebody else's mention"
 
     async def test_a_name_in_the_body_is_still_mentioned(
-        self, tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
     ) -> None:
         """Surprising enough to be asserted deliberately rather than discovered later."""
         await link_person(db_session, "hubot", github_user_id=100, discord=909)
@@ -286,7 +285,7 @@ class TestALoginThatChangedHands:
         assert "<@909>" in last_post(threads)
 
     async def test_an_author_naming_themselves_is_judged_on_the_payload(
-        self, tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
     ) -> None:
         """The author's entry has to win over the one read out of the body, or writing your own
         name in your own comment would quietly downgrade the only verified id on this path."""

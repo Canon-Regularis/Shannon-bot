@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 
 import pytest
@@ -9,6 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.db.models import Repository, TrackedItem
 from shannon.discord_bot.errors import DiscordGatewayError
+from shannon.discord_bot.panels import Panel
+from shannon.discord_bot.threads import Notify, ThreadHandle
 from shannon.domain.enums import Status
 from shannon.services.sync.items import ItemSyncService, build_item_sync
 from shannon.services.sync.policies import IssuePolicy
@@ -36,6 +39,7 @@ async def test_a_shut_no_permission_will_ever_grant_does_not_fail_the_delivery(
     """
     result = await issue_service.sync(issue_event("opened"))
     assert result is not None
+    assert result.thread_id is not None
     threads.refuses_every_shut = True
 
     closed = await issue_service.sync(issue_event("closed", **CLOSED))
@@ -92,6 +96,7 @@ async def test_a_refused_unlock_does_not_take_the_rest_of_the_delivery_with_it(
 
     db_session.expire_all()
     item = await db_session.scalar(select(TrackedItem))
+    assert item is not None
     assert item.title == "Reopened after all", "the row never caught up either"
 
 
@@ -119,6 +124,7 @@ async def test_closing_locks_the_thread(
 ) -> None:
     result = await issue_service.sync(issue_event("opened"))
     assert result is not None
+    assert result.thread_id is not None
     await issue_service.sync(issue_event("closed", **CLOSED))
 
     assert threads.shuts == [(result.thread_id, True)]
@@ -134,6 +140,7 @@ async def test_the_metadata_is_written_before_the_thread_locks(
     """A locked thread rejects edits, so the order matters rather than being incidental."""
     result = await issue_service.sync(issue_event("opened"))
     assert result is not None
+    assert result.thread_id is not None
 
     await issue_service.sync(issue_event("closed", **CLOSED))
 
@@ -151,6 +158,7 @@ async def test_reopening_unlocks_the_thread_and_resets_the_status(
 ) -> None:
     result = await issue_service.sync(issue_event("opened"))
     assert result is not None
+    assert result.thread_id is not None
     await issue_service.sync(issue_event("closed", **CLOSED))
 
     await issue_service.sync(issue_event("reopened", state="open", closed_at=None))
@@ -173,6 +181,7 @@ async def test_reopening_updates_the_metadata(
 ) -> None:
     result = await issue_service.sync(issue_event("opened"))
     assert result is not None
+    assert result.thread_id is not None
     await issue_service.sync(issue_event("closed", **CLOSED))
 
     await issue_service.sync(issue_event("reopened", state="open", closed_at=None))
@@ -228,6 +237,7 @@ async def test_a_locked_thread_still_accepts_metadata_updates(
     """Closed issues keep receiving label and assignment events, and those have to land."""
     result = await issue_service.sync(issue_event("opened"))
     assert result is not None
+    assert result.thread_id is not None
     await issue_service.sync(issue_event("closed", **CLOSED))
 
     await issue_service.sync(issue_event("labeled", labels=[{"name": "wontfix"}], **CLOSED))
@@ -252,6 +262,7 @@ async def test_shutting_archives_as_well_as_locking(
     """
     result = await issue_service.sync(issue_event("opened"))
     assert result is not None
+    assert result.thread_id is not None
     await issue_service.sync(issue_event("closed", **CLOSED))
 
     thread = threads.threads[result.thread_id]
@@ -270,6 +281,7 @@ async def test_an_issue_that_opens_already_closed_is_locked(
     result = await issue_service.sync(issue_event("opened", **CLOSED))
 
     assert result is not None
+    assert result.thread_id is not None
     assert threads.threads[result.thread_id].locked is True
 
     item = await db_session.scalar(select(TrackedItem))
@@ -392,11 +404,21 @@ class _ReopensMidWrite(FakeThreadGateway):
 
     def __init__(self) -> None:
         super().__init__()
-        self.during = None
+        self.during: Callable[[], Awaitable[None]] | None = None
         self.during_ran = False
 
-    async def update(self, **kwargs):
-        handle = await super().update(**kwargs)
+    async def update(
+        self,
+        *,
+        thread_id: int,
+        message_id: int | None,
+        name: str,
+        panel: Panel,
+        notify: Notify = None,
+    ) -> ThreadHandle:
+        handle = await super().update(
+            thread_id=thread_id, message_id=message_id, name=name, panel=panel, notify=notify
+        )
         if self.during is not None and not self.during_ran:
             self.during_ran = True
             await self.during()

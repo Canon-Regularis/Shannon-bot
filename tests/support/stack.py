@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from types import TracebackType
 from typing import Any
 
 from httpx import ASGITransport, AsyncClient, Response
+from pydantic import SecretStr
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -55,7 +57,7 @@ def build_stack(
     """
     return build_container(
         threads=threads or FakeThreadGateway(),
-        settings=settings or Settings(github_webhook_secret=SECRET),
+        settings=settings or Settings(github_webhook_secret=SecretStr(SECRET)),
         engine=engine,
         github=github or FakeGitHubClient(),
         board_transport=board_transport or FakeGitHubTransport(),
@@ -83,8 +85,13 @@ class DeliveryClient:
         await self.http.__aenter__()
         return self
 
-    async def __aexit__(self, *exc: object) -> None:
-        await self.http.__aexit__(*exc)
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        await self.http.__aexit__(exc_type, exc, traceback)
 
     async def post(self, *args: Any, **kwargs: Any) -> Response:
         return await self.http.post(*args, **kwargs)

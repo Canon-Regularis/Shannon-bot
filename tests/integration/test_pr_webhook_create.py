@@ -4,7 +4,6 @@ from collections.abc import AsyncIterator
 
 import pytest
 import pytest_asyncio
-from httpx import AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -13,7 +12,7 @@ from shannon.db.stores.user_links import UserLinkStore
 from shannon.domain.enums import ActorRole, ObjectType, Status
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
-from tests.support.stack import deliver, registered_stack
+from tests.support.stack import DeliveryClient, deliver, registered_stack
 
 pytestmark = pytest.mark.integration
 
@@ -21,7 +20,7 @@ pytestmark = pytest.mark.integration
 @pytest_asyncio.fixture
 async def client(
     db_engine: AsyncEngine, db_session: AsyncSession, threads: FakeThreadGateway
-) -> AsyncIterator[AsyncClient]:
+) -> AsyncIterator[DeliveryClient]:
     # No issue channel: this file is only about pull requests, and mapping one would hide the
     # case the fallback exists for.
     async with registered_stack(db_engine, db_session, threads, issues_channel=None) as client:
@@ -29,7 +28,7 @@ async def client(
 
 
 async def test_an_opened_pull_request_creates_a_thread(
-    client: AsyncClient, threads: FakeThreadGateway
+    client: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     response = await deliver(client, "pull_request", payloads.pull_request_event("opened"))
 
@@ -40,7 +39,7 @@ async def test_an_opened_pull_request_creates_a_thread(
 
 
 async def test_the_thread_is_named_after_the_pull_request(
-    client: AsyncClient, threads: FakeThreadGateway
+    client: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     await deliver(client, "pull_request", payloads.pull_request_event("opened"))
 
@@ -48,7 +47,7 @@ async def test_the_thread_is_named_after_the_pull_request(
 
 
 async def test_the_thread_opens_with_the_full_metadata_block(
-    client: AsyncClient, threads: FakeThreadGateway
+    client: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     await deliver(client, "pull_request", payloads.pull_request_event("opened"))
 
@@ -67,7 +66,7 @@ async def test_the_thread_opens_with_the_full_metadata_block(
 
 
 async def test_a_description_naming_a_commit_links_it(
-    client: AsyncClient, threads: FakeThreadGateway
+    client: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     """Issue #186: into the repository the delivery came from."""
     payload = payloads.pull_request_event("opened", body="Builds on 0123abc.")
@@ -82,7 +81,7 @@ async def test_a_description_naming_a_commit_links_it(
 
 
 async def test_the_tracked_item_is_written(
-    client: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+    client: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
 ) -> None:
     await deliver(client, "pull_request", payloads.pull_request_event("opened"))
 
@@ -96,7 +95,7 @@ async def test_the_tracked_item_is_written(
 
 
 async def test_everyone_on_the_pull_request_is_recorded(
-    client: AsyncClient, db_session: AsyncSession
+    client: DeliveryClient, db_session: AsyncSession
 ) -> None:
     await deliver(client, "pull_request", payloads.pull_request_event("opened"))
 
@@ -109,7 +108,7 @@ async def test_everyone_on_the_pull_request_is_recorded(
 
 
 async def test_the_reviewer_is_reached_by_the_block_and_nothing_else(
-    client: AsyncClient, threads: FakeThreadGateway
+    client: DeliveryClient, threads: FakeThreadGateway
 ) -> None:
     """The opening block is a real message and names the reviewer, so it is the request. A line
     beside it asked the same person twice for one event, which is issue #81."""
@@ -120,7 +119,7 @@ async def test_the_reviewer_is_reached_by_the_block_and_nothing_else(
 
 
 async def test_a_linked_reviewer_is_pinged_by_mention(
-    client: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+    client: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
 ) -> None:
     """A mention notifies from a message Discord delivered. The first block is sent, so its
     `<@id>` is the ping; every later one is an edit and reaches nobody."""
@@ -135,7 +134,7 @@ async def test_a_linked_reviewer_is_pinged_by_mention(
     assert threads.posts == []
 
 
-async def test_the_delivery_is_logged(client: AsyncClient, db_session: AsyncSession) -> None:
+async def test_the_delivery_is_logged(client: DeliveryClient, db_session: AsyncSession) -> None:
     await deliver(client, "pull_request", payloads.pull_request_event("opened"), delivery="abc")
 
     event = await db_session.scalar(select(WebhookEvent))
@@ -146,7 +145,7 @@ async def test_the_delivery_is_logged(client: AsyncClient, db_session: AsyncSess
 
 
 async def test_the_same_delivery_twice_creates_one_thread(
-    client: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+    client: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
 ) -> None:
     payload = payloads.pull_request_event("opened")
     first = await deliver(client, "pull_request", payload, delivery="same")
@@ -159,7 +158,7 @@ async def test_the_same_delivery_twice_creates_one_thread(
 
 
 async def test_a_redelivery_under_a_new_id_still_creates_one_thread(
-    client: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+    client: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
 ) -> None:
     """Even past the delivery guard, the tracked item is what stops a second thread."""
     payload = payloads.pull_request_event("opened")
@@ -171,7 +170,7 @@ async def test_a_redelivery_under_a_new_id_still_creates_one_thread(
 
 
 async def test_an_unsigned_delivery_never_reaches_the_database(
-    client: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+    client: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
 ) -> None:
     import json
 
@@ -188,7 +187,7 @@ async def test_an_unsigned_delivery_never_reaches_the_database(
 
 
 async def test_a_pull_request_from_another_repository_is_ignored(
-    client: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+    client: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
 ) -> None:
     payload = payloads.pull_request_event("opened")
     payload["repository"]["id"] = 999999

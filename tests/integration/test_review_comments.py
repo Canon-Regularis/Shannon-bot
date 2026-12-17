@@ -12,7 +12,6 @@ from collections.abc import AsyncIterator
 
 import pytest
 import pytest_asyncio
-from httpx import AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -23,7 +22,13 @@ from tests.fakes.github import FakeGitHubClient
 from tests.fakes.threads import FakeThreadGateway, post_failing_for
 from tests.support import github_payloads as payloads
 from tests.support.signing import post
-from tests.support.stack import build_http_client, build_stack, deliver, registered_stack
+from tests.support.stack import (
+    DeliveryClient,
+    build_http_client,
+    build_stack,
+    deliver,
+    registered_stack,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -33,7 +38,7 @@ REPO_FULL = f"{payloads.OWNER}/{payloads.REPO}".lower()
 @pytest_asyncio.fixture
 async def tracked(
     db_engine: AsyncEngine, db_session: AsyncSession, threads: FakeThreadGateway
-) -> AsyncIterator[AsyncClient]:
+) -> AsyncIterator[DeliveryClient]:
     """A pull request that already has its thread."""
     async with registered_stack(db_engine, db_session, threads) as http_client:
         await deliver(
@@ -48,7 +53,7 @@ def inline_posts(threads: FakeThreadGateway) -> list[str]:
 
 class TestWhatReachesTheThread:
     async def test_an_inline_comment_lands_in_the_pull_request_thread(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         response = await deliver(
             tracked,
@@ -61,7 +66,7 @@ class TestWhatReachesTheThread:
         assert len(inline_posts(threads)) == 1
 
     async def test_it_says_which_file_and_line(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         await deliver(
             tracked,
@@ -76,7 +81,7 @@ class TestWhatReachesTheThread:
         assert said.splitlines()[-1].endswith(f"#discussion_r{payloads.REVIEW_COMMENT_ID}>")
 
     async def test_a_reply_is_told_apart_from_a_first_comment(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         await deliver(
             tracked,
@@ -88,7 +93,7 @@ class TestWhatReachesTheThread:
         assert "replied on" in inline_posts(threads)[-1]
 
     async def test_every_comment_in_one_round_gets_its_own_message(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         """One delivery each, so nothing here has to hold a batch together or cap one."""
         for number, path in enumerate(("shannon/container.py", "shannon/services/notes.py")):
@@ -105,7 +110,7 @@ class TestWhatReachesTheThread:
         assert "`shannon/services/notes.py`" in said[1]
 
     async def test_a_name_in_the_body_reaches_the_person_it_names(
-        self, tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
     ) -> None:
         """An inline comment is where somebody is most likely to be asked something directly."""
         await UserLinkStore(db_session).link(
@@ -123,7 +128,7 @@ class TestWhatReachesTheThread:
         assert "<@606>" in inline_posts(threads)[-1]
 
     async def test_whoever_left_it_is_named_and_not_rung(
-        self, tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
     ) -> None:
         """Issue #231, for the third of the three note kinds: the author of an inline comment
         is a mention in its heading and is not rung by it."""
@@ -147,7 +152,7 @@ class TestWhatReachesTheThread:
 
 class TestAnEditedInlineComment:
     async def test_it_rewrites_its_message_rather_than_posting_another(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         """Issue #165 reached all three note kinds, because all three go through one mirror. An
         inline note on a diff is a comment, and one whose text has moved on was stale in exactly
@@ -175,7 +180,7 @@ class TestAnEditedInlineComment:
 
 class TestWhatItLeavesAlone:
     async def test_a_comment_on_an_untracked_pull_request_is_ignored(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         before = len(threads.posts)
         payload = payloads.pull_request_review_comment_event()
@@ -187,7 +192,7 @@ class TestWhatItLeavesAlone:
         assert len(threads.posts) == before
 
     async def test_a_comment_on_a_closed_pull_request_leaves_its_thread_shut(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         """Reviews carry on landing after a pull request closes, and posting is what wakes an
         archived thread. Without putting it back, every late note drags a finished item's thread
@@ -215,7 +220,7 @@ class TestWhatItLeavesAlone:
 
 class TestTheWholeReviewRound:
     async def test_the_comments_land_and_the_wrapper_around_them_does_not(
-        self, tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
     ) -> None:
         """What somebody actually sees after one round of review: what was said about the code,
         and not a line announcing that saying it counted as a review."""
@@ -237,7 +242,7 @@ class TestTheWholeReviewRound:
         assert not any("left a review" in body for _, body in threads.posts)
 
     async def test_the_wrapper_still_closes_the_review_request_it_answers(
-        self, tracked: AsyncClient, db_session: AsyncSession, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, db_session: AsyncSession, threads: FakeThreadGateway
     ) -> None:
         """The reason this is decided by the mirror rather than by the parser, proved end to end.
 
@@ -262,7 +267,7 @@ class TestTheWholeReviewRound:
 
 class TestTheSameCommentTwice:
     async def test_a_repeated_delivery_posts_it_once(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         payload = payloads.pull_request_review_comment_event()
 
@@ -273,7 +278,7 @@ class TestTheSameCommentTwice:
         assert len(inline_posts(threads)) == 1
 
     async def test_a_redelivery_under_a_new_id_still_posts_it_once(
-        self, tracked: AsyncClient, threads: FakeThreadGateway
+        self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
         payload = payloads.pull_request_review_comment_event()
 
@@ -283,7 +288,7 @@ class TestTheSameCommentTwice:
         assert len(inline_posts(threads)) == 1
 
     async def test_it_keys_on_a_space_of_its_own(
-        self, tracked: AsyncClient, db_session: AsyncSession
+        self, tracked: DeliveryClient, db_session: AsyncSession
     ) -> None:
         await deliver(
             tracked,
@@ -297,7 +302,11 @@ class TestTheSameCommentTwice:
 
 
 async def test_a_comment_on_a_deleted_thread_rebuilds_the_pull_request_and_not_an_issue(
-    registered: Repository, db_engine: AsyncEngine, db_session: AsyncSession, pr_event
+    registered: Repository,
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    pr_event,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Which kind of item it is, is fixed on the snapshot rather than read off the body.
 
@@ -317,7 +326,7 @@ async def test_a_comment_on_a_deleted_thread_rebuilds_the_pull_request_and_not_a
         first_thread = threads.created[0].thread_id
         real_post = threads.post
 
-        threads.post = post_failing_for(first_thread, real_post)
+        monkeypatch.setattr(threads, "post", post_failing_for(first_thread, real_post))
         await post(
             client,
             "pull_request_review_comment",

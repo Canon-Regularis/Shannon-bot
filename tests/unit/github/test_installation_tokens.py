@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
@@ -24,6 +24,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from shannon.github import installations as installations_module
+from shannon.github.app_auth import app_jwt
 from shannon.github.client import HttpGitHubClient
 from shannon.github.errors import (
     GitHubAuthError,
@@ -117,7 +118,8 @@ class Clock:
 
 @asynccontextmanager
 async def minting(
-    handler: Callable[[httpx.Request], httpx.Response],
+    handler: Callable[[httpx.Request], httpx.Response]
+    | Callable[[httpx.Request], Coroutine[None, None, httpx.Response]],
     *,
     directory: FakeDirectory | None = None,
     clock: Clock | None = None,
@@ -1315,7 +1317,9 @@ class TestNotReachingGitHubAtAll:
             pytest.param(lambda t: t.installed_on("octocat", "hello"), id="installed_on"),
         ],
     )
-    async def test_it_is_an_outage(self, ask: Callable[[InstallationTokens], object]) -> None:
+    async def test_it_is_an_outage(
+        self, ask: Callable[[InstallationTokens], Awaitable[object]]
+    ) -> None:
         async with minting(unreachable) as tokens:
             with pytest.raises(GitHubUnavailableError) as caught:
                 await ask(tokens)
@@ -1388,7 +1392,7 @@ class TestWhatARefusalOfTheAppIsFiledAs:
     )
     async def test_a_rate_limit_says_when_to_come_back(
         self,
-        ask: Callable[[InstallationTokens], object],
+        ask: Callable[[InstallationTokens], Awaitable[object]],
         about: str,
         status: int,
         headers: dict[str, str],
@@ -1420,7 +1424,7 @@ class TestWhatTheAppsOwnRequestsCarry:
         ],
     )
     async def test_they_carry_what_every_request_does(
-        self, ask: Callable[[InstallationTokens], object]
+        self, ask: Callable[[InstallationTokens], Awaitable[object]]
     ) -> None:
         handler, seen = lists(installed("hubot"))
 
@@ -1443,7 +1447,7 @@ class TestSigningOnlyWhatIsSent:
     def signed(self, monkeypatch: pytest.MonkeyPatch) -> list[str]:
         """Every JWT signed while the test runs."""
         made: list[str] = []
-        real = installations_module.app_jwt
+        real = app_jwt
 
         def counting(*, client_id: str, private_key_pem: str, now: datetime) -> str:
             made.append(real(client_id=client_id, private_key_pem=private_key_pem, now=now))
@@ -1480,7 +1484,7 @@ class TestSigningOnlyWhatIsSent:
         ],
     )
     async def test_one_question_signs_once(
-        self, signed: list[str], ask: Callable[[InstallationTokens], object]
+        self, signed: list[str], ask: Callable[[InstallationTokens], Awaitable[object]]
     ) -> None:
         async with minting(lambda request: httpx.Response(404)) as tokens:
             await ask(tokens)

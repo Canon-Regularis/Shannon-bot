@@ -59,7 +59,7 @@ def test_the_two_actions_that_name_a_label_are_the_only_ones_read() -> None:
 def test_a_delivery_that_says_nothing_usable_about_a_label_is_not_announced(label: object) -> None:
     """None rather than raising, because this decides whether to say something and nothing else.
     The item sync still handles the delivery in full; only the line is lost."""
-    payload = {"issue": {"number": 7}}
+    payload: dict[str, object] = {"issue": {"number": 7}}
     if label is not None:
         payload["label"] = label
 

@@ -17,7 +17,6 @@ from collections.abc import AsyncIterator
 
 import pytest
 import pytest_asyncio
-from httpx import AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -29,7 +28,7 @@ from shannon.services.reviews import is_worth_a_message
 from shannon.services.sync.shutting import KeepsThreadsShut
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
-from tests.support.stack import deliver, registered_stack
+from tests.support.stack import DeliveryClient, deliver, registered_stack
 
 pytestmark = pytest.mark.integration
 
@@ -37,7 +36,7 @@ pytestmark = pytest.mark.integration
 @pytest_asyncio.fixture
 async def tracked(
     db_engine: AsyncEngine, db_session: AsyncSession, threads: FakeThreadGateway
-) -> AsyncIterator[AsyncClient]:
+) -> AsyncIterator[DeliveryClient]:
     """A pull request that already has its thread."""
     async with registered_stack(db_engine, db_session, threads) as http_client:
         await deliver(
@@ -86,7 +85,7 @@ def handler_over(
 class TestWhatIsDeclined:
     async def test_a_review_carrying_only_inline_notes_posts_nothing(
         self,
-        tracked: AsyncClient,
+        tracked: DeliveryClient,
         db_sessionmaker: async_sessionmaker[AsyncSession],
         threads: FakeThreadGateway,
     ) -> None:
@@ -102,7 +101,7 @@ class TestWhatIsDeclined:
 
     async def test_a_body_of_nothing_but_whitespace_counts_as_no_body(
         self,
-        tracked: AsyncClient,
+        tracked: DeliveryClient,
         db_sessionmaker: async_sessionmaker[AsyncSession],
         threads: FakeThreadGateway,
     ) -> None:
@@ -118,7 +117,7 @@ class TestWhatIsDeclined:
 
     async def test_nothing_is_claimed_for_a_review_that_was_declined(
         self,
-        tracked: AsyncClient,
+        tracked: DeliveryClient,
         db_sessionmaker: async_sessionmaker[AsyncSession],
         threads: FakeThreadGateway,
         db_session: AsyncSession,
@@ -136,7 +135,7 @@ class TestWhatIsDeclined:
 class TestWhatStillPosts:
     async def test_an_approval_with_no_body_at_all(
         self,
-        tracked: AsyncClient,
+        tracked: DeliveryClient,
         db_sessionmaker: async_sessionmaker[AsyncSession],
         threads: FakeThreadGateway,
     ) -> None:
@@ -150,7 +149,7 @@ class TestWhatStillPosts:
 
     async def test_changes_requested_with_no_body(
         self,
-        tracked: AsyncClient,
+        tracked: DeliveryClient,
         db_sessionmaker: async_sessionmaker[AsyncSession],
         threads: FakeThreadGateway,
     ) -> None:
@@ -164,7 +163,7 @@ class TestWhatStillPosts:
 
     async def test_a_comment_review_that_actually_says_something(
         self,
-        tracked: AsyncClient,
+        tracked: DeliveryClient,
         db_sessionmaker: async_sessionmaker[AsyncSession],
         threads: FakeThreadGateway,
     ) -> None:
@@ -179,7 +178,7 @@ class TestWhatStillPosts:
 
     async def test_a_mirror_with_no_opinion_posts_everything(
         self,
-        tracked: AsyncClient,
+        tracked: DeliveryClient,
         db_sessionmaker: async_sessionmaker[AsyncSession],
         threads: FakeThreadGateway,
     ) -> None:
@@ -195,7 +194,7 @@ class TestWhatStillPosts:
 class TestWhatHappensAnyway:
     async def test_the_review_is_still_read_even_though_it_is_not_posted(
         self,
-        tracked: AsyncClient,
+        tracked: DeliveryClient,
         db_sessionmaker: async_sessionmaker[AsyncSession],
         threads: FakeThreadGateway,
     ) -> None:
@@ -212,7 +211,7 @@ class TestWhatHappensAnyway:
 
     async def test_a_declined_review_on_an_untracked_pull_request_is_still_ignored(
         self,
-        tracked: AsyncClient,
+        tracked: DeliveryClient,
         db_sessionmaker: async_sessionmaker[AsyncSession],
         threads: FakeThreadGateway,
     ) -> None:
@@ -236,7 +235,7 @@ class TestWhatRunsAfterThePost:
 
     async def test_it_runs_once_the_note_is_in_the_thread(
         self,
-        tracked: AsyncClient,
+        tracked: DeliveryClient,
         db_sessionmaker: async_sessionmaker[AsyncSession],
         threads: FakeThreadGateway,
     ) -> None:
@@ -252,7 +251,7 @@ class TestWhatRunsAfterThePost:
 
     async def test_it_does_not_run_where_nothing_was_posted(
         self,
-        tracked: AsyncClient,
+        tracked: DeliveryClient,
         db_sessionmaker: async_sessionmaker[AsyncSession],
         threads: FakeThreadGateway,
     ) -> None:
@@ -268,7 +267,7 @@ class TestWhatRunsAfterThePost:
 
     async def test_a_declined_note_still_runs_it(
         self,
-        tracked: AsyncClient,
+        tracked: DeliveryClient,
         db_sessionmaker: async_sessionmaker[AsyncSession],
         threads: FakeThreadGateway,
     ) -> None:
