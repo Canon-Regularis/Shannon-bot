@@ -489,10 +489,17 @@ class BoardLinkingService:
         shared = len(claims) > 1
 
         mine = await self._authorisations.granted_to(guild_id=guild_id, discord_user_id=asking)
+        # The linker usually asks about their own board, so one read answers both questions.
         theirs = (
-            None
-            if linked_by is None
-            else await self._authorisations.granted_to(guild_id=guild_id, discord_user_id=linked_by)
+            mine
+            if linked_by == asking
+            else (
+                None
+                if linked_by is None
+                else await self._authorisations.granted_to(
+                    guild_id=guild_id, discord_user_id=linked_by
+                )
+            )
         )
         # Not opened where it is shared either: the poll will not read it, so whether it would
         # open is not the question.

@@ -44,7 +44,7 @@ from shannon.services.boards import (
     OwnerBoards,
 )
 from tests.support import github_payloads as payloads
-from tests.support.credentials import BOARD_KEY
+from tests.support.credentials import BOARD_KEY, OTHER_BOARD_KEY
 from tests.support.db import blocked_on_a_row, register_repository
 
 pytestmark = pytest.mark.integration
@@ -1942,6 +1942,29 @@ class TestWhatTheServerIsToldItMirrors:
     ) -> None:
         assert (await service.standing(guild_id=1, asking=LINKER)).yours == "octocat"
         assert (await service.standing(guild_id=1, asking=STRANGER)).yours is None
+
+    async def test_the_linker_asking_reads_their_authorisation_once(
+        self,
+        service: BoardLinkingService,
+        registered: Repository,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The usual /board show: the linker asks about their own board. A row this server
+        cannot read is said once per command, not once for each question it answers."""
+        await service.assign(guild_id=1, project_number=PROJECT, typed_owner="", acting=LINKER)
+        await authorise(
+            BoardCredentials(db_sessionmaker, keys=OTHER_BOARD_KEY),
+            guild_id=1,
+            member=LINKER,
+            token="gho_linker",
+        )
+
+        with caplog.at_level("WARNING", logger="shannon.services.board_credentials"):
+            standing = await service.standing(guild_id=1, asking=LINKER)
+
+        assert (standing.held, standing.yours) == (False, None)
+        assert caplog.text.count("cannot be read with the current") == 1
 
     async def test_the_owner_is_the_repositorys_own_where_none_is_named(
         self, service: BoardLinkingService, registered: Repository
