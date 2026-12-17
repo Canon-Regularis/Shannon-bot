@@ -403,13 +403,16 @@ class TestWhatItRefuses:
         pr_event,
     ) -> None:
         """A stored name is not an identity. Unchecked, the write lands on whichever repository
-        holds that name now, which is somebody else's pull request."""
+        holds that name now, which is somebody else's pull request. The refusal says what to do
+        next, as /status does for the same thing."""
         snapshot = pr_event("opened")
         github.pull_requests[(REPO_FULL, 7)] = replace(
             snapshot, repository=replace(snapshot.repository, github_repo_id=999999)
         )
 
-        with pytest.raises(RepositoryMismatchError):
+        with pytest.raises(
+            RepositoryMismatchError, match="Register the repository again under its current name"
+        ):
             await service.assign(thread_id=thread_for(threads, 99), discord_user_id=ALICE)
 
         assert github.people_calls == []

@@ -17,7 +17,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from shannon.db.stores.identities import ProvedAccount
 from shannon.db.stores.user_links import LinkedAccount, UserLinkStore
 from shannon.domain.enums import ActorRole, ObjectType
-from shannon.domain.errors import RepositoryMismatchError
 from shannon.domain.models import Fetcher, PullRequestSnapshot
 from shannon.github import people
 from shannon.github.errors import GitHubError
@@ -150,7 +149,7 @@ class ItemPeople:
         acting = await self._acting_as(found, discord_user_id)
         login = acting.login
         snapshot = await read(found.owner, found.name, found.number)
-        _refuse_a_different_repository(found, snapshot.repository.github_repo_id)
+        found.refuse_a_different_repository(snapshot.repository.github_repo_id)
 
         # The role has already chosen this branch; the `isinstance` only proves the item can
         # hold a reviewer.
@@ -352,18 +351,3 @@ def _said(role: ActorRole, adding: bool) -> str:
     if role is ActorRole.REVIEWER:
         return "was asked to review" if adding else "was taken off the reviewers"
     return "was assigned" if adding else "was unassigned"
-
-
-def _refuse_a_different_repository(found: FoundItem, fetched: int) -> None:
-    """Refuse an answer that came from somebody else's repository.
-
-    The fetch addresses GitHub by the stored `owner/name`, and a name is not an identity: GitHub
-    frees one the moment a repository is renamed, transferred or deleted, so an unchecked write
-    puts a reviewer on a stranger's pull request. Copied in `ItemWorkflow._fetch` and
-    `sync/regenerate.py`.
-    """
-    if fetched != found.github_repo_id:
-        raise RepositoryMismatchError(
-            f"{found.full_name} is not the repository this server registered any more. "
-            "It has been renamed or replaced on GitHub, and somebody else holds that name now."
-        )

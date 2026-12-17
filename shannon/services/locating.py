@@ -26,7 +26,7 @@ from shannon.db.stores.repositories import RepositoryStore
 from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.domain.board import board_owner
 from shannon.domain.enums import ObjectType, Priority, Status
-from shannon.domain.errors import ItemNotReadyError, ShannonError
+from shannon.domain.errors import ItemNotReadyError, RepositoryMismatchError, ShannonError
 from shannon.domain.models import RepositorySnapshot
 from shannon.domain.tracking import Tracking
 
@@ -205,3 +205,24 @@ class FoundItem:
                 else None
             ),
         )
+
+    def refuse_a_different_repository(self, fetched_repo_id: int) -> None:
+        """Refuse an answer that came from somebody else's repository.
+
+        The fetch addresses GitHub by the stored `owner/name`, and GitHub frees a name the moment
+        a repository is renamed, transferred or deleted; for one renamed away, no webhook ever
+        arrives to correct the stored name. Unchecked, a write puts a reviewer on a stranger's
+        pull request, and a sync resolves the snapshot by its own repository id and rewrites a
+        thread in whichever server registered that name now.
+        """
+        if fetched_repo_id != self.github_repo_id:
+            raise RepositoryMismatchError(renamed_away(self.full_name))
+
+
+def renamed_away(full_name: str) -> str:
+    """The refusal for a stored name that now belongs to another repository, with its remedy."""
+    return (
+        f"{full_name} is not the repository this server registered any more. "
+        "It has been renamed or replaced on GitHub, and somebody else holds that name now. "
+        "Register the repository again under its current name."
+    )

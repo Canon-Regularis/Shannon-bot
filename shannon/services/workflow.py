@@ -30,7 +30,13 @@ from shannon.github.client import GitHubClient
 from shannon.github.projects import BoardColumn, BoardOrder, CardMove, CardMoved
 from shannon.services.label_definitions import LabelDefinitions
 from shannon.services.labels import RepositoryLabels
-from shannon.services.locating import BoardCard, FoundItem, NotAnItemThreadError, locate
+from shannon.services.locating import (
+    BoardCard,
+    FoundItem,
+    NotAnItemThreadError,
+    locate,
+    renamed_away,
+)
 from shannon.services.sync.items import ItemKind, ShutsAndKnowsServers, SyncsItems
 from shannon.services.sync.one_at_a_time import ItemLock
 
@@ -966,11 +972,10 @@ class ItemWorkflow:
         """
         snapshot = await self._kinds[found.object_type].fetch(found.owner, found.name, found.number)
         if snapshot.repository.github_repo_id != found.github_repo_id:
-            raise WorkflowRefusedError(
-                f"{found.full_name} is not the repository this server registered any more. "
-                "It has been renamed or replaced on GitHub, and somebody else holds that name "
-                "now. Register the repository again under its current name."
-            )
+            # Not `found.refuse_a_different_repository`: the board poller reads
+            # WorkflowRefusedError as final and writes the card off, where a
+            # RepositoryMismatchError would have it retried on every poll.
+            raise WorkflowRefusedError(renamed_away(found.full_name))
         return snapshot
 
     async def _apply(

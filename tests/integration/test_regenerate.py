@@ -384,7 +384,8 @@ class TestWhatItRefuses:
         pr_event,
     ) -> None:
         """A stored name is not an identity. Unchecked, the sync resolves the fetched snapshot by
-        its own repository id and rewrites a thread in whichever server registered that name."""
+        its own repository id and rewrites a thread in whichever server registered that name.
+        The refusal says what to do next, as /status does for the same thing."""
         from dataclasses import replace
 
         threads = FakeThreadGateway()
@@ -397,7 +398,9 @@ class TestWhatItRefuses:
             ),
         )
 
-        with pytest.raises(RepositoryMismatchError):
+        with pytest.raises(
+            RepositoryMismatchError, match="Register the repository again under its current name"
+        ):
             await redrawing(
                 db_sessionmaker, threads, pull_request=answering(somebody_else)
             ).regenerate(thread_id=threads.created[0].thread_id)
