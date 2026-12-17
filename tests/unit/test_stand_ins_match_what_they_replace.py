@@ -99,6 +99,7 @@ from shannon.services.boards import (
     ReadsColumns,
     ReadsProjects,
 )
+from shannon.services.card_fates import ReadsOneCard
 from shannon.services.channels import ChannelMappingService
 from shannon.services.checks import Announces, CheckSuiteAnnouncer, ReadsChecksAndItems
 from shannon.services.delivery.queue import (
@@ -119,7 +120,6 @@ from shannon.services.projects import (
     MovesStatus,
     ProjectPoller,
     ReadsBoardsAndCards,
-    ReadsOneCard,
 )
 from shannon.services.registration import (
     FindsInstallations,

@@ -35,10 +35,12 @@ from shannon.github.errors import (
     GitHubUnavailableError,
 )
 from shannon.github.projects import BoardColumn
-from shannon.services.projects import (
+from shannon.services.card_fates import (
     ARCHIVED_CARD_RECHECK_SECONDS,
     CARD_READ_SPACING_SECONDS,
     MISSED_CARD_RECHECK_SECONDS,
+)
+from shannon.services.projects import (
     UNVALIDATED_POLL_SECONDS,
     BoardItem,
     ProjectPoller,
