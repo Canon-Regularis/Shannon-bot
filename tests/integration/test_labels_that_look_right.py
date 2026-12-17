@@ -611,6 +611,21 @@ class TestTheRenameInPlace:
 
         assert github.labels[PR_KEY] == ["backend", "priority: Low"]
 
+    async def test_the_new_name_the_item_already_carries_stays_on(
+        self, workflow: ItemWorkflow, thread_id: int, github: FakeGitHubClient
+    ) -> None:
+        """A repository can keep `HIGH` beside `priority: High`, since GitHub will not rename onto
+        a name that exists, and an item can carry both. Only the old one comes off."""
+        await github.add_label(payloads.OWNER, payloads.REPO, 7, "HIGH")
+        await github.add_label(payloads.OWNER, payloads.REPO, 7, "priority: High")
+        before = len(github.label_calls)
+
+        outcome = await workflow.set_priority(thread_id=thread_id, priority=Priority.HIGH)
+
+        assert outcome.changed is True
+        assert github.label_calls[before:] == [("remove", PR_KEY, "HIGH")]
+        assert github.labels[PR_KEY] == ["backend", "priority: High"]
+
     async def test_a_repeated_priority_converges_and_writes_nothing(
         self, workflow: ItemWorkflow, thread_id: int, github: FakeGitHubClient
     ) -> None:

@@ -411,7 +411,7 @@ class ItemWorkflow:
         thread_id: int,
     ) -> WorkflowOutcome:
         """The half of `set_status` that writes a status the item does not have yet."""
-        await self._apply(found, change)
+        await self._apply(found, change, held=snapshot.label_names)
         # Everything from the row write to the lock, held to this one writer. The labels
         # above are GitHub's and are left outside it: what two writers of one item can
         # spoil for each other is the thread, and holding a connection across a rate
@@ -511,7 +511,7 @@ class ItemWorkflow:
                 found.full_name, found.number, changed=False, board_has_no_column=repeated
             )
 
-        await self._apply(found, change)
+        await self._apply(found, change, held=snapshot.label_names)
         await self._rerender(found, snapshot, change)
 
         # `acting` means the same thing here as on the status half: whoever asked, and None for
@@ -558,7 +558,7 @@ class ItemWorkflow:
         if change.nothing_to_do:
             return WorkflowOutcome(found.full_name, found.number, changed=False, label=spelled)
 
-        await self._apply(found, change)
+        await self._apply(found, change, held=snapshot.label_names)
         await self._rerender(found, snapshot, change)
 
         logger.info(
@@ -971,7 +971,9 @@ class ItemWorkflow:
             )
         return snapshot
 
-    async def _apply(self, found: FoundItem, change: labels.LabelChange) -> None:
+    async def _apply(
+        self, found: FoundItem, change: labels.LabelChange, *, held: Sequence[str]
+    ) -> None:
         """Put the labels right on GitHub.
 
         Removals first. The two states this can be interrupted in are an item with no status
@@ -983,7 +985,7 @@ class ItemWorkflow:
         would then ask GitHub to take off a label the item no longer has. Before, because adding a
         label the repository does not have makes it grey. Issue #246.
         """
-        for name in (*change.remove, *_renamed_since(change)):
+        for name in (*change.remove, *_renamed_since(change, held)):
             await self._github.remove_label(found.owner, found.name, found.number, name)
         if change.define is not None:
             await self._definitions.ensure(found.owner, found.name, change.define)
@@ -1239,8 +1241,8 @@ def _outcome(
     )
 
 
-def _renamed_since(change: labels.LabelChange) -> tuple[str, ...]:
-    """The new names of the old priority labels being taken off, where they are not going on.
+def _renamed_since(change: labels.LabelChange, held: Sequence[str]) -> tuple[str, ...]:
+    """The new names of the old priority labels being taken off, where not going or staying on.
 
     Another item's write can rename `HIGH` to `priority: High` between this one reading its
     labels and taking `HIGH` off. The rename moves the label onto this item under its new name,
@@ -1252,13 +1254,19 @@ def _renamed_since(change: labels.LabelChange) -> tuple[str, ...]:
     A status label is left to the next move, which takes every other status label off. Its old
     name has no one new name to look for - it is renamed to whichever column claims it - and the
     stored status is never read back off a label, so nothing is decided from the stray one.
+
+    A new name the item carried when it was read is not a rename landing: it is the label being
+    kept. `change.add` cannot say so, because it is empty when the item already has the name, and
+    that left `priority: High` taken off beside `HIGH` with nothing put back.
     """
     gone = {name.strip().casefold() for name in change.remove}
+    held_folded = {name.strip().casefold() for name in held}
     return tuple(
         definition.name
         for definition in labels.PRIORITY_LABELS.values()
         if any(old.casefold() in gone for old in definition.replaces)
         and definition.name.casefold() != change.add.casefold()
+        and definition.name.casefold() not in held_folded
         and definition.name.casefold() not in gone
     )
 
