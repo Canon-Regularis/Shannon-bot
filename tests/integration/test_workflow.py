@@ -1090,7 +1090,7 @@ async def _takes_the_item(lock: ItemLock, object_id: int) -> None:
 
 
 class TestAMergedPullRequestKeepsItsShutThread:
-    """The repeat branch decides the lock from the wanted status alone, and that was not enough.
+    """The repeat branch decided the lock from the wanted status alone, and that was not enough.
 
     `A closed issue cannot reach here asking to be unlocked` was the argument, and it covered issues
     only: the guard refuses any status but DONE for one. A pull request has no such guard. So a
@@ -1103,6 +1103,10 @@ class TestAMergedPullRequestKeepsItsShutThread:
     late; nothing has to come along to ask either. So the thread stayed open on merged work, with
     nothing due to shut it, and every later command answered that it was already where it was being
     put.
+
+    The first test puts a merged pull request exactly there: its row and its labels both read
+    IN_REVIEW, so `/status In review` has nothing to write and only the repeat branch decides the
+    lock. The second holds the same rule in the change half.
     """
 
     async def test_a_repeat_on_a_merged_pull_request_does_not_give_the_thread_back(
@@ -1115,7 +1119,14 @@ class TestAMergedPullRequestKeepsItsShutThread:
         pr_event,
     ) -> None:
         await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
-        merged = pr_event("closed", state="closed", merged=True, merged_at="2026-08-20T10:00:00Z")
+        # The merge keeps the labels the pull request has, status label included. A payload
+        # built fresh carries only the one it was built with, and then the command below has a
+        # label to write, takes the change half, and never asks the repeat half anything.
+        held = github.pull_requests[REPO_KEY].labels
+        merged = replace(
+            pr_event("closed", state="closed", merged=True, merged_at="2026-08-20T10:00:00Z"),
+            labels=held,
+        )
         # Merged on GitHub, which shuts the thread and leaves the status where it was. GitHub is
         # told as well as the sync, because the guard reads the item afresh rather than trusting
         # the row - a status is refused against what GitHub says now, not what a delivery said.
@@ -1123,12 +1134,13 @@ class TestAMergedPullRequestKeepsItsShutThread:
         await sync_service.sync(merged)
         assert threads.threads[thread_id].locked is True, "the merge did not shut the thread"
 
-        # The repeat. The row already says IN_REVIEW, but the merged snapshot carries no status
-        # label, so the label is written again. The lock is not touched: neither side of the move
-        # is DONE.
-        await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
+        # The repeat: the labels already say IN_REVIEW and so does the row, so nothing is
+        # written and only the lock is reconsidered.
+        outcome = await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
 
+        assert outcome.changed is False, "this was meant to take the repeat half"
         assert threads.threads[thread_id].locked is True, "it unlocked merged work"
+        assert outcome.wanted_locked is True
 
     async def test_moving_a_merged_pull_request_off_done_does_not_give_the_thread_back(
         self,
