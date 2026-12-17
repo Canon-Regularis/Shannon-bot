@@ -23,7 +23,7 @@ from shannon.domain.errors import ItemNotReadyError
 from shannon.github.errors import GitHubUnavailableError
 from shannon.services import workflow as workflow_module
 from shannon.services.sync.items import ItemSyncService, SyncOutcome, build_item_sync
-from shannon.services.sync.one_at_a_time import ItemLock
+from shannon.services.sync.one_at_a_time import ItemBusyError, ItemLock
 from shannon.services.sync.policies import IssuePolicy, PullRequestPolicy
 from shannon.services.workflow import (
     ItemMovedError,
@@ -971,35 +971,37 @@ class TestHoldingTheItemWhileItSetsTheLock:
         await workflow.set_status(thread_id=thread_id, status=Status.IN_REVIEW)
 
         object_id = (await stored(db_session)).github_object_id
-        lock = ItemLock(db_sessionmaker)
-        reached = asyncio.Event()
-        answer: dict[str, bool] = {}
+        reached, release = asyncio.Event(), asyncio.Event()
         setting_it = threads.set_shut
 
         async def waits_inside(**kwargs):
+            # Parked until the test lets go, so the command is mid-lock for as long as the test
+            # needs and no longer: nothing here depends on one sleep outlasting another.
             reached.set()
-            await asyncio.sleep(0.5)
+            await release.wait()
             return await setting_it(**kwargs)
 
         threads.set_shut = waits_inside
 
-        async def anybody_else() -> None:
-            # Started from the test rather than from inside the command, so it asks for the item
-            # as a stranger would. A task made inside the command inherits what the command is
-            # already holding and would be let straight through, which is what reentrancy is for
-            # and not what is being asked here.
-            await reached.wait()
-            try:
-                await asyncio.wait_for(_takes_the_item(lock, object_id), timeout=0.25)
-                answer["blocked"] = False
-            except TimeoutError:
-                answer["blocked"] = True
+        command = asyncio.create_task(workflow.set_status(thread_id=thread_id, status=Status.DONE))
+        await asyncio.wait_for(reached.wait(), timeout=5)
 
-        watching = asyncio.create_task(anybody_else())
-        await workflow.set_status(thread_id=thread_id, status=Status.DONE)
-        await watching
+        # Asked from the test rather than from inside the command, so it asks for the item as a
+        # stranger would. A task made inside the command inherits what the command is already
+        # holding and would be let straight through, which is what reentrancy is for and not
+        # what is being asked here. The command cannot let go before `release`, so Postgres
+        # either turns the stranger away or hands it the item at once; the short wait only
+        # bounds the first answer.
+        with pytest.raises(ItemBusyError):
+            await _takes_the_item(ItemLock(db_sessionmaker, wait_for=0.2), object_id)
 
-        assert answer["blocked"] is True, "the command set the lock without holding the item"
+        release.set()
+        await command
+
+        # The same stranger is let in once the command is done, so what turned it away was the
+        # command's hold on this item.
+        await _takes_the_item(ItemLock(db_sessionmaker, wait_for=0.2), object_id)
+        assert threads.threads[thread_id].locked is True
 
     async def test_a_repeat_gives_up_when_the_item_moved_while_it_waited(
         self,
