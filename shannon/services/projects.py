@@ -222,6 +222,10 @@ class ProjectPoller:
         # The boards already named in the log as too big to check cheaply, so the line is said
         # once each rather than once a pass. Discarded again if a board shrinks back under a page.
         self._expensive: set[tuple[str, int]] = set()
+        # Boards already said to have no readable Status field. Nothing is written while it is
+        # gone, so every pass refuses the same cards again: said once per board, not once per card
+        # every pass. Let go of once the board reads, so losing the field again is news again.
+        self._blank: set[tuple[str, int]] = set()
 
     @property
     def enabled(self) -> bool:
@@ -370,6 +374,8 @@ class ProjectPoller:
         # Status; every card with no column is the field itself gone, which is a shape nothing
         # below may believe. Only the board sees the difference.
         readable = any(_fits(item.column) for item in active)
+        if readable:
+            self._blank.discard(key)
 
         # Read HERE, beside the board, and deliberately not with the one below. `_move_tracked`
         # acts on a card having MOVED: it compares this listing against the column it last saw,
@@ -519,7 +525,7 @@ class ProjectPoller:
         moved = 0
         for item in wrapped:
             try:
-                moved += await self._move_one(item, state, readable)
+                moved += await self._move_one(board, item, state, readable)
             except GitHubRateLimitError:
                 # The one failure that is about the pass rather than about the card. Waiting is
                 # the only thing that helps and `run_forever` is where the waiting is done.
@@ -533,6 +539,7 @@ class ProjectPoller:
 
     async def _move_one(
         self,
+        board: Board,
         item: BoardItem,
         state: Mapping[tuple[ObjectType, int], BoardRow],
         readable: bool,
@@ -564,7 +571,8 @@ class ProjectPoller:
             # or refused to be forgotten where the board is unreadable - `_remember_column` says
             # which - and passed over, so a board gone blank costs no GitHub or Discord call per
             # card per poll.
-            await self._remember_column(tracked, column, readable)
+            if not await self._remember_column(tracked, column, readable):
+                self._say_the_board_is_blank(board)
             return 0
 
         wanted = status_from_column(column)
@@ -719,7 +727,7 @@ class ProjectPoller:
         await self._remember_column(tracked, column, readable)
         return 1
 
-    async def _remember_column(self, tracked: BoardRow, column: str, readable: bool) -> None:
+    async def _remember_column(self, tracked: BoardRow, column: str, readable: bool) -> bool:
         """Record where the card was, storing the empty string for a card with no column at all.
 
         Null has to keep meaning one thing, and it already means never seen. Writing null for a
@@ -740,17 +748,38 @@ class ProjectPoller:
         differs from it. That is untrue of the one move that goes back where it came from: the
         card returns to the column the stale memory names, reads as never having moved, and that
         move is dropped and never revisited.
+
+        Answers False when it refuses, so the caller can say so once for the whole board.
         """
         if column == "" and tracked.column and not readable:
-            logger.info(
+            # DEBUG, because the same card is refused every pass for as long as the field is
+            # gone. The board is named once, by `_say_the_board_is_blank`.
+            logger.debug(
                 "not forgetting that card %s was in %r: nothing on this board has a column, "
                 "which is what a Status field that cannot be read looks like",
                 tracked.tracked_item_id,
                 tracked.column,
             )
-            return
+            return False
         async with self._sessionmaker() as session, session.begin():
             await TrackedItemStore(session).remember_column(tracked.tracked_item_id, column)
+        return True
+
+    def _say_the_board_is_blank(self, board: Board) -> None:
+        """Once per board, on the first card it refuses. Only on a refusal: an empty board, or one
+        whose cards never had a Status, is not readable either, and nothing is wrong with it."""
+        key = board_key(board)
+        if key in self._blank:
+            return
+        self._blank.add(key)
+        logger.info(
+            "nothing on board %s belonging to %r for %s has a column, which is what a Status "
+            "field that cannot be read looks like; the columns its cards were last seen in are "
+            "kept until it reads again",
+            board.project_number,
+            board.board_owner,
+            board.snapshot.full_name,
+        )
 
     async def _hand_over_converted(
         self,

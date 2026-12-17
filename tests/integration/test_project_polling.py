@@ -1714,6 +1714,91 @@ class TestASecondReviewFound:
         assert item.project_column == "In Progress"
 
 
+class TestABoardWhoseStatusFieldCannotBeRead:
+    """Said once per board, not once per card every pass.
+
+    Nothing is written while the field is gone, so every pass finds the same cards in the same
+    state. A line per card was one every 2 seconds for each of them, for as long as it lasted.
+    """
+
+    @pytest.fixture
+    async def mirrored(
+        self,
+        registered: Repository,
+        threads: FakeThreadGateway,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        pr_event,
+        issue_event,
+    ) -> tuple[int, int]:
+        """A pull request and an issue, both already mirrored from their own webhooks."""
+        pull = pr_event("opened")
+        issue = issue_event("opened")
+        await build_item_sync(db_sessionmaker, threads, PullRequestPolicy()).sync(pull)
+        await build_item_sync(db_sessionmaker, threads, IssuePolicy()).sync(issue)
+        return pull.github_object_id, issue.github_object_id
+
+    @staticmethod
+    def cards(mirrored: tuple[int, int], column: str | None) -> list[BoardItem]:
+        pull, issue = mirrored
+        return [
+            wraps(ObjectType.PR, pull, column=column, item_id=700),
+            wraps(ObjectType.ISSUE, issue, column=column, item_id=701),
+        ]
+
+    @staticmethod
+    def said_blank(caplog: pytest.LogCaptureFixture) -> list[str]:
+        return [line for line in logged(caplog) if "Status field that cannot be read" in line]
+
+    async def test_two_blank_passes_say_it_once(
+        self, mirrored: tuple[int, int], poller_for, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        board = FakeBoard(*self.cards(mirrored, "In Progress"))
+        poller = poller_for(board)
+        await poller.run_once()
+        board.items = self.cards(mirrored, None)
+
+        with caplog.at_level(logging.DEBUG, logger=POLLER):
+            await poller.run_once()
+            await poller.run_once()
+
+        said = self.said_blank(caplog)
+        assert len(said) == 1, said
+        assert f"board {PROJECT}" in said[0], "it did not name the board"
+        assert REPO_FULL.split("/")[1] in said[0].lower(), "it did not name the repository"
+        # Still there for whoever turns DEBUG on, one per card per pass.
+        kept = [line for line in logged(caplog, logging.DEBUG) if "not forgetting" in line]
+        assert len(kept) == 4
+
+    async def test_a_board_that_reads_again_and_goes_blank_says_it_again(
+        self, mirrored: tuple[int, int], poller_for, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        board = FakeBoard(*self.cards(mirrored, "In Progress"))
+        poller = poller_for(board)
+        await poller.run_once()
+
+        with caplog.at_level(logging.INFO, logger=POLLER):
+            board.items = self.cards(mirrored, None)
+            await poller.run_once()
+            board.items = self.cards(mirrored, "In Progress")
+            await poller.run_once()
+            board.items = self.cards(mirrored, None)
+            await poller.run_once()
+
+        assert len(self.said_blank(caplog)) == 2
+
+    async def test_a_board_whose_cards_never_had_a_column_says_nothing(
+        self, mirrored: tuple[int, int], poller_for, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Not readable either, but nothing is refused, so there is nothing to report."""
+        poller = poller_for(FakeBoard(*self.cards(mirrored, None)))
+
+        with caplog.at_level(logging.INFO, logger=POLLER):
+            await poller.run_once()
+            await poller.run_once()
+
+        assert self.said_blank(caplog) == []
+
+
 class TestABoardNobodyFinishedSettingUp:
     """Tickets have no channel fallback, so a board configured before `/set_channel` mirrors
     nothing at all. What it must not do is say so once per card, once a poll, for ever."""
