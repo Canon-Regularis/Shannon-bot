@@ -147,20 +147,22 @@ class ItemPeople:
                 "This thread is a project board card, and a board card has nobody to put on it: "
                 "GitHub keeps assignees and reviewers on pull requests and issues."
             )
+        if role is ActorRole.REVIEWER and found.object_type is ObjectType.ISSUE:
+            # The row is enough to say no. Asking GitHub first would spend the anonymous login
+            # budget and an issue read on a command that cannot succeed.
+            raise WorkflowRefusedError(
+                f"{found.full_name}#{found.number} is an issue, and an issue has no reviewers. "
+                "Run /assign to put somebody on it instead."
+            )
 
         acting = await self._acting_as(found, discord_user_id)
         login = acting.login
         snapshot = await read(found.owner, found.name, found.number)
         found.refuse_a_different_repository(snapshot.repository.github_repo_id)
 
-        # The role has already chosen this branch; the `isinstance` only proves the item can
-        # hold a reviewer.
         if role is ActorRole.REVIEWER:
-            if not isinstance(snapshot, PullRequestSnapshot):
-                raise WorkflowRefusedError(
-                    f"{found.full_name}#{found.number} is an issue, and an issue has no reviewers. "
-                    "Run /assign to put somebody on it instead."
-                )
+            # Only narrows the type. The row picked the reader, and an issue was refused above.
+            assert isinstance(snapshot, PullRequestSnapshot)
             change = people.reviewer_change(login, snapshot, adding=adding)
         else:
             change = people.assignee_change(login, snapshot, adding=adding)

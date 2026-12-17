@@ -296,6 +296,47 @@ class TestAnIssue:
 
         assert github.people_calls == []
 
+    @pytest.mark.parametrize("command", ["request_review", "unrequest_review"])
+    async def test_a_review_is_refused_before_github_is_asked_anything(
+        self,
+        tracked,
+        linked,
+        service: ItemPeople,
+        github: FakeGitHubClient,
+        threads: FakeThreadGateway,
+        command: str,
+    ) -> None:
+        """The thread's row already says it is an issue. Asking who the member is spends the
+        anonymous budget of 60 calls an hour, and reading the issue proves nothing new."""
+        issues_read = len(github.issue_calls)
+        commands = {
+            "request_review": service.request_review,
+            "unrequest_review": service.unrequest_review,
+        }
+
+        with pytest.raises(WorkflowRefusedError) as refused:
+            await commands[command](thread_id=thread_for(threads, 98), discord_user_id=ALICE)
+
+        assert str(refused.value) == (
+            f"{payloads.OWNER}/{payloads.REPO}#12 is an issue, and an issue has no reviewers. "
+            "Run /assign to put somebody on it instead."
+        )
+        assert github.login_calls == []
+        assert len(github.issue_calls) == issues_read
+
+    async def test_a_review_asked_by_somebody_unlinked_hears_what_the_thread_is(
+        self,
+        tracked,
+        service: ItemPeople,
+        github: FakeGitHubClient,
+        threads: FakeThreadGateway,
+    ) -> None:
+        """Linking would not help: an issue still takes no reviewer, so that is the refusal."""
+        with pytest.raises(WorkflowRefusedError, match="an issue has no reviewers"):
+            await service.request_review(thread_id=thread_for(threads, 98), discord_user_id=7777)
+
+        assert github.people_calls == []
+
     async def test_it_asks_whether_github_would_take_them_first(
         self,
         tracked,
