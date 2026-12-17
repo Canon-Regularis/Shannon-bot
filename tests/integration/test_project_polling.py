@@ -2890,7 +2890,13 @@ class TestHandingTheThreadOver:
         assert len(said) == 1, "the signpost went down with the lock"
         assert "https://github.com/" in said[0], "it stopped saying where the work went"
         assert "locked" not in said[0], "it claimed a lock Discord refused"
-        assert "could not shut thread" in caplog.text
+        # Whole, because the line is a helper shared with a deleted card's thread and finished
+        # by its caller: the fragment alone would pass with the caller's half gone.
+        handed_to = converted.items[0].html_url
+        assert (
+            f"could not shut thread {mirrored_draft} before handing it over to {handed_to}"
+            in caplog.text
+        )
 
         assert threads.threads[mirrored_draft].locked is False
 
@@ -3172,6 +3178,18 @@ async def thread_of(session: AsyncSession, card_id: int) -> int | None:
             TrackedItem.github_object_id == card_id,
         )
     )
+
+
+# The poller's logger, by name: operators read the poller as one stream, so its lines keep this
+# name wherever the code that says them lives.
+POLLER = "shannon.services.projects"
+
+
+def logged(caplog: pytest.LogCaptureFixture, level: int = logging.INFO) -> list[str]:
+    """What the poller said at exactly `level`, under its own logger name and no other."""
+    return [
+        one.getMessage() for one in caplog.records if (one.name, one.levelno) == (POLLER, level)
+    ]
 
 
 def missing(*cards: BoardItem) -> FakeBoard:
@@ -3675,12 +3693,18 @@ class TestDeletingACard:
         assert (thread.locked, thread.archived) == (True, True)
 
     async def test_a_refused_shut_still_lets_go_and_says_nothing_about_locks(
-        self, draft_thread: int, poller_for, threads: FakeThreadGateway, db_session: AsyncSession
+        self,
+        draft_thread: int,
+        poller_for,
+        threads: FakeThreadGateway,
+        db_session: AsyncSession,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         threads.refuses_every_shut = True
         poller = poller_for(FakeBoard(), clock=Hourly())
-        await poller.run_once()
-        await poller.run_once()
+        with caplog.at_level("WARNING", logger="shannon.services.projects"):
+            await poller.run_once()
+            await poller.run_once()
 
         row = await ticket(db_session)
         assert row is not None
@@ -3688,6 +3712,10 @@ class TestDeletingACard:
         said = said_in(threads, draft_thread)
         assert len(said) == 1
         assert "locked" not in said[0]
+        assert (
+            f"could not shut thread {draft_thread} before saying its card {CARD} was deleted"
+            in caplog.text
+        )
 
     async def test_a_refused_line_costs_the_line_not_the_hand_off(
         self, draft_thread: int, poller_for, threads: FakeThreadGateway, db_session: AsyncSession
@@ -3815,23 +3843,33 @@ class TestAThreadThatTurnedStateOff:
         return draft_thread
 
     async def test_an_archived_card_is_shut_once_and_says_nothing(
-        self, quiet_thread: int, poller_for, threads: FakeThreadGateway
+        self, quiet_thread: int, poller_for, threads: FakeThreadGateway, caplog
     ) -> None:
-        await poller_for(FakeBoard(card(item_id=CARD, archived=True))).run_once()
+        with caplog.at_level("INFO", logger=POLLER):
+            await poller_for(FakeBoard(card(item_id=CARD, archived=True))).run_once()
 
         assert said_in(threads, quiet_thread) == []
+        assert (
+            f"thread {quiet_thread} has state off, so this did not tell thread {quiet_thread} "
+            "its card was archived"
+        ) in logged(caplog)
         thread = threads.threads[quiet_thread]
         assert (thread.locked, thread.archived) == (True, True)
         assert threads.shut_calls == [(quiet_thread, True)]
 
     async def test_a_restored_card_is_opened_again_and_says_nothing(
-        self, quiet_thread: int, poller_for, threads: FakeThreadGateway
+        self, quiet_thread: int, poller_for, threads: FakeThreadGateway, caplog
     ) -> None:
         await poller_for(FakeBoard(card(item_id=CARD, archived=True))).run_once()
 
-        await poller_for(FakeBoard(card(item_id=CARD))).run_once()
+        with caplog.at_level("INFO", logger=POLLER):
+            await poller_for(FakeBoard(card(item_id=CARD))).run_once()
 
         assert said_in(threads, quiet_thread) == []
+        assert (
+            f"thread {quiet_thread} has state off, so this did not tell thread {quiet_thread} "
+            "its card is back on the board"
+        ) in logged(caplog)
         thread = threads.threads[quiet_thread]
         assert (thread.locked, thread.archived) == (False, False)
 
@@ -3841,12 +3879,18 @@ class TestAThreadThatTurnedStateOff:
         poller_for,
         threads: FakeThreadGateway,
         db_session: AsyncSession,
+        caplog,
     ) -> None:
         poller = poller_for(FakeBoard(), clock=Hourly())
-        await poller.run_once()
-        await poller.run_once()
+        with caplog.at_level("INFO", logger=POLLER):
+            await poller.run_once()
+            await poller.run_once()
 
         assert said_in(threads, quiet_thread) == []
+        assert (
+            f"thread {quiet_thread} has state off, so this did not tell thread {quiet_thread} "
+            "its card was deleted"
+        ) in logged(caplog)
         row = await ticket(db_session)
         assert row is not None
         assert (row.github_state, row.discord_thread_id) == ("deleted", None)
@@ -3859,12 +3903,17 @@ class TestAThreadThatTurnedStateOff:
         poller_for,
         threads: FakeThreadGateway,
         db_session: AsyncSession,
+        caplog,
     ) -> None:
-        await poller_for(
-            FakeBoard(wraps(ObjectType.ISSUE, ISSUE_BEHIND_IT, item_id=CARD))
-        ).run_once()
+        converted = wraps(ObjectType.ISSUE, ISSUE_BEHIND_IT, item_id=CARD)
+        with caplog.at_level("INFO", logger=POLLER):
+            await poller_for(FakeBoard(converted)).run_once()
 
         assert said_in(threads, quiet_thread) == []
+        assert (
+            f"thread {quiet_thread} has state off, so this did not hand thread {quiet_thread} "
+            f"over to {converted.html_url}"
+        ) in logged(caplog)
         row = await ticket(db_session)
         assert row is not None and row.discord_thread_id is None
         thread = threads.threads[quiet_thread]
@@ -4240,3 +4289,81 @@ class TestOneCardsSurpriseIsOnlyThatCard:
             await poller_for(missing(card(item_id=CARD, archived=True))).run_once()
 
         assert f"could not follow card {CARD}" in caplog.text
+
+
+class TestWhatFollowingACardSaysInTheLog:
+    """Issue #198. The lines an operator reads to learn what became of a card's thread, at INFO
+    and under the poller's own logger, word for word."""
+
+    async def test_an_archived_card(self, draft_thread: int, poller_for, caplog) -> None:
+        with caplog.at_level("INFO", logger=POLLER):
+            await poller_for(FakeBoard(card(item_id=CARD, archived=True))).run_once()
+
+        assert f"card {CARD} was archived, so thread {draft_thread} was shut" in logged(caplog)
+
+    async def test_a_deleted_card_is_said_at_each_of_its_two_answers(
+        self, draft_thread: int, poller_for, caplog
+    ) -> None:
+        poller = poller_for(FakeBoard(), clock=Hourly())
+
+        with caplog.at_level("INFO", logger=POLLER):
+            await poller.run_once()
+            first = logged(caplog)
+            await poller.run_once()
+
+        asked_again = (
+            f"card {CARD} is not on its board any more; asking once more before letting thread "
+            f"{draft_thread} go"
+        )
+        let_go = f"card {CARD} was deleted from the board, so thread {draft_thread} was let go of"
+        assert asked_again in first and let_go not in first
+        assert let_go in logged(caplog)
+
+
+class TestARelinkTypedInAnotherCase:
+    """GitHub logins are case-insensitive, so a board relinked as `canon-regularis` is the board
+    that was linked as `Canon-Regularis`, and keeps the clocks the poller holds for it."""
+
+    async def test_the_cards_asked_about_share_one_spacing(
+        self,
+        draft_thread: int,
+        poller_for,
+        registered: Repository,
+        db_session: AsyncSession,
+    ) -> None:
+        clock = Clock()
+        board = FakeBoard()
+        poller = poller_for(board, clock=clock)
+        await poller.run_once()
+        await link_board(db_session, registered, project_owner=payloads.OWNER.lower())
+
+        clock.advance(CARD_READ_SPACING_SECONDS - 1)
+        await poller.run_once()
+        assert len(board.card_reads) == 1, "the relink asked inside the board's spacing"
+
+        clock.advance(1)
+        await poller.run_once()
+        assert board.card_reads[1] == (payloads.OWNER.lower(), PROJECT, CARD)
+
+    async def test_a_big_board_stays_on_its_slow_clock(
+        self,
+        board_channel: None,
+        poller_for,
+        registered: Repository,
+        db_session: AsyncSession,
+    ) -> None:
+        clock = Clock()
+        board = FakeBoard(cheap=False)
+        poller = poller_for(board, clock=clock)
+        await poller.run_once()
+        await link_board(db_session, registered, project_owner=payloads.OWNER.lower())
+
+        clock.advance(UNVALIDATED_POLL_SECONDS - 1)
+        await poller.run_once()
+        assert board.reads == [(payloads.OWNER, PROJECT)], (
+            "the relink was read at the fast interval"
+        )
+
+        clock.advance(1)
+        await poller.run_once()
+        assert board.reads[1] == (payloads.OWNER.lower(), PROJECT)
