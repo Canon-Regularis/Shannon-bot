@@ -568,6 +568,9 @@ class TestTheLoop:
         interval for the whole window: a full board read every poll that cannot succeed, and for a
         secondary limit GitHub lengthens the block for every request made during one.
 
+        The board is held, not the loop: the loop goes on at its interval, and this board sits
+        each pass out until the window GitHub named is over.
+
         The sleep below is not waiting for something to happen, which is why it is a sleep. It
         gives the failure two hundred intervals of room to appear in, against a wait of thirty
         seconds, and the point is that nothing happens in it.
@@ -583,6 +586,48 @@ class TestTheLoop:
         await asyncio.wait_for(running, timeout=5)
 
         assert len(board.reads) == 1, "it read the board again inside the window GitHub named"
+
+    async def test_a_rate_limit_on_one_boards_read_holds_that_board_alone(
+        self,
+        board_channel: None,
+        poller_for,
+        db_session: AsyncSession,
+        registered: Repository,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Each board is read under its own linker's grant, so a spent limit is that person's
+        budget and nobody else's. It used to stop every board in every server for the window."""
+        other = await register_repository(
+            db_session, guild_id=2, channel_id=500, github_repo_id=999, repo_name="other/repo"
+        )
+        registered.project_number = PROJECT
+        other.project_number = 77
+        await db_session.commit()
+        board = FakeBoard()
+        # The older repository's board, which is read first, so the other is only reached past it.
+        board.errors = {
+            ("Canon-Regularis", PROJECT): GitHubRateLimitError("rate limit", retry_after=30)
+        }
+        clock = Clock()
+        poller = poller_for(board, clock=clock)
+
+        with caplog.at_level("WARNING", logger=POLLER):
+            assert await poller.run_once() == 0
+        clock.advance(29)
+        await poller.run_once()
+
+        assert board.reads.count(("other", 77)) == 2, (
+            "the other board waited out a limit not its own"
+        )
+        assert board.reads.count(("Canon-Regularis", PROJECT)) == 1, "read inside its window"
+        warned = logged(caplog, logging.WARNING)
+        assert len(warned) == 1
+        assert f"board {PROJECT} belonging to 'Canon-Regularis'" in warned[0]
+        assert REPO_FULL.split("/")[1] in warned[0].lower(), "it did not name the repository"
+
+        clock.advance(1)
+        await poller.run_once()
+        assert board.reads.count(("Canon-Regularis", PROJECT)) == 2, "held past its window"
 
 
 class TestHowOftenTheBoardIsRead:
@@ -1938,6 +1983,24 @@ class TestProgressRecordedForAStepThatFailed:
             await poller.run_once()
 
         assert caught.value.retry_after == 60, "the wait GitHub asked for did not come out"
+
+    async def test_a_rate_limit_on_a_card_is_waited_out_by_every_board(
+        self, mirrored_pr: int, poller_for, github_client
+    ) -> None:
+        """A card is moved through the App installation, not a linker's grant, so its limit holds
+        the whole loop, not one board. The sleep gives two hundred intervals of room for a read
+        that must not happen."""
+        board = FakeBoard(wraps(ObjectType.PR, mirrored_pr, column="In Review"))
+        poller = poller_for(board)
+        github_client.write_error = GitHubRateLimitError("slow down", retry_after=60)
+
+        running = asyncio.create_task(poller.run_forever())
+        await until(lambda: len(board.reads) >= 1)
+        await asyncio.sleep(0.2)
+        poller.stop()
+        await asyncio.wait_for(running, timeout=5)
+
+        assert len(board.reads) == 1, "it read a board again inside the window GitHub named"
 
     async def test_a_wrapped_card_listed_twice_is_only_acted_on_once(
         self, mirrored_pr: int, poller_for, github_client
@@ -3983,12 +4046,41 @@ class TestACardTheReadMissed:
         assert row is not None
         assert (row.github_state, row.discord_thread_id) == ("open", draft_thread)
 
-    async def test_a_rate_limit_ends_the_pass(self, draft_thread: int, poller_for) -> None:
-        board = FakeBoard()
+    async def test_a_rate_limit_holds_the_board_and_the_pass_goes_on(
+        self, draft_thread: int, poller_for, threads: FakeThreadGateway, db_session: AsyncSession
+    ) -> None:
+        """The question spends the linker's budget, as the listing does, so its limit holds this
+        board alone. The listing already came back, and the rest of the pass is Discord and the
+        installation, so it still runs: a new card on the board is mirrored all the same."""
+        board = FakeBoard(card(item_id=CARD + 1, title="A card added meanwhile"))
         board.card_error = GitHubRateLimitError("API rate limit exceeded", retry_after=60)
+        clock = Clock()
+        poller = poller_for(board, clock=clock)
 
-        with pytest.raises(GitHubRateLimitError):
-            await poller_for(board, clock=Hourly()).run_once()
+        assert await poller.run_once() == 1, "the rest of the pass did not run"
+        assert await thread_of(db_session, CARD + 1) is not None
+
+        clock.advance(59)
+        await poller.run_once()
+        assert len(board.reads) == 1, "the board was read inside the window GitHub named"
+
+        clock.advance(1)
+        await poller.run_once()
+        assert len(board.reads) == 2, "the board was held past its window"
+
+    async def test_a_rate_limit_does_not_cut_a_big_boards_slow_wait_short(
+        self, draft_thread: int, poller_for
+    ) -> None:
+        board = FakeBoard(cheap=False)
+        board.card_error = GitHubRateLimitError("API rate limit exceeded", retry_after=1)
+        clock = Clock()
+        poller = poller_for(board, clock=clock)
+
+        await poller.run_once()
+        clock.advance(UNVALIDATED_POLL_SECONDS - 1)
+        await poller.run_once()
+
+        assert len(board.reads) == 1, "a short limit put a big board back on the fast clock"
 
     async def test_a_card_that_became_an_issue_is_left_to_the_hand_over(
         self, draft_thread: int, poller_for, threads: FakeThreadGateway, db_session: AsyncSession

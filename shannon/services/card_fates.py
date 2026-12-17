@@ -133,6 +133,18 @@ class Board:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class Settled:
+    """What `CardFates.settle` leaves the poller to do.
+
+    `owed` is the cards whose sync waits this pass. `limited` is a rate limit GitHub answered a
+    question about one card with: it is the linker's budget, so the poller holds this board alone.
+    """
+
+    owed: set[int]
+    limited: GitHubRateLimitError | None = None
+
+
 def board_key(board: Board) -> tuple[str, int]:
     """One board, the way the poller's memory files it: owner casefolded, because GitHub logins
     are case-insensitive and a relink that types the owner differently is still the same board."""
@@ -164,7 +176,7 @@ class CardFates:
         self._gone_once: set[int] = set()
         self._card_read_at: dict[tuple[str, int], float] = {}
 
-    async def settle(self, board: Board, items: Sequence[BoardItem]) -> set[int]:
+    async def settle(self, board: Board, items: Sequence[BoardItem]) -> Settled:
         """Follow every mirrored draft card to wherever the board has put it. Issue #198.
 
         An archived card shuts its thread, a card put back opens it again, and a deleted card ends
@@ -187,7 +199,7 @@ class CardFates:
             # as it refuses a missing permission, and that refusal would be written off for good
             # - so nothing is tried until it is back, and a card coming back is held out of its
             # sync meanwhile, which would otherwise write `open` over the reopen still owed.
-            return {row.card_id for row in rows if row.archived}
+            return Settled({row.card_id for row in rows if row.archived})
 
         listed = {item.item_id: item for item in items}
         owed: set[int] = set()
@@ -212,8 +224,7 @@ class CardFates:
                     "could not follow card %s to where the board has put it", row.card_id
                 )
                 owed.add(row.card_id)
-        await self._ask_about_a_missing_card(board, missing)
-        return owed
+        return Settled(owed, await self._ask_about_a_missing_card(board, missing))
 
     async def _follow(self, row: TicketThread, card: BoardItem) -> bool:
         """Do to a card's thread what the board has done to the card.
@@ -415,7 +426,7 @@ class CardFates:
 
     async def _ask_about_a_missing_card(
         self, board: Board, missing: Sequence[TicketThread]
-    ) -> None:
+    ) -> GitHubRateLimitError | None:
         """Ask GitHub about one card the read left out, at most, and follow what it answers.
 
         One at a time and spaced, because each question is a request against the linker's budget
@@ -429,17 +440,19 @@ class CardFates:
         archive is noticed. Within each, the card asked about longest ago.
 
         A deletion needs two answers, see `_gone`. Anything else GitHub says is followed at once,
-        and anything it cannot say this time is left for the wait to bring back round - except a
-        rate limit, which ends the pass as it does for the listing.
+        and anything it cannot say this time is left for the wait to bring back round. A rate limit
+        is answered, not raised: the question spends the linker's budget, as the listing does, so
+        the poller holds this board alone. The rest of the pass still runs, because the listing
+        already came back and what follows is Discord and the installation, not that budget.
         """
         key = (board.board_owner.casefold(), board.project_number)
         now = self._clock()
         last = self._card_read_at.get(key)
         if last is not None and now - last < CARD_READ_SPACING_SECONDS:
-            return
+            return None
         due = [row for row in missing if self._due(row, now)]
         if not due:
-            return
+            return None
         row = min(
             due,
             key=lambda one: (
@@ -454,8 +467,8 @@ class CardFates:
         self._asked[row.tracked_item_id] = now
         try:
             card = await self._cards.read_card(board.board_owner, board.project_number, row.card_id)
-        except GitHubRateLimitError:
-            raise
+        except GitHubRateLimitError as limit:
+            return limit
         except ShannonError as unanswered:
             # Never a deletion: only the card's own 404 is, and `read_card` keeps everything else
             # out of None. Asked again once its wait comes round.
@@ -467,7 +480,7 @@ class CardFates:
                 board.board_owner,
                 unanswered,
             )
-            return
+            return None
         try:
             if card is None:
                 await self._gone(row)
@@ -479,6 +492,7 @@ class CardFates:
                     self._asked.pop(row.tracked_item_id, None)
         except Exception:
             logger.exception("could not follow card %s to where the board has put it", row.card_id)
+        return None
 
     def _due(self, row: TicketThread, now: float) -> bool:
         """Whether a missing card's wait has run out. A first "no such card" has none: the

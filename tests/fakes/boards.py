@@ -116,6 +116,9 @@ class FakeBoard:
         self.items = list(items)
         self.reads: list[tuple[str, int]] = []
         self.error: Exception | None = None
+        # What to raise for one board's listing alone, as (owner, number), for the tests that put
+        # a failing board beside a healthy one. Each board is read under its own linker's grant.
+        self.errors: dict[tuple[str, int], Exception] = {}
         # Whether the poller is told this board can be re-read for a conditional request. True by
         # default, which is what a board small enough to fit in one page answers and therefore
         # what nearly every test wants. `cheap=False` is the board that has outgrown a page, and
@@ -137,6 +140,8 @@ class FakeBoard:
         self.reads.append((owner, project_number))
         if self.error is not None:
             raise self.error
+        if (owner, project_number) in self.errors:
+            raise self.errors[owner, project_number]
         return list(self.items)
 
     async def read_card(self, owner: str, project_number: int, card_id: int) -> BoardItem | None:

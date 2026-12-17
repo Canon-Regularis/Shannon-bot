@@ -211,10 +211,10 @@ class ProjectPoller:
         # board that breaks again later is news again.
         self._unreadable: set[tuple[str, int]] = set()
         self._stop = StopSignal()
-        # When each board that cannot be re-read cheaply may be read again, on `clock`, keyed like
-        # `_unreadable`. Per board, so one board too big for a page slows itself and nobody else:
-        # this was a single flag for the whole pass, and one big board put every small one in
-        # every server on the slow clock with it. A board not in here is read on every pass.
+        # When each board too big to re-read cheaply, or held by its own rate limit, may be read
+        # again, on `clock`, keyed like `_unreadable`. Per board, so one board slows itself and
+        # nobody else: this was a single flag for the whole pass, and one big board put every
+        # small one in every server on the slow clock with it. Not in here: read every pass.
         self._read_again_at: dict[tuple[str, int], float] = {}
         # The boards already named in the log as too big to check cheaply, so the line is said
         # once each rather than once a pass. Discarded again if a board shrinks back under a page.
@@ -259,8 +259,8 @@ class ProjectPoller:
 
         moved = 0
         for board in await self._boards():
-            # A board on the slow clock sits this pass out until its time comes; every other
-            # board goes on being read at the interval. See `UNVALIDATED_POLL_SECONDS`.
+            # A board on the slow clock, or held by its own rate limit, sits this pass out until
+            # its time comes. See `UNVALIDATED_POLL_SECONDS` and `_hold`.
             if self._clock() < self._read_again_at.get(board_key(board), 0.0):
                 continue
             moved += await self._poll(board)
@@ -271,6 +271,9 @@ class ProjectPoller:
         key = board_key(board)
         try:
             listed = await self._projects.list_board_items(board.board_owner, board.project_number)
+        except GitHubRateLimitError as limit:
+            self._hold(board, limit)
+            return 0
         except UNREADABLE as unreadable:
             # Named rather than left to the loop's `logger.exception`, which answers a
             # misconfiguration with a traceback on every pass, every couple of seconds. Both
@@ -349,7 +352,11 @@ class ProjectPoller:
         # Issue #198, and here on purpose: after `seen`, so the window the comment above guards is
         # as narrow as it was, and before the drafts, so a card coming back says so before the
         # line saying what changed while it was away. Answers the cards whose sync must wait.
-        owed = await self._fates.settle(board, items)
+        settled = await self._fates.settle(board, items)
+        owed = settled.owed
+        if settled.limited is not None:
+            # After `_note_what_a_recheck_costs` on purpose, so this pass does not undo the hold.
+            self._hold(board, settled.limited)
 
         # Archived ones included, for the hand-over alone: a card converted to an issue is a
         # conversion wherever it sits, and its draft thread is owed the hand-over either way.
@@ -904,16 +911,17 @@ class ProjectPoller:
             except asyncio.CancelledError:
                 raise
             except GitHubRateLimitError as limit:
-                # GitHub answers a spent limit with the moment the window reopens, and reading
-                # the board again inside that window cannot succeed. On the interval alone this
-                # is a board read every couple of seconds for as long as the limit lasts, which is
-                # worse than wasted: GitHub lengthens a secondary limit for requests made during
-                # one.
+                # A card moved through the App installation, whose limit is not one board's: a
+                # board's own reads are held per board, see `_hold`. GitHub answers a spent limit
+                # with the moment the window reopens, and asking again inside it cannot succeed.
+                # On the interval alone that is a request every couple of seconds for as long as
+                # the limit lasts, which is worse than wasted: GitHub lengthens a secondary limit
+                # for requests made during one.
                 # The longer of the two, so a header asking for no wait cannot talk the poller
                 # out of its own interval.
                 wait = max(wait, min(limit.retry_after or 0, RATE_LIMIT_CEILING))
                 logger.warning(
-                    "GitHub's rate limit is spent, waiting %ss before reading the board again",
+                    "GitHub's rate limit is spent, waiting %ss before reading any board again",
                     int(wait),
                 )
             except Exception:
@@ -921,6 +929,34 @@ class ProjectPoller:
             # Woken at once by a stop: a rate-limit wait (up to an hour) is far longer than the
             # shutdown grace allows.
             await self._stop.sleep(wait)
+
+    def _hold(self, board: Board, limit: GitHubRateLimitError) -> None:
+        """Hold one board until the rate limit its own read hit is over.
+
+        A board is read under its linker's grant (issues #170 and #201), so the budget it spent
+        is that person's, and the other boards are read with other people's. Waited out by the
+        whole loop, as it was when every board shared one token, one person's spent budget
+        stopped every board in every server for up to an hour.
+
+        Several boards linked by one person are each held only once they hit the limit
+        themselves. The poller cannot see whose grant stands behind a board, so that costs at
+        most one failed read per board per window.
+
+        Said once per hold, and a hold is a window long, so it needs no once-then-DEBUG memory.
+        """
+        key = board_key(board)
+        # The longer of the two, so a header asking for no wait cannot talk the poller out of its
+        # interval, and a short limit cannot cut a big board's slow wait short.
+        wait = max(self._interval, min(limit.retry_after or 0, RATE_LIMIT_CEILING))
+        self._read_again_at[key] = max(self._read_again_at.get(key, 0.0), self._clock() + wait)
+        logger.warning(
+            "GitHub's rate limit is spent for board %s belonging to %r for %s, read with its "
+            "linker's authorisation; not reading that board again for %ss. Other boards carry on",
+            board.project_number,
+            board.board_owner,
+            board.snapshot.full_name,
+            int(wait),
+        )
 
     def _note_what_a_recheck_costs(self, board: Board) -> None:
         """Record whether this board can be read again for a conditional request.
