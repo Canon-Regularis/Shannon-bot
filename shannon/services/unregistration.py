@@ -14,6 +14,7 @@ from typing import Protocol
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.db.stores.repositories import RepositoryStore
+from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.domain.errors import (
     NotProvenError,
     NotRegisteredError,
@@ -109,6 +110,10 @@ class RepositoryUnregistrationService:
         """
         async with self._sessionmaker() as session, session.begin():
             repositories = RepositoryStore(session)
+            # The items before the repository row, the order an item sync and a board link take
+            # them in. The delete locks the row first and the items only as it cascades, so it
+            # could hold the row while a sync holding an item waited on it. `hold_every_item`.
+            await TrackedItemStore(session).hold_every_item(repository_id)
             orphaned = await repositories.count_items(repository_id)
             await repositories.remove(repository_id)
         return orphaned

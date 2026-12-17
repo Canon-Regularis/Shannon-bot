@@ -360,6 +360,14 @@ class BoardLinkingService:
             # read, a board linked meanwhile kept the cards a poll had paired with it. Issue #273.
             # NO KEY UPDATE, for the reason `follow_rename` gives. Nothing is unflushed here, so
             # the refresh loses nothing.
+            #
+            # The cards first, then the row: the order an item sync takes its item and then the
+            # repository in, and an unlink takes these in. Locking the row first, this waited on a
+            # card a sync held while the sync waited on the row, and one of them failed on a
+            # deadlock. `hold_the_board` says more. After GitHub is asked, not before, so no row
+            # is held across the read.
+            items = TrackedItemStore(session)
+            await items.hold_the_board(repository.id)
             read_as = repository.repo_name
             await session.refresh(repository, with_for_update={"key_share": True})
 
@@ -410,7 +418,7 @@ class BoardLinkingService:
                 # Here rather than before the refusals above, which is where it used to be: it
                 # updates every tracked item in the repository, and doing that first held those
                 # row locks across the GitHub read in between.
-                await TrackedItemStore(session).forget_the_board(repository.id)
+                await items.forget_the_board(repository.id)
             await repositories.set_board(
                 repository,
                 project_number=project_number,
@@ -447,14 +455,19 @@ class BoardLinkingService:
 
             # Read again, and held until this commits. This waits out a link still in flight, so
             # whose grant goes and what the reply names come from what that link committed, not
-            # from the first read. Issue #273. Before the cards, the order `assign` takes them in:
-            # the cards first would deadlock against a link that holds the row and has not reached
-            # them yet. NO KEY UPDATE, for the reason `follow_rename` gives.
+            # from the first read. Issue #273. NO KEY UPDATE, for the reason `follow_rename` gives.
+            #
+            # After the cards, the order `assign` and an item sync take them in: a sync holds its
+            # item and then waits on the row when a delivery renames it. The row first, an unlink
+            # could hold it while waiting on that sync's card, and one of the two fails on a
+            # deadlock. `hold_the_board` says more.
+            items = TrackedItemStore(session)
+            await items.hold_the_board(repository.id)
             await session.refresh(repository, with_for_update={"key_share": True})
             repo_name = repository.repo_name
             replaced = repository.project_number
             linked_by = repository.project_linked_by
-            await TrackedItemStore(session).forget_the_board(repository.id)
+            await items.forget_the_board(repository.id)
             await repositories.set_board(repository, project_number=None, project_owner=None)
 
         # A server with no board has nobody recorded against it, and reaching for a credential

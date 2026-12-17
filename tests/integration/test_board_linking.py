@@ -36,10 +36,12 @@ from shannon.services.board_credentials import BoardCredentials
 from shannon.services.boards import (
     LIFETIME,
     BoardColumns,
+    BoardLink,
     BoardLinkingService,
     BoardMovedError,
     BoardNotAuthorisedError,
     BoardTakenError,
+    BoardUnlinked,
     BoardUnreadableError,
     OwnerBoards,
 )
@@ -953,10 +955,9 @@ class TestAnUnlinkRacingALink:
         authorisations: BoardCredentials,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """A link locks the row before it lets go of the old board's cards, and so must an
-        unlink. Here OTHER's link holds the row and has not reached the cards. An unlink that
-        took the cards first would wait on the row while the link waits on the cards: a
-        deadlock, and one of them fails."""
+        """A link locks the old board's cards and then the row, and so must an unlink. Here
+        OTHER's link holds both and has not let go of the cards yet. The unlink waits on the
+        cards, holding nothing the link wants, so the link finishes and the unlink follows it."""
         db_session.add(
             TrackedItem(
                 repository_id=registered.id,
@@ -993,6 +994,81 @@ class TestAnUnlinkRacingALink:
         assert (link.number, link.replaced) == (77, PROJECT)
         assert (unlinked.replaced, unlinked.forgot) == (77, OTHER)
         assert await authorisations.granted_to(guild_id=1, discord_user_id=LINKER) is not None
+
+
+# Long enough for any loaded machine, short enough that a regression fails instead of hanging.
+SETTLES_WITHIN_SECONDS = 60.0
+
+
+class TestABoardChangeRacingASync:
+    """Issue #273. An item sync holds its item's row, and then waits on the repository row when
+    the delivery renames the repository. A link and an unlink take the same two rows, and took
+    them the other way round: the repository row first, then the old board's cards. Each then
+    waited on the other, and Postgres failed one of them on a deadlock. The holder here stands in
+    for the sync, as the holders in test_concurrent_sync.py do."""
+
+    @pytest.mark.parametrize("change", ["link", "unlink"])
+    async def test_a_sync_holding_a_card_is_waited_for_not_deadlocked(
+        self,
+        change: str,
+        service: BoardLinkingService,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        db_session: AsyncSession,
+        registered: Repository,
+    ) -> None:
+        registered.project_number = PROJECT
+        registered.project_linked_by = LINKER
+        carded = TrackedItem(
+            repository_id=registered.id,
+            github_object_id=4242,
+            github_object_type=ObjectType.ISSUE,
+            github_object_number=7,
+            github_url="",
+            title="An issue on the old board",
+            project_item_id=999999,
+        )
+        db_session.add(carded)
+        await db_session.commit()
+        item_id = carded.id
+        renamed = f"{payloads.OWNER}/renamed"
+
+        async def change_the_board() -> BoardLink | BoardUnlinked:
+            if change == "link":
+                return await service.assign(
+                    guild_id=1, project_number=77, typed_owner="", acting=LINKER
+                )
+            return await service.unassign(guild_id=1)
+
+        held = db_sessionmaker()
+        try:
+            await held.begin()
+            # What `ItemSyncService._resolve` takes first.
+            assert await TrackedItemStore(held).get_by_id(item_id, lock=True) is not None
+            changing = asyncio.create_task(change_the_board())
+            await blocked_on_a_row(db_sessionmaker, changing)
+            # What `_write` takes second, for a delivery that renamed the repository.
+            repositories = RepositoryStore(held)
+            repository = await repositories.get_by_guild(1)
+            assert repository is not None
+            await asyncio.wait_for(
+                repositories.follow_rename(
+                    repository,
+                    repo_name=renamed,
+                    repo_url=f"https://github.com/{renamed}",
+                    owner_id=payloads.OWNER_ID,
+                ),
+                SETTLES_WITHIN_SECONDS,
+            )
+            await held.commit()
+        finally:
+            await held.close()
+        changed = await asyncio.wait_for(changing, SETTLES_WITHIN_SECONDS)
+
+        assert changed.replaced == PROJECT
+        assert changed.repo_name == renamed
+        item = await db_session.get(TrackedItem, item_id, populate_existing=True)
+        assert item is not None
+        assert item.project_item_id is None
 
 
 class TestAServerWithNoRepository:
