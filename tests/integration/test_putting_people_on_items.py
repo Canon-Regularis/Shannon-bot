@@ -376,9 +376,14 @@ class TestWhatItRefuses:
         )
         await db_session.commit()
 
-        with pytest.raises(WorkflowRefusedError, match="board card"):
+        with pytest.raises(WorkflowRefusedError) as refused:
             await service.assign(thread_id=7777, discord_user_id=ALICE)
 
+        # The card is the subject: a repository is not a card, and a draft card is in none.
+        assert str(refused.value) == (
+            "This thread is a project board card, and a board card has nobody to put on it: "
+            "GitHub keeps assignees and reviewers on pull requests and issues."
+        )
         assert github.people_calls == []
 
     async def test_a_member_who_has_not_linked(

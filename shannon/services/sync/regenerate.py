@@ -56,10 +56,11 @@ class ItemRegeneration:
         kind = self._kinds.get(found.object_type)
         if kind is None:
             # A project board card: nothing on GitHub to read it back from, and the poller
-            # already opens a replacement for any card whose thread has gone.
+            # already opens a replacement for any card whose thread has gone. The card, not the
+            # repository, is the subject: a draft card is in no repository.
             raise NotAnItemThreadError(
-                f"{found.full_name} is a project board card, so there is nothing on GitHub to "
-                "read it back from. The board updates its own threads."
+                "This thread is a project board card, so there is nothing on GitHub to read it "
+                "back from. The board updates its own threads."
             )
 
         snapshot = await kind.fetch(found.owner, found.name, found.number)

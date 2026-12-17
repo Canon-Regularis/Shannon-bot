@@ -195,7 +195,7 @@ class TestWhatItRefuses:
         ("error", "expected"),
         [
             (NotAnItemThreadError("Run this inside the thread of a tracked item."), "tracked item"),
-            (NotAnItemThreadError("acme/widget is a project board card."), "board card"),
+            (NotAnItemThreadError("This thread is a project board card."), "board card"),
             (RepositoryMismatchError("acme/widget is not that repository any more."), "any more"),
             (SyncFailedError("acme/widget#7 could not be redrawn just now."), "could not be"),
         ],

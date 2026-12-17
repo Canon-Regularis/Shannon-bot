@@ -373,8 +373,14 @@ class TestWhatItRefuses:
         # same shape as meeting a kind it has no reader for.
         service = redrawing(db_sessionmaker, threads, issue=answering(opened))
 
-        with pytest.raises(NotAnItemThreadError, match="board card"):
+        with pytest.raises(NotAnItemThreadError) as refused:
             await service.regenerate(thread_id=thread_id)
+
+        # The card is the subject: a repository is not a card, and a draft card is in none.
+        assert str(refused.value) == (
+            "This thread is a project board card, so there is nothing on GitHub to read it back "
+            "from. The board updates its own threads."
+        )
 
     async def test_a_repository_renamed_away_from_under_it(
         self,

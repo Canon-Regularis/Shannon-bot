@@ -142,8 +142,10 @@ class ItemPeople:
         found = await locate(self._sessionmaker, thread_id)
         read = self._reads.get(found.object_type)
         if read is None:
+            # The card, not the repository, is the subject: a draft card is in no repository.
             raise WorkflowRefusedError(
-                f"{found.full_name} is a project board card, so there is nobody to put on it."
+                "This thread is a project board card, and a board card has nobody to put on it: "
+                "GitHub keeps assignees and reviewers on pull requests and issues."
             )
 
         acting = await self._acting_as(found, discord_user_id)
