@@ -45,6 +45,9 @@ class Arrival:
     payload: JsonObject
     tracked_item_id: int
     thread_id: int
+    # The server the thread is in. A refused post is checked against it, because a bot removed
+    # from the server is refused as if it lacked a permission, and only the absence is retried.
+    guild_id: int
     # The number the queue gave this delivery. Every announcement is keyed on it, because the
     # delivery is the thing that repeats.
     arrived: int
@@ -93,7 +96,7 @@ class ClaimedLine:
         note_key: str,
         panel: Panel,
         notify: Notify = None,
-        guild_id: int | None = None,
+        guild_id: int,
     ) -> bool:
         """Claim the line, post it, and give the claim back if the post did not land.
 
@@ -102,8 +105,7 @@ class ClaimedLine:
         `notify` permits a notification rather than producing one, and `_person` still needs an
         account map to build a mention, so a renderer handed none cannot ping anybody.
 
-        `guild_id` is the server the thread is in. Without it a refusal cannot be checked against
-        an absence, so it stays as permanent as Discord made it.
+        `guild_id` is the server the thread is in, so a refusal can be checked against an absence.
 
         True once the line is posted and the thread shut again. False when the claim was already
         taken and nothing was sent, so a caller that logs what it said can stay quiet.
@@ -122,7 +124,7 @@ class ClaimedLine:
             # permanent failure is dropped on its first attempt, and nothing sends these lines
             # again, so telling the two apart keeps an absence its retries.
             await self._hand_back(tracked_item_id, note_key)
-            if guild_id is None or self._threads.is_in(guild_id):
+            if self._threads.is_in(guild_id):
                 raise
             raise DiscordGatewayError(
                 f"this bot is not in server {guild_id} at the moment, so {note_key} could not "

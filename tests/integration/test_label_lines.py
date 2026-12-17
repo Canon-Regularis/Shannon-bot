@@ -19,8 +19,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from shannon.db.models import MirroredNote, Repository, TrackedItem
 from shannon.discord_bot import formatting
-from shannon.discord_bot.errors import DiscordGatewayError
+from shannon.discord_bot.errors import DiscordGatewayError, DiscordPermissionError
 from shannon.discord_bot.formatting import format_label_change
+from shannon.domain.errors import PermanentError
 from shannon.domain.tracking import TrackedEvent
 from shannon.github.webhooks.events import WebhookOutcome
 from shannon.github.webhooks.issues import parse_issue_event
@@ -455,3 +456,44 @@ async def test_a_superseded_delivery_is_still_said_in_a_thread_that_asked(
 
     assert outcome is WebhookOutcome.IGNORED, "the delivery was not superseded"
     assert lines(threads) == ["🏷️ Tag `needs design` added."]
+
+
+async def test_a_superseded_line_refused_while_the_bot_was_out_is_kept_for_its_retry(
+    registered: Repository, db_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """An admin removes the bot and puts it back, and a delivery the item has moved on from comes
+    round again in the window.
+
+    The sync turns it away without asking Discord anything, so the line's own post is the first
+    thing to meet the absence. Discord answers it as a missing permission, which is permanent, and
+    nothing sends a label line again, so it has to be told apart from one or the line is lost.
+    """
+    threads = FakeThreadGateway()
+    handle = build_item_handler(
+        build_item_sync(db_sessionmaker, threads, IssuePolicy()),
+        parse_issue_event,
+        announce=LabelLine(
+            db_sessionmaker,
+            threads,
+            render=format_label_change,
+            shut_again=KeepsThreadsShut(db_sessionmaker, threads),
+        ),
+    )
+    await handle("opened", payloads.issue_event("opened"), 900_001)
+    await asking_for_tag_lines(db_sessionmaker, threads)
+    await handle(
+        "edited", payloads.issue_event("edited", updated_at="2026-08-11T11:00:00Z"), 900_003
+    )
+    payload = labelled("labeled", "needs design")
+    threads.removed_from.add(registered.discord_guild_id)
+    threads.post_error = DiscordPermissionError("Missing Access")
+
+    with pytest.raises(DiscordGatewayError) as refused:
+        await handle("labeled", payload, 900_002)
+    assert not isinstance(refused.value, PermanentError), "a few minutes out lost the line for good"
+
+    threads.removed_from.clear()
+    threads.post_error = None
+    await handle("labeled", payload, 900_002)
+
+    assert lines(threads) == ["🏷️ Tag `needs design` added."], "the claim was never given back"

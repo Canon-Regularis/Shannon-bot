@@ -83,6 +83,7 @@ class LabelLine:
         await self._line.say_once(
             tracked_item_id=arrival.tracked_item_id,
             thread_id=arrival.thread_id,
+            guild_id=arrival.guild_id,
             note_key=f"label:{arrival.arrived}",
             panel=self._render(move),
         )

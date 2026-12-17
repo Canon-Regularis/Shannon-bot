@@ -80,6 +80,9 @@ class SyncResult:
     outcome: SyncOutcome
     tracked_item_id: int | None = None
     thread_id: int | None = None
+    # The server the thread is in, for a line said afterwards to check a refused post against.
+    # Set wherever `thread_id` is.
+    guild_id: int | None = None
     message_id: int | None = None
     created: bool = False
     notified: tuple[str, ...] = ()
@@ -491,6 +494,7 @@ class ItemSyncService:
             outcome=SyncOutcome.SYNCED,
             tracked_item_id=state.tracked_item_id,
             thread_id=handle.thread_id,
+            guild_id=state.guild_id,
             message_id=handle.message_id,
             created=written.created,
             notified=notified,
@@ -773,6 +777,7 @@ class ItemSyncService:
                 outcome=SyncOutcome.STALE,
                 tracked_item_id=item.id,
                 thread_id=item.discord_thread_id,
+                guild_id=repository.discord_guild_id,
                 message_id=item.discord_message_id,
                 # A superseded delivery is still announced - a tag line says what happened, not
                 # what is - so it carries the thread's choice as much as a current one does.
@@ -844,6 +849,7 @@ class ItemSyncService:
                     outcome=SyncOutcome.STALE,
                     tracked_item_id=item.id,
                     thread_id=item.discord_thread_id,
+                    guild_id=placement.repository.discord_guild_id,
                     message_id=item.discord_message_id,
                     tracking=Tracking.of(item.tracking),
                 )
@@ -1166,14 +1172,15 @@ def build_item_handler(
         # line was never posted is exactly that case. An announcer that wants a narrower answer
         # than that asks its own question.
         #
-        # `tracked_item_id` is in the same test to narrow it rather than because it happens: the
-        # two are written together everywhere a thread is recorded, and nothing has one without
-        # the other.
+        # `tracked_item_id` and `guild_id` are in the same test to narrow them rather than because
+        # it happens: the three are written together everywhere a thread is recorded, and nothing
+        # has one without the others.
         if (
             announce is not None
             and arrived is not None
             and result.thread_id is not None
             and result.tracked_item_id is not None
+            and result.guild_id is not None
         ):
             await announce.say(
                 Arrival(
@@ -1182,6 +1189,7 @@ def build_item_handler(
                     payload=payload,
                     tracked_item_id=result.tracked_item_id,
                     thread_id=result.thread_id,
+                    guild_id=result.guild_id,
                     arrived=arrived,
                     shut_refused=result.shut_refused,
                     tracking=result.tracking,

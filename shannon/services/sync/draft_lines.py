@@ -161,6 +161,7 @@ class DraftSwitchLine:
         posted = await self._line.say_once(
             tracked_item_id=arrival.tracked_item_id,
             thread_id=arrival.thread_id,
+            guild_id=arrival.guild_id,
             # Keyed on the delivery, like every other announcer, and on the half as well so the
             # two cannot claim each other's. A pull request pushed back into draft and marked
             # ready again is three deliveries and says three things, which is right: the ask was

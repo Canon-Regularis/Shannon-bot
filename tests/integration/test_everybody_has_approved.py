@@ -509,6 +509,7 @@ class TestAThreadThatTurnedApprovalsOff:
                 payload=payloads.pull_request_event("review_request_removed"),
                 tracked_item_id=1,
                 thread_id=1,
+                guild_id=1,
                 arrived=1,
             )
         )
@@ -534,6 +535,7 @@ class TestTheOtherMomentItBecomesTrue:
             payload=payloads.pull_request_event(action),
             tracked_item_id=1,
             thread_id=1,
+            guild_id=1,
             arrived=1,
         )
 
@@ -603,6 +605,7 @@ class TestTheOtherMomentItBecomesTrue:
             payload=payloads.issue_event("opened"),
             tracked_item_id=1,
             thread_id=1,
+            guild_id=1,
             arrived=1,
         )
 
