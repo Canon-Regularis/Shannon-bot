@@ -28,6 +28,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "hypothesis>=6.165.3",
+    # Holds the layer order in ARCHITECTURE.md, through the contracts under [tool.importlinter].
+    "import-linter>=2.17",
     # Two checkers rather than one. Pyright is the engine behind Pylance, so what an editor shows
     # is what CI enforces; mypy disagrees with it often enough to be worth the second opinion.
     "mypy>=1.18.0",
@@ -122,6 +124,85 @@ select = ["E", "F", "I", "N", "UP", "B", "SIM", "RUF"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S101"]
+
+# The import rule in ARCHITECTURE.md, checked by `lint-imports` in CI (#203). The four guard tests
+# named there still hold what these cannot say: that domain/ imports only the standard library,
+# that httpx is the sign-in flow's alone, and that sync/ never imports the workflow.
+[tool.importlinter]
+root_package = "shannon"
+# So a contract can name a library, not only a module of this project.
+include_external_packages = true
+
+# "Where the code lives" in ARCHITECTURE.md, top down. A layer imports only the layers below it,
+# directly or through another module. `api` and `commands` sit side by side and never import each
+# other. Exhaustive, so a new top-level module has to be given a place here before it passes.
+[[tool.importlinter.contracts]]
+name = "A package only imports the packages below it"
+type = "layers"
+containers = ["shannon"]
+layers = [
+    "main",
+    "container",
+    "runtime",
+    "api | commands",
+    "services",
+    "discord_bot",
+    "github",
+    "db",
+    "domain",
+    "config",
+]
+exhaustive = true
+
+# Layers cannot say this one, because db/ sits below github/. github/ reads what GitHub says, and a
+# service writes it down.
+[[tool.importlinter.contracts]]
+name = "github/ never imports the database"
+type = "forbidden"
+source_modules = ["shannon.github"]
+forbidden_modules = ["shannon.db"]
+
+# The three below are about what a module imports itself, so a chain through a lower layer is
+# fine: a command imports db/, which imports SQLAlchemy, and that is the point of db/.
+[[tool.importlinter.contracts]]
+name = "FastAPI is only used by api/, runtime/ and main.py"
+type = "forbidden"
+source_modules = [
+    "shannon.config",
+    "shannon.domain",
+    "shannon.db",
+    "shannon.github",
+    "shannon.discord_bot",
+    "shannon.services",
+    "shannon.commands",
+    "shannon.container",
+]
+forbidden_modules = ["fastapi", "starlette", "uvicorn"]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "discord.py is only imported by discord_bot/ and commands/"
+type = "forbidden"
+source_modules = [
+    "shannon.config",
+    "shannon.domain",
+    "shannon.db",
+    "shannon.github",
+    "shannon.services",
+    "shannon.api",
+    "shannon.runtime",
+    "shannon.container",
+    "shannon.main",
+]
+forbidden_modules = ["discord"]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "No command imports SQLAlchemy"
+type = "forbidden"
+source_modules = ["shannon.commands"]
+forbidden_modules = ["sqlalchemy"]
+allow_indirect_imports = true
 
 # Two type checkers, both gating. Pyright is the engine behind Pylance, so an error in the editor
 # is an error in CI and there is no second list to keep in your head; mypy is run beside it because
