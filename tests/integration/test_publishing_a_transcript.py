@@ -100,12 +100,13 @@ async def say(
     *what: str,
     minute: int = 0,
     mentions: Mapping[int, str] | None = None,
+    first_id: int = 500,
 ) -> None:
     for offset, content in enumerate(what):
         await log.capture(
             CapturedMessage(
                 thread_id=thread_id,
-                message_id=500 + offset,
+                message_id=first_id + offset,
                 author_id=ALICE,
                 author_display_name="alice",
                 content=content,
@@ -703,6 +704,33 @@ class TestWhenGitHubSaysNo:
         assert "could not be published to GitHub" in said
         db_session.expire_all()
         assert await waiting(db_session) == 0, "the batch was not dropped"
+
+    async def test_the_notice_counts_only_what_was_dropped(
+        self,
+        log: ConversationLog,
+        flusher: TranscriptFlusher,
+        logging_thread: int,
+        github: FakeGitHubClient,
+        threads: FakeThreadGateway,
+        db_session: AsyncSession,
+        clock: list[datetime],
+    ) -> None:
+        """What is said while the retries go on waits behind the claim and is published later,
+        so counting it as dropped tells people words were lost that were not."""
+        await say(log, logging_thread, "one", "two")
+        github.write_error = GitHubRateLimitError("spent", retry_after=60)
+        clock[0] = AT + QUIET
+        await flusher.flush_once()
+        await say(log, logging_thread, "three", "four", "five", minute=1, first_id=600)
+
+        for _ in range(MOST_ATTEMPTS - 1):
+            clock[0] = clock[0] + FLUSH_RETRY_AFTER
+            await flusher.flush_once()
+
+        said = [what for where, what in threads.posts if where == logging_thread][-1]
+        assert "The 2 messages waiting to go out have been dropped" in said
+        db_session.expire_all()
+        assert await waiting(db_session) == 3, "what was said after the claim was dropped too"
 
     async def test_logging_carries_on_after_a_batch_is_given_up_on(
         self, log: ConversationLog, logging_thread: int

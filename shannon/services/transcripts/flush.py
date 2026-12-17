@@ -231,7 +231,7 @@ class TranscriptFlusher:
         try:
             await self._publisher.publish(found, lines, thread_id=batch.discord_thread_id)
         except ShannonError as error:
-            await self._failed(batch, claim, error)
+            await self._failed(batch, claim, error, dropped=len(lines))
             return
         await self._done(batch, claim, read)
 
@@ -299,10 +299,15 @@ class TranscriptFlusher:
             await LoggedMessageStore(session).delete_through(batch.conversation_id, claim.through)
             await ConversationStore(session).release(batch.conversation_id, flush_id=claim.flush_id)
 
-    async def _failed(self, batch: PendingBatch, claim: _Claim, error: ShannonError) -> None:
+    async def _failed(
+        self, batch: PendingBatch, claim: _Claim, error: ShannonError, *, dropped: int
+    ) -> None:
         """Count the failure, and give up on the batch once there have been enough of them.
 
         The claim is kept, so the retry waits out `FLUSH_RETRY_AFTER` rather than the next tick.
+
+        `dropped` is the number of lines this pass read, not `batch.count`. That counts everything
+        waiting, and what was said after the claim was taken is kept for the next batch.
         """
         async with self._sessionmaker() as session, session.begin():
             failures = await ConversationStore(session).note_failure(
@@ -332,7 +337,7 @@ class TranscriptFlusher:
         # The people whose words were captured are the only ones who will see that they were
         # not published.
         await self._drop(batch, claim)
-        with_reason = GAVE_UP.format(reason=error.message, count=batch.count)
+        with_reason = GAVE_UP.format(reason=error.message, count=dropped)
         try:
             await self._threads.post(
                 thread_id=batch.discord_thread_id, panel=Panel.of_text(with_reason)
