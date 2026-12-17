@@ -99,11 +99,11 @@ class PeopleOutcome:
     added: bool
     # Whether anything was written. False when the item already read this way, which is not a
     # failure and is reported as an ordinary success that changed nothing (#147).
-    changed: bool = True
+    changed: bool
     # Whether GitHub has ever vouched that this Discord member holds this account. Carried out to
     # the reply rather than logged, because the person who needs to know is the one reading it:
     # an unproved link is one somebody typed, and this is the only place anybody finds out.
-    proved: bool = True
+    proved: bool
 
 
 class ItemPeople:
