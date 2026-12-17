@@ -22,6 +22,7 @@ from shannon.db.models import Repository
 from shannon.db.stores.identities import ProvedAccount
 from shannon.github import people
 from shannon.github.errors import GitHubUnavailableError
+from shannon.github.people import Standing
 from shannon.services.access import GitHubAccess
 from tests.support.round_trip import without_discord
 
@@ -29,6 +30,7 @@ pytestmark = pytest.mark.integration
 
 LOGIN = "monalisa"
 WHO = 424242
+PROVED_ID = 7
 
 
 class FakeProof:
@@ -53,23 +55,31 @@ class FakeProof:
             return None
         return ProvedAccount(
             login=self.login,
-            github_user_id=7,
+            github_user_id=PROVED_ID,
             verified_at=datetime.now(UTC),
             through_discord=self.through_discord,
         )
 
 
 class FakePermissions:
-    def __init__(self, permission: str = people.WRITE, error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        permission: str = people.WRITE,
+        error: Exception | None = None,
+        *,
+        account_id: int | None = PROVED_ID,
+    ) -> None:
         self.permission = permission
         self.error = error
+        # Whose answer it is. The proved account's own unless a test says the login has moved on.
+        self.account_id = account_id
         self.asked: list[tuple[str, str, str]] = []
 
-    async def permission_for(self, owner: str, name: str, login: str) -> str:
+    async def collaborator_standing(self, owner: str, name: str, login: str) -> Standing:
         self.asked.append((owner, name, login))
         if self.error is not None:
             raise self.error
-        return self.permission
+        return Standing(self.permission, self.account_id)
 
 
 def access(
@@ -233,6 +243,49 @@ class TestTheOneWayItSaysNo:
         await refusal(access(db_sessionmaker, permissions=permissions))
 
         assert permissions.asked == [("Canon-Regularis", "Shannon-bot", LOGIN)]
+
+
+class TestALoginNowHeldByAnotherAccount:
+    """Issue #273, identity#3. GitHub is asked by login, and a renamed account's old login goes to
+    whoever claims it next. Their standing is not the caller's, so it must not let them in."""
+
+    async def test_a_stranger_with_write_on_the_old_login_does_not_let_them_in(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], registered: Repository
+    ) -> None:
+        service = access(
+            db_sessionmaker, permissions=FakePermissions(people.WRITE, account_id=PROVED_ID + 1)
+        )
+
+        said = await refusal(service)
+
+        assert said == (
+            f"The name {LOGIN} now belongs to a different account from the one you proved, so "
+            "this bot will not change anything on Canon-Regularis/Shannon-bot for you. Run /link "
+            "again."
+        )
+
+    async def test_it_is_refused_even_when_the_stranger_cannot_write(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], registered: Repository
+    ) -> None:
+        """The sentence about read access would describe the stranger, not the caller."""
+        service = access(
+            db_sessionmaker,
+            permissions=FakePermissions(people.READ_ONLY, account_id=PROVED_ID + 1),
+        )
+
+        said = await refusal(service)
+
+        assert said is not None
+        assert "different account" in said
+
+    async def test_an_answer_that_names_no_account_is_judged_on_its_permission(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], registered: Repository
+    ) -> None:
+        """GitHub names nobody on a 404, and that is no access, not somebody else. A 200 that
+        leaves the account out is judged as before, because this gate fails open."""
+        service = access(db_sessionmaker, permissions=FakePermissions(account_id=None))
+
+        assert await refusal(service) is None
 
 
 class TestTheLadder:

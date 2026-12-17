@@ -526,8 +526,9 @@ class HttpGitHubClient:
         `write` and `triage` onto `read`, so these four are the whole ladder. A 404 means not a
         collaborator rather than an error.
 
-        The permission half of `collaborator_standing`, for the callers that only ever restrict
-        and so have no use for the account it names.
+        The permission half of `collaborator_standing`, for the callers that have no use for the
+        account it names: they ask about a login GitHub vouched for moments ago, or only explain
+        a refusal. A stored login is different, since GitHub may have handed it to somebody else.
         """
         return (await self.collaborator_standing(owner, name, login)).permission
 

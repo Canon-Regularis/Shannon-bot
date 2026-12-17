@@ -100,15 +100,15 @@ class FakeGitHubClient:
             for key, snapshot in store.items()
         }
         self.label_calls: list[tuple[str, tuple[str, int], str]] = []
-        # What each login may do, read by `permission_for` (registration, the access gate,
-        # `/unregister`, putting people on items) and by assignability. Anything not named
-        # here is an admin.
+        # What each login may do, read by `permission_for` (registration, `/unregister`, putting
+        # people on items) and by assignability. Anything not named here is an admin.
         self.permissions: dict[str, str] = {}
         self.permission_calls: list[tuple[str, str]] = []
-        # What each login may do and which account GitHub says it is, for a grant. Kept apart from
-        # `permissions` on purpose, because the defaults point opposite ways: anything not named
-        # here has no access and no account. Issue #94. A grant must never be the default, and a
-        # test that forgot to stock this is then refused rather than let in by accident.
+        # What each login may do and which account GitHub says it is, for a grant and for the
+        # access gate. Kept apart from `permissions` on purpose, because the defaults point
+        # opposite ways: anything not named here has no access and no account. Issue #94. A grant
+        # must never be the default, and a test that forgot to stock this is then refused rather
+        # than let in by accident.
         self.standings: dict[str, Standing] = {}
         self.standing_calls: list[tuple[str, str]] = []
         self.standing_error: Exception | None = None

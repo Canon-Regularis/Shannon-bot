@@ -30,20 +30,24 @@ from shannon.db.stores.identities import ProvedAccount
 from shannon.db.stores.repositories import RepositoryStore
 from shannon.github import people
 from shannon.github.errors import GitHubError
+from shannon.github.people import Standing
 
 logger = logging.getLogger(__name__)
 
 
 class ReadsPermissions(Protocol):
-    """What one GitHub account may do to one repository.
+    """What one GitHub account may do to one repository, and which account GitHub answered about.
 
     The only question asked of GitHub here, so the service that can refuse a command holds no
-    handle that can also write a label. Declared again rather than imported from the
-    unregistration service, which asks the identical question: a consumer's Protocol says what
-    THIS caller needs, and sharing one would tie two services together through a third.
+    handle that can also write a label. Declared again rather than imported from the grant
+    service, which asks the identical question: a consumer's Protocol says what THIS caller
+    needs, and sharing one would tie two services together through a third.
+
+    The account is needed although this only refuses. A login GitHub freed after a rename can be
+    taken by somebody with more access than the caller, and their answer would let the caller in.
     """
 
-    async def permission_for(self, owner: str, name: str, login: str) -> str: ...
+    async def collaborator_standing(self, owner: str, name: str, login: str) -> Standing: ...
 
 
 class ProvesAccounts(Protocol):
@@ -138,7 +142,7 @@ class GitHubAccess:
 
         owner, _, name = stored.repo_name.partition("/")
         try:
-            permission = await self._github.permission_for(owner, name, proved.login)
+            standing = await self._github.collaborator_standing(owner, name, proved.login)
         except GitHubError as unreachable:
             # Fail open. An outage at GitHub must not turn every gated command in every server
             # into a refusal - the same reasoning `ItemPeople` already applies to the proof
@@ -152,9 +156,18 @@ class GitHubAccess:
             )
             return None
 
-        if people.at_least(permission, at_least):
+        if standing.account_id is not None and standing.account_id != proved.github_user_id:
+            # Somebody else holds the proved login now, so their standing says nothing about the
+            # caller. No account at all is left to the permission: a 404 names nobody and is no
+            # access, and a 200 that leaves it out is judged as before, since this gate fails open.
+            return (
+                f"The name {proved.login} now belongs to a different account from the one you "
+                f"proved, so this bot will not change anything on {stored.repo_name} for you. "
+                "Run /link again."
+            )
+        if people.at_least(standing.permission, at_least):
             return None
-        return _refusal(proved, stored.repo_name, permission)
+        return _refusal(proved, stored.repo_name, standing.permission)
 
 
 def _refusal(proved: ProvedAccount, full_name: str, permission: str) -> str:
@@ -162,8 +175,9 @@ def _refusal(proved: ProvedAccount, full_name: str, permission: str) -> str:
 
     Both sentences name the account. Somebody may be signed in as one they forgot they proved,
     or one they have since renamed on GitHub - which reads to this bot as an account that is not
-    a collaborator, because a login is asked about by name. Naming it is what makes the answer
-    something they can act on rather than something they have to guess at.
+    a collaborator while nobody holds the old login, because a login is asked about by name.
+    Once somebody does, `refusal_for` says so before this is reached. Naming the account is what
+    makes the answer something they can act on rather than something they have to guess at.
     """
     if permission == people.NO_ACCESS:
         return (
