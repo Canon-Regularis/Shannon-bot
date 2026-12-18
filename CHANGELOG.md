@@ -9255,3 +9255,16 @@ feature end to end rather than assuming a predecessor the file never recorded.
   repository nobody registered, a channel nobody mapped, a stale delivery, a thread rebuilt from an
   old delivery, and the two about a review asked for again. The three tests the issue named pass
   unchanged.
+
+## The commands are handed their parts in three groups
+
+- **`_commands` in `container.py` takes 5 parameters, down from 19** (#209). It builds every slash
+  command, and it was handed each collaborator as its own argument, two of them of the same type
+  (the two sync services). They are now three groups, built in `build_container`'s call to it:
+  what the commands are built from (the database, GitHub, the tier gate and the GitHub access
+  check), what acts on items and their threads, and who is who (installations, linked accounts and
+  boards). The conversation log and whether capture is on stay plain arguments.
+- **A test holds the limit.** No function in `container.py`, methods and nested functions
+  included, may take more than 8 parameters. Every other function there already took 6 or fewer.
+- **Nothing else moved.** `build_container`, the `Container` it returns and every command it
+  installs are as they were, and each command is handed the same object as before.
