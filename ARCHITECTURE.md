@@ -543,7 +543,7 @@ Issues #205 to #226 carry the `awaiting re-write` label. The label means: ignore
 were written with an LLM and nobody has agreed them yet. They are listed so you know what may come
 later. Do not start one until it has been rewritten and agreed.
 
-- **Architecture and typing:** split large modules (#210); shorten `_commands`' signature (#209).
+- **Architecture and typing:** split large modules (#210).
 - **Running it:** off-site backups (#211) and restore checks (#212); recovery targets and a runbook
   (#213); a leader for board polling (#214); more than one worker (#215).
 - **Seeing what it does:** structured logs with a correlation id (#216); metrics (#217, #218);
