@@ -636,7 +636,7 @@ class TestUnbinding:
         held = db_sessionmaker()
         try:
             await held.begin()
-            # What `ItemSyncService._resolve` takes first.
+            # What `ItemRecorder._resolve` takes first.
             assert await TrackedItemStore(held).get_by_id(item_id, lock=True) is not None
             unbinding = asyncio.create_task(
                 service.unregister(guild_id=GUILD, full_name=repo_name, login="octocat")

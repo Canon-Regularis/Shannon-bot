@@ -1042,7 +1042,7 @@ class TestABoardChangeRacingASync:
         held = db_sessionmaker()
         try:
             await held.begin()
-            # What `ItemSyncService._resolve` takes first.
+            # What `ItemRecorder._resolve` takes first.
             assert await TrackedItemStore(held).get_by_id(item_id, lock=True) is not None
             changing = asyncio.create_task(change_the_board())
             await blocked_on_a_row(db_sessionmaker, changing)

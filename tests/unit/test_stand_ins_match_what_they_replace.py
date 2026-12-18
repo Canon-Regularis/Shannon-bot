@@ -151,6 +151,7 @@ from shannon.services.sync.items import (
     ItemSyncService,
     Notifier,
     OpensAndShutsThreads,
+    RecordsItems,
     SyncsItems,
     ThreadBinding,
 )
@@ -167,6 +168,7 @@ from shannon.services.sync.policies import (
     SyncPolicy,
     TicketPolicy,
 )
+from shannon.services.sync.recording import ItemRecorder
 from shannon.services.sync.refresh import RepositoryRefresh
 from shannon.services.sync.regenerate import ItemRegeneration
 from shannon.services.sync.relocation import MovesThreadsBetweenChannels, ThreadRelocation
@@ -298,6 +300,7 @@ IMPLEMENTATIONS: list[tuple[type[Any], type[Any]]] = [
     (Notifier, ActorNotifier),
     (ThreadBinding, ItemThreads),
     (SyncsItems, ItemSyncService),
+    (RecordsItems, ItemRecorder),
     (EventIntake, EventRouter),
     (Gateway, ShannonBot),
     (ProcessParts, Container),
