@@ -9206,3 +9206,31 @@ feature end to end rather than assuming a predecessor the file never recorded.
   while pyright infers the type and does not. Both checkers find the rest of each file clean.
 - **A new test holds the rule:** every file exempt from mypy is exempt from pyright too, and every
   listed file exists. No file was added to or taken off either list.
+
+## The commands hand their helpers an invocation, not a discord.py interaction
+
+- **Below a command's callback, nothing names discord.py** (#207). Discord calls a command's
+  callback with a `discord.Interaction`. The callback now wraps it once in a `DiscordInvocation`,
+  and the guards, the replies and every helper take an `Invocation`: who ran the command, where,
+  and the way to answer. A helper that read a member, a role or a set of permissions takes a small
+  protocol or plain values instead. A test holds every function in `commands/` to this.
+- **Why a wrapper.** A protocol the real interaction satisfies by itself was tried before and
+  pyright refuses it: the interaction's `response` is a discord.py descriptor, and pyright compares
+  the descriptor, not what reading it returns. The wrapper reads it and hands on what it read,
+  which both checkers accept.
+- **Capture reads a message the same way.** It takes `Said`, which names only what it reads off a
+  `discord.Message`. The tests' stand-in message is no longer cast to a real one.
+- **Every test is type-checked.** The command tests and the tests of the replies were the last 14
+  files on the two checkers' exemption lists. They pass both checkers now, so both lists are gone,
+  which finishes #205. A test fails if either checker gains a list again, or if a file switches a
+  checker off for itself. No test, assertion or parametrised case was dropped or loosened.
+- **Tests run a command one way.** `press` in `tests/support/commands.py` calls a command's
+  callback as discord.py does. It replaces the casts and inline suppressions each test file had
+  for this. `typed_into` does the same for an autocomplete and `backstop` for the bot's error
+  handler, which removes the last inline suppression on a stand-in interaction.
+- **The stand-ins are checked against what they replace.** `FakeInteraction`, `FakeMessage` and
+  the fakes for the response, the followup and the message a followup sends are rows in the
+  conformance table, beside discord.py's own classes.
+- **What users see is unchanged.** Every reply, refusal and log line reads as before. One thing
+  moved: `in_the_channel` reports Discord refusing the public `/link` note as a
+  `DiscordGatewayError`, so `/link` catches that rather than discord.py's own error.
