@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Protocol
 
@@ -12,11 +12,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from shannon.db.models import Repository, TrackedItem
 from shannon.db.stores.assignments import ItemAssignmentStore
 from shannon.db.stores.channel_mappings import ChannelMappingStore
-from shannon.db.stores.muted_members import MutedMemberStore
 from shannon.db.stores.repositories import RepositoryStore
 from shannon.db.stores.thread_pointers import ThreadPointerStore
 from shannon.db.stores.tracked_items import TrackedItemStore
-from shannon.db.stores.user_links import UserLinkStore
 from shannon.discord_bot.errors import DiscordGatewayError, ThreadNotFoundError
 from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.threads import (
@@ -33,6 +31,7 @@ from shannon.domain.models import Actor, Fetcher, TrackedSnapshot
 from shannon.domain.tracking import TrackedEvent, Tracking
 from shannon.github.webhooks.events import EventHandler, WebhookOutcome
 from shannon.services.sync.announcements import AnnouncesInThread, Arrival
+from shannon.services.sync.notifications import who_rings
 from shannon.services.sync.one_at_a_time import ItemLock
 from shannon.services.sync.policies import SyncPolicy
 from shannon.services.sync.staleness import is_superseded
@@ -41,14 +40,6 @@ from shannon.services.sync.threads import ItemThreads, ThreadTarget, ThreadWrite
 logger = logging.getLogger(__name__)
 
 SnapshotParser = Callable[[str, JsonObject], TrackedSnapshot | None]
-
-# How long after an item was opened the names its description writes may still ring, issue #259.
-# A name in a description is something said once, when it was written, and the block that opens a
-# thread is the one message that can ring for it. That block is not only posted for a new item:
-# any delivery for an item with no row yet opens one, so the first edit to an issue from before
-# `/register` would otherwise wake everybody it named a year ago. A day covers a delivery that
-# arrives late or out of order, and nothing older is news.
-DESCRIBED_RINGS_FOR = timedelta(hours=24)
 
 
 class SyncOutcome(StrEnum):
@@ -288,7 +279,7 @@ class ItemSyncService:
         self._archives = archives
         # Issue #259. What an item's age is measured against, to decide whether the names its
         # description writes are still news. Injected so a test can stand either side of
-        # `DESCRIBED_RINGS_FOR` without waiting a day.
+        # `DESCRIBED_RINGS_FOR` in `notifications` without waiting a day.
         self._now = now
 
     async def sync(
@@ -972,43 +963,18 @@ class ItemSyncService:
                 item.last_delivery_id = arrived
             named = self._policy.names_written(snapshot)
 
-        # People only. A team slug and a GitHub login are separate namespaces on GitHub's side,
-        # so somebody may genuinely hold the user account `security` while a team of that name
-        # also exists, and proving one says nothing about the other. Before issue #144 a member
-        # could simply claim the name; now they can hold it, and the account map still cannot
-        # tell a person from a team.
-        #
-        # Belt and braces, and worth saying which is which. The renderer is what actually keeps a
-        # claimed slug out of a thread: it names teams plainly and never looks one up here. This
-        # keeps the slug out of the map in the first place, so that a later reader of it cannot
-        # reopen the hole by looking up something by name without knowing which namespace it came
-        # from. Deleting it changes nothing today, which is exactly why it needs saying.
-        #
-        # The description's names go in first and the people on the item over them, and the order
-        # is load-bearing. A name read out of a body carries no GitHub id, so it can only be
-        # resolved on the link's word; a role carries the id from the payload, which is what
-        # catches a login that changed hands (issue #135). `resolve_many` lowercases the keys and
-        # the last one wins, and a role's login keeps GitHub's case where the body's is lowered,
-        # so both can be here at once. Put the other way round, an author writing their own name
-        # would trade the one verified id for none, and a stranger holding their old login would
-        # be rung.
-        on_the_item = {
-            actor.login: actor.github_user_id
-            for role, actors in roles.items()
-            if role is not ActorRole.REVIEWER_TEAM
-            for actor in actors
-        }
-        people: dict[str, int | None] = dict.fromkeys(named, None)
-        people.update(on_the_item)
-        # Off wholesale for a path built without them. Opening a thread posts the block as a real
-        # message, which notifies everybody it mentions, so a path that opens threads for a whole
-        # backlog needs this or `notifies` off: either keeps a run over twenty-five items from
-        # ringing everybody on all of them about nothing that happened.
-        mentions: Mapping[str, int] = {}
-        if self._mentions:
-            mentions = await UserLinkStore(session).resolve_many(
-                guild_id=placement.repository.discord_guild_id, people=people
-            )
+        rings = await who_rings(
+            session,
+            guild_id=placement.repository.discord_guild_id,
+            roles=roles,
+            named=named,
+            mentions_on=self._mentions,
+            notifies_on=self._notifies,
+            opens_a_thread=item.discord_thread_id is None,
+            created_at=snapshot.created_at,
+            now=self._now,
+        )
+        mentions = rings.mentions
 
         # What the thread is told, and what its lock is set from. The same snapshot everywhere
         # else, and on the superseded branch above the row instead, for the fields the row holds.
@@ -1032,41 +998,6 @@ class ItemSyncService:
             if superseded
             else snapshot
         )
-        # Who, of the people this block is about to name, has not asked to be left alone. Sent
-        # with the write rather than folded into the rendering, because the two answer different
-        # questions: the block still shows a muted person as a mention, so the thread records who
-        # is on the item, and Discord is told separately not to ring them.
-        #
-        # Always a tuple and never None. An empty allow-list tells Discord to notify nobody,
-        # where None would leave the client's own rule in force.
-        #
-        # It comes back empty two ways. A path built without mentions resolves nobody, so there
-        # is nothing to ask about, which makes it silent twice over off one switch rather than by
-        # the rendering alone. And a path built without `notifies` does not ask at all, which is
-        # how a block can name people as live mentions and still ring none of them.
-        #
-        # Issue #259. The people the description names may be rung only by the write that opens
-        # the thread, and only while the item is new; the people on the item whatever its age,
-        # as they always were. A name in a description is something said once, when it was
-        # written, and the block is not only posted for a new item: the first delivery for any
-        # item with no row opens a thread, so a year-old issue first seen today would wake
-        # everybody it named back then. Shown as a mention either way, which is the thread
-        # saying who was named, and costs nobody a ring.
-        #
-        # A thread that is already there has had its opening block, the one write that may ring
-        # for them. The write to it is an edit, which rings nobody whatever it is allowed, except
-        # where somebody deleted the message and `_edit_or_post` posts a new one with this same
-        # list. The people on the item are rung again there, as before #259; the description's
-        # names have no ledger to stop a second ring, so they are kept off it.
-        rung: Iterable[int] = mentions.values()
-        if item.discord_thread_id is not None or not _still_news(snapshot.created_at, self._now()):
-            rung = [mentions[login.lower()] for login in on_the_item if login.lower() in mentions]
-        notify: tuple[int, ...] = ()
-        if self._notifies:
-            notify = await MutedMemberStore(session).may_be_pinged(
-                guild_id=placement.repository.discord_guild_id, ids=rung
-            )
-
         metadata = self._policy.render(
             shown, status=item.status, priority=item.priority, mentions=mentions
         )
@@ -1096,7 +1027,7 @@ class ItemSyncService:
             thread_locked=item.discord_thread_locked,
             thread_channel_id=item.discord_channel_id,
             labels=tuple(shown.label_names),
-            notify=notify,
+            notify=rings.notify,
             tracking=Tracking.of(item.tracking),
         )
 
@@ -1186,7 +1117,8 @@ def build_item_sync(
     #185: everything else that writes is activity, and should leave the thread awake.
 
     `now` is the clock an item's age is read against, issue #259, and only a test passes one: it
-    holds the clock still so an item stands exactly either side of `DESCRIBED_RINGS_FOR`.
+    holds the clock still so an item stands exactly either side of `DESCRIBED_RINGS_FOR`, in
+    `notifications`.
     """
     return ItemSyncService(
         sessionmaker,
@@ -1265,16 +1197,6 @@ def build_item_handler(
         return WebhookOutcome.PROCESSED if result.synced else WebhookOutcome.IGNORED
 
     return handle
-
-
-def _still_news(created_at: datetime | None, now: datetime) -> bool:
-    """Whether an item opened at `created_at` is new enough for its description to ring, #259.
-
-    No date is no: a payload that does not say when the item was opened gives no reason to believe
-    the names in it were written today. A date ahead of `now` is a clock out by a little, and
-    reads as new, which it is.
-    """
-    return created_at is not None and now - created_at <= DESCRIBED_RINGS_FOR
 
 
 @dataclass(slots=True)
