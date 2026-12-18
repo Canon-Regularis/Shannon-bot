@@ -146,9 +146,12 @@ If you do not have write access to the repository, work from a fork:
   ARCHITECTURE.md names the exceptions.
 - **Comments and docstrings say why**, in whole sentences, and name the issue they come from
   (`#147`). The code itself says what it does.
-- **Types are strict.** mypy and pyright both run in strict mode, both for Python 3.12. Each one
-  has a list in `pyproject.toml` of files that are not clean yet. A file leaves the list when it is
-  fixed and never goes back on it. A new file is never added to it.
+- **Types are strict.** mypy and pyright both run in strict mode, both for Python 3.12. Neither
+  skips any file. A file that fails is fixed, not listed, and a test fails if either checker gains
+  a list of files to skip.
+- **Commands name discord.py only where discord.py calls them.** A command's callback wraps its
+  interaction in a `DiscordInvocation` and hands that down. Guards, replies and helpers take an
+  `Invocation`, a small protocol, or plain values. A test checks it.
 - **Ruff** formats and lints, at a line length of 100. `uv run ruff format .` fixes the layout.
 
 ### Tests
@@ -166,6 +169,8 @@ If you do not have write access to the repository, work from a fork:
 - **Stand-ins, not mocks.** A stand-in is a small working fake. The ones in `tests/fakes/` replace
   Discord, GitHub and the rest. The helpers are in `tests/support/`.
   - To wait for something, use `tests/support/waiting.until`. Do not sleep.
+  - To run a command, use `tests/support/commands.press` with a `FakeInteraction`. Use
+    `typed_into` for an autocomplete and `backstop` for the bot's error handler.
   - To control time, inject a clock. Do not wait for a real one.
 - **Hypothesis** is used where the point is to cover a large space of inputs:
   `tests/unit/test_properties.py`, and the layout and text-safety tests.
