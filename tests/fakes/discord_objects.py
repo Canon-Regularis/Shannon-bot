@@ -7,7 +7,7 @@ from typing import Any, cast
 from unittest.mock import MagicMock
 
 import discord
-from discord import Message, MessageType, app_commands, ui
+from discord import MessageType, app_commands, ui
 
 from shannon.discord_bot.responses import OWED, REFUSED, SUCCEEDED
 from tests.support.views import words
@@ -195,7 +195,7 @@ class FakeGuild:
 
 @dataclass
 class FakeMessage:
-    """Enough of discord.Message for the capture rules to run without a gateway.
+    """Enough of discord.Message for the capture rules to run without a gateway: a `Said`.
 
     `content` rather than `clean_content` since issue #121. Capture does discord.py's own
     substitution itself now, because `clean_content` turns `<@123>` into a display name and throws
@@ -216,25 +216,14 @@ class FakeMessage:
     created_at: datetime = datetime(2026, 9, 18, 14, 2, tzinfo=UTC)
 
 
-def a_message(**changes: Any) -> Message:
-    """A `FakeMessage` handed over as the `discord.Message` the capture rules are typed against.
+def a_message(**changes: Any) -> FakeMessage:
+    """A `FakeMessage`, with any field replaced by keyword.
 
-    One cast, here, rather than one at every call site. A real `Message` cannot be built without a
-    live connection state, so the stand-in is structural and this is where that is admitted.
-
-    Nothing checks that the shape below still matches, which is worth saying rather than leaving
-    somebody to assume otherwise. `test_stand_ins_match_what_they_replace` compares a fake
-    against a Protocol by reading `__protocol_attrs__` off it, and `discord.Message` is a
-    concrete class with no such attribute. Nor would this pass it: the fields below are only the
-    ones `capture` reads, and being narrower than the real thing is the very failure that table
-    exists to catch. There is no narrow Protocol to put on the other side either, because
-    `on_message` overrides discord.py's own signature and `capture` is deliberately the one
-    module in the project that touches `discord.Message` at all.
-
-    So a field discord.py renames shows up as `test_capture` or `test_client` failing, and not
-    as a conformance failure naming the field.
+    No cast: capture and `on_message` take `Said`, which names only what they read, and this
+    satisfies it as it is (#207). `test_stand_ins_match_what_they_replace` holds both this and
+    `discord.Message` to `Said`, so a field discord.py renames fails there, naming the field.
     """
-    return cast(Message, FakeMessage(**changes))  # pyright: ignore[reportArgumentType]
+    return FakeMessage(**changes)
 
 
 class FakeInteraction:
