@@ -10,9 +10,11 @@ from __future__ import annotations
 import pytest
 
 from shannon.commands.unregister import build_unregister_command
+from shannon.discord_bot.slash import SlashCommand
 from shannon.domain.errors import NotProvenError, NotRegisteredError, RepositoryMismatchError
 from shannon.services.unregistration import UnregisterOutcome
 from tests.fakes.discord_objects import FakeInteraction
+from tests.support.commands import press
 from tests.unit.commands.conftest import (
     FakeVerification,
     administrator,
@@ -45,7 +47,7 @@ def run_it(
     service: FakeUnregistration | None = None,
     admin: bool = True,
     repository: str = REPO,
-):
+) -> tuple[SlashCommand, FakeInteraction, FakeVerification, FakeUnregistration, str]:
     verification = verification or FakeVerification()
     service = service or FakeUnregistration()
     command = build_unregister_command(service, verification, default_gate())
@@ -61,7 +63,7 @@ class TestWhoMayEvenAsk:
         command, interaction, _, service, repo = run_it()
         interaction.guild_id = None
 
-        await command.callback(interaction, repo)
+        await press(command, interaction, repo)
 
         assert interaction.said == "Run this inside a server channel."
         assert service.calls == []
@@ -69,7 +71,7 @@ class TestWhoMayEvenAsk:
     async def test_somebody_with_no_role_is_refused(self) -> None:
         command, interaction, _, service, repo = run_it(admin=False)
 
-        await command.callback(interaction, repo)
+        await press(command, interaction, repo)
 
         assert "You need one of these roles" in interaction.reply
         assert service.calls == []
@@ -83,7 +85,7 @@ class TestWhoMayEvenAsk:
             verification=FakeVerification(can_prove_identity=False)
         )
 
-        await command.callback(interaction, repo)
+        await press(command, interaction, repo)
 
         assert "cannot verify who you are on GitHub" in interaction.reply
         assert "SHANNON_DISCORD_CLIENT_ID" in interaction.reply
@@ -98,7 +100,7 @@ class TestWhoMayEvenAsk:
             verification=FakeVerification(can_prove_identity=False)
         )
 
-        await command.callback(interaction, repo)
+        await press(command, interaction, repo)
 
         assert interaction.said == (
             "This bot cannot verify who you are on GitHub, so it will not unregister anything. "
@@ -112,7 +114,7 @@ class TestTheFirstRun:
         verification = FakeVerification(proved=None)
         command, interaction, _, _, repo = run_it(verification=verification)
 
-        await command.callback(interaction, repo)
+        await press(command, interaction, repo)
 
         assert "https://shannon.example.com/oauth/start?state=abc" in interaction.reply
         assert "Discord checks that it is you" in interaction.reply
@@ -121,7 +123,7 @@ class TestTheFirstRun:
     async def test_nothing_is_unregistered_on_that_run(self) -> None:
         command, interaction, _, service, repo = run_it(verification=FakeVerification(proved=None))
 
-        await command.callback(interaction, repo)
+        await press(command, interaction, repo)
 
         assert service.calls == []
 
@@ -131,7 +133,7 @@ class TestTheSecondRun:
         service = FakeUnregistration()
         command, interaction, _, _, repo = run_it(service=service)
 
-        await command.callback(interaction, repo)
+        await press(command, interaction, repo)
 
         assert service.calls == [(1, REPO, "octocat")]
         assert "no longer mirrored" in interaction.reply
@@ -144,7 +146,7 @@ class TestTheSecondRun:
             verification=FakeVerification(proved="somebody-else"), service=service
         )
 
-        await command.callback(interaction, repo)
+        await press(command, interaction, repo)
 
         assert service.calls[0][2] == "somebody-else"
 
@@ -152,7 +154,7 @@ class TestTheSecondRun:
         service = FakeUnregistration(outcome=UnregisterOutcome(full_name=REPO, threads_orphaned=12))
         command, interaction, _, _, repo = run_it(service=service)
 
-        await command.callback(interaction, repo)
+        await press(command, interaction, repo)
 
         assert "12 threads" in interaction.reply
         assert "opens new ones" in interaction.reply
@@ -161,14 +163,14 @@ class TestTheSecondRun:
         service = FakeUnregistration(outcome=UnregisterOutcome(full_name=REPO, threads_orphaned=1))
         command, interaction, _, _, repo = run_it(service=service)
 
-        await command.callback(interaction, repo)
+        await press(command, interaction, repo)
 
         assert "1 thread " in interaction.reply
 
     async def test_nothing_open_says_nothing_about_threads(self) -> None:
         command, interaction, _, _, repo = run_it()
 
-        await command.callback(interaction, repo)
+        await press(command, interaction, repo)
 
         assert "thread" not in interaction.reply
 
@@ -179,7 +181,7 @@ class TestWhatItRefuses:
             service=FakeUnregistration(error=NotRegisteredError("This server has no repository."))
         )
 
-        await command.callback(interaction, repo)
+        await press(command, interaction, repo)
 
         assert interaction.said == "This server has no repository."
 
@@ -193,7 +195,7 @@ class TestWhatItRefuses:
             repository="acme/something-else",
         )
 
-        await command.callback(interaction, "acme/something-else")
+        await press(command, interaction, "acme/something-else")
 
         assert "registered to acme/widget" in interaction.reply
 
@@ -206,6 +208,6 @@ class TestWhatItRefuses:
             )
         )
 
-        await command.callback(interaction, repo)
+        await press(command, interaction, repo)
 
         assert "does not have admin" in interaction.reply

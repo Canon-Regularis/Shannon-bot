@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 
-from shannon.commands.sync_link import build_issue_command, build_pr_command
+from shannon.commands.sync_link import SyncsByLink, build_issue_command, build_pr_command
 from shannon.discord_bot.errors import DiscordGatewayError
+from shannon.discord_bot.permissions import PermissionGate
 from shannon.discord_bot.responses import REFUSED
+from shannon.discord_bot.slash import SlashCommand
 from shannon.domain.errors import (
     ItemNotReadyError,
     NotRegisteredError,
@@ -20,6 +24,7 @@ from tests.fakes.discord_objects import (
     FakeInteraction,
     FakeMember,
 )
+from tests.support.commands import press
 from tests.unit.commands.conftest import GitHubGives, default_gate, gate_with, member_with
 
 # /pr and /issue share their whole body, so both are driven through the same tests. What used to
@@ -54,7 +59,13 @@ class StubManualSync:
         return self.outcome
 
 
-def command(service: StubManualSync, build=build_pr_command, gate=None):
+# How `/pr` and `/issue` are each built, which is all the two differ in.
+Build = Callable[[SyncsByLink, PermissionGate], SlashCommand]
+
+
+def command(
+    service: StubManualSync, build: Build = build_pr_command, gate: PermissionGate | None = None
+) -> SlashCommand:
     return build(service, gate or default_gate())
 
 
@@ -63,16 +74,16 @@ async def run(
     member: FakeMember,
     *,
     link: str = "https://github.com/Canon-Regularis/Shannon-bot/pull/7",
-    build=build_pr_command,
+    build: Build = build_pr_command,
 ) -> FakeInteraction:
     interaction = FakeInteraction(guild_id=1, channel_id=99, user=member)
-    await command(service, build).callback(interaction, link)
+    await press(command(service, build), interaction, link)
     return interaction
 
 
 @pytest.mark.parametrize(("build", "name", "noun", "path"), KINDS)
 async def test_a_new_item_reports_the_thread_as_opened(
-    build, name: str, noun: str, path: str
+    build: Build, name: str, noun: str, path: str
 ) -> None:
     service = StubManualSync(outcome=OPENED)
     link = f"https://github.com/Canon-Regularis/Shannon-bot/{path}"
@@ -85,7 +96,9 @@ async def test_a_new_item_reports_the_thread_as_opened(
 
 
 @pytest.mark.parametrize(("build", "name", "noun", "path"), KINDS)
-async def test_a_missing_item_names_the_right_kind(build, name: str, noun: str, path: str) -> None:
+async def test_a_missing_item_names_the_right_kind(
+    build: Build, name: str, noun: str, path: str
+) -> None:
     service = StubManualSync(error=GitHubNotFoundError("GitHub has nothing there"))
 
     interaction = await run(service, member_with("Developer"), build=build)
@@ -94,7 +107,9 @@ async def test_a_missing_item_names_the_right_kind(build, name: str, noun: str, 
 
 
 @pytest.mark.parametrize(("build", "name", "noun", "path"), KINDS)
-async def test_a_member_with_no_roles_is_rejected(build, name: str, noun: str, path: str) -> None:
+async def test_a_member_with_no_roles_is_rejected(
+    build: Build, name: str, noun: str, path: str
+) -> None:
     service = StubManualSync()
 
     interaction = await run(service, FakeMember(), build=build)
@@ -219,7 +234,7 @@ async def test_running_outside_a_guild_is_refused() -> None:
     service = StubManualSync()
     interaction = FakeInteraction(guild_id=None, user=member_with("Developer"))
 
-    await command(service).callback(interaction, "x")
+    await press(command(service), interaction, "x")
 
     assert service.calls == []
     assert interaction.said == "Run this inside a server channel."
@@ -229,7 +244,7 @@ async def test_the_command_defers_before_doing_slow_work() -> None:
     service = StubManualSync()
     interaction = FakeInteraction(guild_id=1, user=member_with("Developer"))
 
-    await command(service).callback(interaction, "x")
+    await press(command(service), interaction, "x")
 
     assert interaction.response.deferred is True
 
@@ -243,7 +258,7 @@ class TestWhereGitHubStandsInForTheRole:
         interaction = FakeInteraction(guild_id=1, channel_id=99, user=FakeMember())
         link = "https://github.com/Canon-Regularis/Shannon-bot/pull/7"
 
-        await command(service, gate=gate_with(github)).callback(interaction, link)
+        await press(command(service, gate=gate_with(github)), interaction, link)
 
         assert github.asked == [people.WRITE]
         assert service.calls == [{"guild_id": 1, "link": link}]
@@ -256,7 +271,7 @@ class TestWhereGitHubStandsInForTheRole:
 
         gate = gate_with(GitHubGives(people.READ_ONLY))
 
-        await command(service, gate=gate).callback(interaction, "x")
+        await press(command(service, gate=gate), interaction, "x")
 
         assert service.calls == []
         assert interaction.mark == REFUSED
