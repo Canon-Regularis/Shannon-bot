@@ -234,58 +234,14 @@ disallow_untyped_calls = false
 disallow_any_generics = false
 warn_return_any = false
 
-# The ratchet. Every file below still fails one of the two checkers, and each is here so the gate
-# can be switched on today rather than after the whole tree is clean. A file leaves this list when
-# it is fixed and never goes back, and anything NOT listed is gated from the moment it is written,
-# which is the property that makes this worth doing before the work is finished rather than after.
-#
-# What is left is the command tests and the replies they share, which hand a `FakeInteraction`
-# where a `discord.Interaction` is wanted. The pyright list below says why that cannot be typed
-# today. They leave once the commands take something narrower than `Interaction` (#207), and then
-# this block and pyright's `ignore` go (#205).
-[[tool.mypy.overrides]]
-module = [
-    "tests.unit.commands.test_command_errors",
-    "tests.unit.commands.test_label_commands",
-    "tests.unit.commands.test_link_team_command",
-    "tests.unit.commands.test_mentions_command",
-    "tests.unit.commands.test_refresh_command",
-    "tests.unit.commands.test_workflow_commands",
-    "tests.unit.discord_bot.test_responses",
-]
-ignore_errors = true
+# No file is exempt from either checker. There were 72 test files once, each listed here so the
+# gate could be switched on before the tree was clean, and the last left with #207. Nothing goes
+# back: tests/unit/test_the_checker_exemption_lists.py fails if either checker gains a list again.
 
 [tool.pyright]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
 include = ["shannon", "tests"]
-# The same ratchet, in pyright's dialect. The two lists differ because the two tools do.
-ignore = [
-    # Not on this list because it is old. It is here because `FakeInteraction` cannot satisfy
-    # `discord.Interaction`, which is a concrete generic class, so every command test in the
-    # project is in the same position and every one of them is listed below, with the tests of
-    # the replies they send.
-    #
-    # A narrow protocol naming what the commands actually read was tried and does not work.
-    # `Interaction.response` is a `CachedSlotProperty`, and while reading it resolves to
-    # `InteractionResponse`, pyright compares the descriptor itself when matching a protocol
-    # and reports `is_done` as absent. A read-only property member and a plain attribute member
-    # both fail the same way, so nothing that has to call `reply()` can be typed this way.
-    "tests/unit/commands/test_people_commands.py",
-    "tests/unit/commands/test_label_commands.py",
-    "tests/unit/commands/test_conversation_commands.py",
-    "tests/unit/commands/test_command_errors.py",
-    "tests/unit/commands/test_link_team_command.py",
-    "tests/unit/commands/test_mentions_command.py",
-    "tests/unit/commands/test_refresh_command.py",
-    "tests/unit/commands/test_regenerate_command.py",
-    "tests/unit/commands/test_register_command.py",
-    "tests/unit/commands/test_set_channel_command.py",
-    "tests/unit/commands/test_sync_link_command.py",
-    "tests/unit/commands/test_unregister_command.py",
-    "tests/unit/commands/test_workflow_commands.py",
-    "tests/unit/discord_bot/test_responses.py",
-]
 
 # Pyright honours per-rule overrides in an execution environment but NOT `typeCheckingMode`, so
 # holding the tests to standard means naming the rules strict adds. This list was derived by

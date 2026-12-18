@@ -8,6 +8,8 @@ never raise, because Discord shows an empty box either way and nobody can tell t
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 
 from shannon.commands._choices import MOST_CHOICES
@@ -17,11 +19,13 @@ from shannon.commands.labels import (
     build_unlabel_command,
 )
 from shannon.commands.workflow import OWN_NAMES, PRIORITY_CHOICES
+from shannon.discord_bot.slash import SlashCommand
 from shannon.domain.enums import Priority, Status, spoken
 from shannon.domain.errors import RepositoryMismatchError
 from shannon.services.locating import NotAnItemThreadError
 from shannon.services.workflow import WorkflowOutcome
-from tests.fakes.discord_objects import FakeInteraction
+from tests.fakes.discord_objects import FakeInteraction, FakeMember
+from tests.support.commands import press, typed_into
 from tests.unit.commands.conftest import (
     FakeAccess,
     administrator,
@@ -68,11 +72,11 @@ class StubSuggestions:
 def run_it(
     *,
     service: StubLabels | None = None,
-    who=None,
+    who: FakeMember | None = None,
     channel_id: int | None = THREAD,
     removing: bool = False,
     access: FakeAccess | None = None,
-):
+) -> tuple[SlashCommand, FakeInteraction, StubLabels]:
     service = service or StubLabels()
     build = build_unlabel_command if removing else build_label_command
     command = build(service, default_gate(), access or FakeAccess(), StubSuggestions())
@@ -82,10 +86,10 @@ def run_it(
 
 class TestWhoMayRunIt:
     @pytest.mark.parametrize("who", [developer, project_manager, administrator])
-    async def test_the_tiers_that_may(self, who) -> None:
+    async def test_the_tiers_that_may(self, who: Callable[[], FakeMember]) -> None:
         command, interaction, service = run_it(who=who())
 
-        await command.callback(interaction, "bug")
+        await press(command, interaction, "bug")
 
         assert service.calls == [(THREAD, "bug", True)]
 
@@ -94,7 +98,7 @@ class TestWhoMayRunIt:
 
         command, interaction, service = run_it(who=member_with("Reviewer"))
 
-        await command.callback(interaction, "bug")
+        await press(command, interaction, "bug")
 
         assert "You need one of these roles" in interaction.reply
         assert service.calls == []
@@ -105,7 +109,7 @@ class TestWhereItHasToBeRun:
         command, interaction, service = run_it()
         interaction.guild_id = None
 
-        await command.callback(interaction, "bug")
+        await press(command, interaction, "bug")
 
         assert interaction.said == "Run this inside a server channel."
         assert service.calls == []
@@ -113,7 +117,7 @@ class TestWhereItHasToBeRun:
     async def test_with_no_channel_at_all(self) -> None:
         command, interaction, service = run_it(channel_id=None)
 
-        await command.callback(interaction, "bug")
+        await press(command, interaction, "bug")
 
         assert interaction.said == "Run this inside the item's thread."
         assert service.calls == []
@@ -121,7 +125,7 @@ class TestWhereItHasToBeRun:
     async def test_unlabel_takes_the_other_direction(self) -> None:
         command, interaction, service = run_it(removing=True)
 
-        await command.callback(interaction, "bug")
+        await press(command, interaction, "bug")
 
         assert service.calls == [(THREAD, "bug", False)]
 
@@ -130,14 +134,14 @@ class TestWhatItSays:
     async def test_a_label_put_on(self) -> None:
         command, interaction, _ = run_it()
 
-        await command.callback(interaction, "bug")
+        await press(command, interaction, "bug")
 
         assert interaction.said == "Put `bug` on acme/widget#7."
 
     async def test_a_label_taken_off(self) -> None:
         command, interaction, _ = run_it(removing=True)
 
-        await command.callback(interaction, "bug")
+        await press(command, interaction, "bug")
 
         assert interaction.said == "Took `bug` off acme/widget#7."
 
@@ -146,7 +150,7 @@ class TestWhatItSays:
         about that worth showing them."""
         command, interaction, _ = run_it(service=StubLabels(result=outcome(label="bug")))
 
-        await command.callback(interaction, "BUG")
+        await press(command, interaction, "BUG")
 
         assert "`bug`" in interaction.reply
         assert "BUG" not in interaction.reply
@@ -154,7 +158,7 @@ class TestWhatItSays:
     async def test_one_the_item_already_has(self) -> None:
         command, interaction, _ = run_it(service=StubLabels(result=outcome(changed=False)))
 
-        await command.callback(interaction, "bug")
+        await press(command, interaction, "bug")
 
         assert interaction.said == "acme/widget#7 already has the label `bug`, so nothing changed."
 
@@ -163,7 +167,7 @@ class TestWhatItSays:
             service=StubLabels(result=outcome(changed=False)), removing=True
         )
 
-        await command.callback(interaction, "bug")
+        await press(command, interaction, "bug")
 
         assert (
             interaction.said == "acme/widget#7 does not have the label `bug`, so nothing changed."
@@ -183,7 +187,7 @@ class TestWhatItRefuses:
     ) -> None:
         command, interaction, _ = run_it(service=StubLabels(error=error))
 
-        await command.callback(interaction, "bug")
+        await press(command, interaction, "bug")
 
         assert expected in interaction.reply
 
@@ -191,28 +195,28 @@ class TestWhatItRefuses:
         command, interaction, _ = run_it(service=StubLabels(error=RuntimeError("a bug")))
 
         with pytest.raises(RuntimeError, match="a bug"):
-            await command.callback(interaction, "bug")
+            await press(command, interaction, "bug")
 
 
 class TestThePicker:
     async def test_it_offers_what_the_repository_has(self) -> None:
         suggest = _suggesting(StubSuggestions(("bug", "documentation")))
 
-        found = await suggest(FakeInteraction(channel_id=THREAD), "")
+        found = await typed_into(suggest, FakeInteraction(channel_id=THREAD), "")
 
         assert [choice.value for choice in found] == ["bug", "documentation"]
 
     async def test_it_filters_on_what_has_been_typed(self) -> None:
         suggest = _suggesting(StubSuggestions(("bug", "documentation", "good first issue")))
 
-        found = await suggest(FakeInteraction(channel_id=THREAD), "doc")
+        found = await typed_into(suggest, FakeInteraction(channel_id=THREAD), "doc")
 
         assert [choice.value for choice in found] == ["documentation"]
 
     async def test_it_filters_without_regard_to_case(self) -> None:
         suggest = _suggesting(StubSuggestions(("Bug",)))
 
-        found = await suggest(FakeInteraction(channel_id=THREAD), "bu")
+        found = await typed_into(suggest, FakeInteraction(channel_id=THREAD), "bu")
 
         assert [choice.value for choice in found] == ["Bug"]
 
@@ -221,14 +225,14 @@ class TestThePicker:
         repository with a real taxonomy would break the picker entirely."""
         suggest = _suggesting(StubSuggestions(tuple(f"label-{n}" for n in range(40))))
 
-        found = await suggest(FakeInteraction(channel_id=THREAD), "")
+        found = await typed_into(suggest, FakeInteraction(channel_id=THREAD), "")
 
         assert len(found) == MOST_CHOICES
 
     async def test_it_says_nothing_outside_a_thread(self) -> None:
         suggest = _suggesting(StubSuggestions(("bug",)))
 
-        assert await suggest(FakeInteraction(channel_id=None), "") == []
+        assert await typed_into(suggest, FakeInteraction(channel_id=None), "") == []
 
     async def test_it_never_raises(self) -> None:
         """Discord shows an empty box whether the callback failed or the repository has no
@@ -236,7 +240,7 @@ class TestThePicker:
         repository with nothing to offer, and take the typed field down with it."""
         suggest = _suggesting(StubSuggestions(error=RuntimeError("GitHub is down")))
 
-        assert await suggest(FakeInteraction(channel_id=THREAD), "bug") == []
+        assert await typed_into(suggest, FakeInteraction(channel_id=THREAD), "bug") == []
 
 
 def test_every_reserved_name_can_be_picked_in_the_command_it_names() -> None:
@@ -266,7 +270,7 @@ class TestWhatGitHubSays:
         access = FakeAccess(refusal="GitHub does not have monalisa as a collaborator.")
         command, interaction, service = run_it(access=access)
 
-        await command.callback(interaction, "bug")
+        await press(command, interaction, "bug")
 
         assert service.calls == [], "it wrote a label after GitHub said no"
         assert "not have monalisa as a collaborator" in interaction.said
@@ -275,7 +279,7 @@ class TestWhatGitHubSays:
         access = FakeAccess(refusal="GitHub says no.")
         command, interaction, service = run_it(access=access, removing=True)
 
-        await command.callback(interaction, "bug")
+        await press(command, interaction, "bug")
 
         assert service.calls == []
 
@@ -285,6 +289,6 @@ class TestWhatGitHubSays:
         is a repository's label names, which are already in every thread this bot writes."""
         suggest = _suggesting(StubSuggestions(("bug", "documentation")))
 
-        found = await suggest(FakeInteraction(channel_id=THREAD), "")
+        found = await typed_into(suggest, FakeInteraction(channel_id=THREAD), "")
 
         assert [choice.name for choice in found] == ["bug", "documentation"]

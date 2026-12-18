@@ -2,14 +2,19 @@
 
 Where a `discord.Message` is reduced to plain values: the services take
 `CapturedMessage` and know nothing about discord.py.
+
+What is read off the message is `Said`, which names those parts and no more. A `discord.Message`
+satisfies it, and so does the stand-in the tests build, which is checked against it like any other
+protocol. Issue #207.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Protocol
 
 import discord
 
@@ -44,7 +49,87 @@ class CapturedMessage:
     mentions: Mapping[int, str]
 
 
-def from_a_person(message: discord.Message) -> bool:
+class Speaker(Protocol):
+    """Whoever said a message: a member, a bot, or the author a webhook makes up."""
+
+    @property
+    def id(self) -> int: ...
+
+    @property
+    def display_name(self) -> str: ...
+
+    @property
+    def bot(self) -> bool: ...
+
+
+class Tagged(Protocol):
+    """Somebody a message mentions, with the name they had when it was said."""
+
+    @property
+    def id(self) -> int: ...
+
+    @property
+    def display_name(self) -> str: ...
+
+
+class Named(Protocol):
+    """A role or a channel a message points at, which only its name is read off."""
+
+    @property
+    def name(self) -> str: ...
+
+
+class NamesRolesAndChannels(Protocol):
+    """The server a message was said in, as the two lookups a role or channel mention needs.
+
+    Positional-only, as discord.py declares both.
+    """
+
+    def get_role(self, role_id: int, /) -> Named | None: ...
+
+    def get_channel_or_thread(self, channel_id: int, /) -> Named | None: ...
+
+
+class SaidIn(Protocol):
+    """The channel a message was said in, which only its id is read off: the thread logged."""
+
+    @property
+    def id(self) -> int: ...
+
+
+class Said(Protocol):
+    """A Discord message, as capture reads it."""
+
+    @property
+    def id(self) -> int: ...
+
+    @property
+    def content(self) -> str: ...
+
+    @property
+    def mentions(self) -> Sequence[Tagged]: ...
+
+    @property
+    def guild(self) -> NamesRolesAndChannels | None: ...
+
+    @property
+    def author(self) -> Speaker: ...
+
+    @property
+    def channel(self) -> SaidIn: ...
+
+    @property
+    def webhook_id(self) -> int | None: ...
+
+    @property
+    def created_at(self) -> datetime: ...
+
+    # Last, so the name shadows the builtin for nothing declared after it.
+    @property
+    def type(self) -> discord.MessageType: ...
+
+
+def from_a_person(message: Said) -> bool:
     """Whether somebody said this, as opposed to a bot or Discord itself.
 
     Without the bot check, this bot's own mirrored GitHub comments in the threads being captured
@@ -58,7 +143,7 @@ def from_a_person(message: discord.Message) -> bool:
     return message.type in SAID_BY_A_PERSON
 
 
-def has_words(message: discord.Message) -> bool:
+def has_words(message: Said) -> bool:
     """Whether there is any text to write down.
 
     False for an attachment, a sticker or a poll on its own, all of which arrive carrying
@@ -68,7 +153,7 @@ def has_words(message: discord.Message) -> bool:
     return bool(message.content.strip())
 
 
-def _said(message: discord.Message) -> tuple[str, dict[int, str]]:
+def _said(message: Said) -> tuple[str, dict[int, str]]:
     """What was typed, with every tag of a person kept as an id, and who those people are.
 
     `clean_content` in all but one respect: it turns `<@123>` into `@DisplayName` and throws the
@@ -112,7 +197,7 @@ def _said(message: discord.Message) -> tuple[str, dict[int, str]]:
     return _POINTS_AT.sub(swap, message.content), named
 
 
-def captured(message: discord.Message) -> CapturedMessage:
+def captured(message: Said) -> CapturedMessage:
     """Reduce a message to what a transcript needs.
 
     The output is not safe to publish; `github.safe_text` closes that when the comment is

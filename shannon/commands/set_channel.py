@@ -9,6 +9,7 @@ from discord import app_commands
 from shannon.commands._guards import in_a_server
 from shannon.commands._permissions import REGISTER_ROLES
 from shannon.commands._replies import reply_for, words_for
+from shannon.discord_bot.invocation import DiscordInvocation
 from shannon.discord_bot.permissions import PermissionGate
 from shannon.discord_bot.responses import defer, done, owed, refused, reply
 from shannon.discord_bot.slash import SlashCommand
@@ -65,17 +66,18 @@ def build_set_channel_command(
         object_type: app_commands.Choice[str],
         channel: discord.TextChannel | discord.ForumChannel,
     ) -> None:
-        guild_id = await in_a_server(interaction, "set_channel", gate, REGISTER_ROLES)
+        invocation = DiscordInvocation(interaction)
+        guild_id = await in_a_server(invocation, "set_channel", gate, REGISTER_ROLES)
         if guild_id is None:
             return
         refusal = why_threads_will_not_open(channel)
         if refusal is not None:
             await reply(
-                interaction, refused(f"Threads cannot be opened in <#{channel.id}>. {refusal}")
+                invocation, refused(f"Threads cannot be opened in <#{channel.id}>. {refusal}")
             )
             return
 
-        await defer(interaction)
+        await defer(invocation)
         try:
             assignment = await service.assign(
                 guild_id=guild_id,
@@ -87,7 +89,7 @@ def build_set_channel_command(
             # what reading `error.message` here had been doing: the same refusal arrived red
             # from /refresh and uncoloured from here. `reply_for` rather than the pair written
             # out, so the mark comes from the one rule every other command asks. Issue #267.
-            await reply(interaction, reply_for(error, noun="repository"))
+            await reply(invocation, reply_for(error, noun="repository"))
             return
 
         head = (
@@ -106,14 +108,14 @@ def build_set_channel_command(
         except ShannonError as error:
             logger.warning("/set_channel could not move the threads: %s", error.message)
             await reply(
-                interaction,
+                invocation,
                 owed(
                     f"{head} The threads already open were left where they are. "
                     f"{words_for(error, noun='repository')}"
                 ),
             )
         else:
-            await reply(interaction, done(f"{head}{_said(outcome)}"))
+            await reply(invocation, done(f"{head}{_said(outcome)}"))
 
     # `app_commands.command()` leaves the command's binding type unknown, and
     # `discord_bot/slash.py` says why `Any` is the only truthful thing to put in.

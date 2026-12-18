@@ -8,6 +8,8 @@ from datetime import timedelta
 import discord
 from discord import ui
 
+from shannon.discord_bot.errors import DiscordGatewayError
+from shannon.discord_bot.invocation import Invocation
 from shannon.discord_bot.layout import as_message
 from shannon.discord_bot.panels import Accent, Block, BlockKind, Panel
 from shannon.discord_bot.safe_text import fit_characters
@@ -39,7 +41,7 @@ _DELETES: set[asyncio.Task[None]] = set()
 _wait: Callable[[float], Awaitable[None]] = asyncio.sleep
 
 
-async def reply(interaction: discord.Interaction, message: Panel) -> None:
+async def reply(interaction: Invocation, message: Panel) -> None:
     """Answer an interaction whether or not it was already deferred.
 
     A `Panel` rather than a string, so a reply carrying no mark is not a thing this project can
@@ -53,9 +55,7 @@ async def reply(interaction: discord.Interaction, message: Panel) -> None:
     await _send(interaction, message, delete_after=None)
 
 
-async def reply_then_delete(
-    interaction: discord.Interaction, message: Panel, *, after: timedelta
-) -> None:
+async def reply_then_delete(interaction: Invocation, message: Panel, *, after: timedelta) -> None:
     """Answer an interaction, and delete the answer once `after` has passed. Issue #240.
 
     For an answer that stops being true at a known moment. `/remind` counts down to a reminder with
@@ -76,9 +76,7 @@ async def reply_then_delete(
     await _send(interaction, message, delete_after=after.total_seconds())
 
 
-async def _send(
-    interaction: discord.Interaction, message: Panel, *, delete_after: float | None
-) -> None:
+async def _send(interaction: Invocation, message: Panel, *, delete_after: float | None) -> None:
     content, view = as_message(message)
     if view is not None:
         await _as_components(interaction, view, delete_after=delete_after)
@@ -86,7 +84,7 @@ async def _send(
         await _as_text(interaction, content or "", delete_after=delete_after)
 
 
-async def in_the_channel(interaction: discord.Interaction, message: str) -> None:
+async def in_the_channel(interaction: Invocation, message: str) -> None:
     """The one message this bot sends that everybody in the channel can see.
 
     `EPHEMERAL` above is the rule and this is its single exception, which is argued rather than
@@ -104,8 +102,15 @@ async def in_the_channel(interaction: discord.Interaction, message: str) -> None
 
     No `is_done` branch, unlike `reply`: its one caller neither defers nor answers first, because
     a public message can only ever be an interaction's first response.
+
+    Discord refusing it is raised as `DiscordGatewayError`, so the command answering for that
+    names no discord.py type (#207). An ephemeral reply always lands and a public one needs Send
+    Messages, so this is the one send a command has to expect to be refused.
     """
-    await interaction.response.send_message(fit_characters(message), ephemeral=False)
+    try:
+        await interaction.response.send_message(fit_characters(message), ephemeral=False)
+    except discord.HTTPException as refusal:
+        raise DiscordGatewayError(str(refusal)) from refusal
 
 
 def done(message: str) -> Panel:
@@ -141,9 +146,7 @@ def _marked(mark: str, message: str, accent: Accent) -> Panel:
     )
 
 
-async def _as_text(
-    interaction: discord.Interaction, content: str, *, delete_after: float | None
-) -> None:
+async def _as_text(interaction: Invocation, content: str, *, delete_after: float | None) -> None:
     if interaction.response.is_done():
         # `wait=True` asks Discord for nothing more: discord.py forces it for an interaction's
         # followups anyway. Said here so the call is typed as handing back the message it sent.
@@ -155,7 +158,7 @@ async def _as_text(
 
 
 async def _as_components(
-    interaction: discord.Interaction, view: ui.LayoutView, *, delete_after: float | None
+    interaction: Invocation, view: ui.LayoutView, *, delete_after: float | None
 ) -> None:
     """The reply as a card, which carries no content at all.
 
@@ -200,7 +203,7 @@ def _gone(deleting: asyncio.Task[None]) -> None:
         deleting.exception()
 
 
-async def defer(interaction: discord.Interaction) -> None:
+async def defer(interaction: Invocation) -> None:
     """Buy time before work that talks to GitHub or the database.
 
     Discord drops an interaction that goes unanswered for three seconds.

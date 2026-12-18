@@ -33,6 +33,7 @@ from shannon.commands._guards import NOT_IN_A_SERVER, holds_the_tier
 from shannon.commands._permissions import REGISTER_ROLES
 from shannon.commands._replies import reply_for
 from shannon.db.models import REMINDER_MESSAGE_WIDTH
+from shannon.discord_bot.invocation import DiscordInvocation, Permits, permits
 from shannon.discord_bot.permissions import PermissionGate
 from shannon.discord_bot.responses import defer, done, refused, reply, reply_then_delete
 from shannon.discord_bot.slash import SlashCommand
@@ -94,20 +95,21 @@ def build_remind_command(reminders: SetsReminders, gate: PermissionGate) -> Slas
         minutes: app_commands.Range[int, 0, 59] = 0,
         message: app_commands.Range[str, None, REMINDER_MESSAGE_WIDTH] | None = None,
     ) -> None:
+        invocation = DiscordInvocation(interaction)
         # By hand rather than through `server_of`, because this needs the channel as well, and not
         # through `in_a_server`, because only one branch of this has a tier.
-        guild_id, channel_id = interaction.guild_id, interaction.channel_id
+        guild_id, channel_id = invocation.guild_id, invocation.channel_id
         if guild_id is None or channel_id is None:
-            await reply(interaction, refused(NOT_IN_A_SERVER))
+            await reply(invocation, refused(NOT_IN_A_SERVER))
             return
 
         # On identity rather than on who was typed, so naming yourself is a reminder for yourself.
         # Through the tier guard, so a server that lets GitHub admin stand in for the role lets
         # it stand in here too (issue #94); where it does not, the refusal is the one this always
         # gave, as the first response. Reminding yourself never reaches it, and never asks GitHub.
-        for_somebody_else = member.id != interaction.user.id
+        for_somebody_else = member.id != invocation.user.id
         if for_somebody_else and not await holds_the_tier(
-            interaction,
+            invocation,
             guild_id,
             "remind",
             gate,
@@ -117,7 +119,7 @@ def build_remind_command(reminders: SetsReminders, gate: PermissionGate) -> Slas
             return
 
         if member.bot:
-            await reply(interaction, refused(A_BOT))
+            await reply(invocation, refused(A_BOT))
             return
 
         # What Discord resolved for the member named, in this channel. Absent rather than empty
@@ -125,7 +127,7 @@ def build_remind_command(reminders: SetsReminders, gate: PermissionGate) -> Slas
         seen = member.resolved_permissions
         if seen is not None and not seen.view_channel:
             await reply(
-                interaction,
+                invocation,
                 refused(
                     f"A reminder here would never reach <@{member.id}>, who cannot see this "
                     "channel."
@@ -135,7 +137,7 @@ def build_remind_command(reminders: SetsReminders, gate: PermissionGate) -> Slas
 
         after = timedelta(days=days, hours=hours, minutes=minutes)
         if after <= timedelta(0):
-            await reply(interaction, refused(NO_TIME))
+            await reply(invocation, refused(NO_TIME))
             return
 
         # Where it would go off, as Discord sent it with the command. Whether a thread is locked is
@@ -143,15 +145,15 @@ def build_remind_command(reminders: SetsReminders, gate: PermissionGate) -> Slas
         channel = interaction.channel
         in_a_thread = isinstance(channel, discord.Thread)
         locked = isinstance(channel, discord.Thread) and channel.locked
-        if _cannot_post(interaction.permissions, in_a_thread=in_a_thread, locked=locked):
-            await reply(interaction, refused(YOU_CANNOT_POST))
+        if _cannot_post(permits(interaction.permissions), in_a_thread=in_a_thread, locked=locked):
+            await reply(invocation, refused(YOU_CANNOT_POST))
             return
         if missing := _cannot_post(
-            interaction.app_permissions, in_a_thread=in_a_thread, locked=locked
+            permits(interaction.app_permissions), in_a_thread=in_a_thread, locked=locked
         ):
             lacking = listed(missing, last="or")
             await reply(
-                interaction,
+                invocation,
                 refused(
                     "This bot cannot post in this channel, so the reminder would never go off. "
                     f"It has not been given {lacking} here."
@@ -159,19 +161,19 @@ def build_remind_command(reminders: SetsReminders, gate: PermissionGate) -> Slas
             )
             return
 
-        await defer(interaction)
+        await defer(invocation)
         try:
             due = await reminders.add(
                 guild_id=guild_id,
                 channel_id=channel_id,
                 member_id=member.id,
-                set_by=interaction.user.id,
+                set_by=invocation.user.id,
                 after=after,
                 message=message,
             )
         except ShannonError as error:
             # The ceiling on waiting reminders, which comes right on its own as they go off.
-            await reply(interaction, reply_for(error))
+            await reply(invocation, reply_for(error))
             return
 
         who = f"<@{member.id}>" if for_somebody_else else "you"
@@ -180,13 +182,13 @@ def build_remind_command(reminders: SetsReminders, gate: PermissionGate) -> Slas
             # reach the answer then.
             countdown = f"{as_relative_time(due)}, on {as_timestamp(due)}"
             await reply_then_delete(
-                interaction, done(f"This bot will remind {who} here {countdown}."), after=after
+                invocation, done(f"This bot will remind {who} here {countdown}."), after=after
             )
             return
         # Further off, nothing could stop a countdown at zero, so there is none to stop.
         took = _how_long(days=days, hours=hours, minutes=minutes)
         await reply(
-            interaction,
+            invocation,
             done(
                 f"This bot will remind {who} here on {as_timestamp(due)}, {took} after you set it."
             ),
@@ -197,7 +199,7 @@ def build_remind_command(reminders: SetsReminders, gate: PermissionGate) -> Slas
     return remind  # pyright: ignore[reportUnknownVariableType]
 
 
-def _cannot_post(permissions: discord.Permissions, *, in_a_thread: bool, locked: bool) -> list[str]:
+def _cannot_post(permissions: Permits, *, in_a_thread: bool, locked: bool) -> list[str]:
     """The permissions somebody lacks to post here, named as Discord's settings name them.
 
     In a thread, posting is Send Messages in Threads rather than Send Messages: Discord keeps the

@@ -33,6 +33,7 @@ from shannon.commands._choices import MOST_CHARACTERS, MOST_CHOICES, Suggesting
 from shannon.commands._guards import DecidesGitHubAccess, InAThread, github_allows, in_a_thread
 from shannon.commands._permissions import WORKFLOW_ROLES
 from shannon.commands._replies import reply_for
+from shannon.discord_bot.invocation import DiscordInvocation, Invocation
 from shannon.discord_bot.permissions import PermissionGate
 from shannon.discord_bot.responses import defer, done, reply
 from shannon.discord_bot.slash import SlashCommand
@@ -125,6 +126,7 @@ def _status_command(
     @app_commands.describe(to="A column on this server's board, or one of this bot's own names")
     @app_commands.guild_only()
     async def run(interaction: discord.Interaction, to: str) -> None:
+        invocation = DiscordInvocation(interaction)
         # Parsed rather than trusted, which a closed choice list used to make unnecessary. An
         # autocomplete offers suggestions: what arrives may have been typed, may be a column
         # from the board this repository mirrored last week, or may be prose.
@@ -146,10 +148,10 @@ def _status_command(
                 status=wanted,
                 column=typed,
                 # Whoever ran it, so the card is moved as them. Issue #170.
-                acting=interaction.user.id,
+                acting=invocation.user.id,
             )
 
-        await _act(interaction, "status", gate, access, move, said=typed, nowhere=_no_column(typed))
+        await _act(invocation, "status", gate, access, move, said=typed, nowhere=_no_column(typed))
 
     run.autocomplete("to")(_suggesting(columns))
 
@@ -166,14 +168,15 @@ def _priority_command(
     @app_commands.choices(to=PRIORITY_CHOICES)
     @app_commands.guild_only()
     async def run(interaction: discord.Interaction, to: app_commands.Choice[str]) -> None:
+        invocation = DiscordInvocation(interaction)
         wanted = Priority(to.value)
         await _act(
-            interaction,
+            invocation,
             "priority",
             gate,
             access,
             lambda where: service.set_priority(
-                thread_id=where.channel_id, priority=wanted, acting=interaction.user.id
+                thread_id=where.channel_id, priority=wanted, acting=invocation.user.id
             ),
             said=f"{spoken(wanted)} priority",
             nowhere=_no_option(spoken(wanted)),
@@ -185,7 +188,7 @@ def _priority_command(
 
 
 async def _act(
-    interaction: discord.Interaction,
+    interaction: Invocation,
     name: str,
     gate: PermissionGate,
     access: DecidesGitHubAccess,

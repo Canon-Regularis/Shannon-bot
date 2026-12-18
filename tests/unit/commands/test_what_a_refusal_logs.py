@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
-from typing import cast
 
 import pytest
 
@@ -36,6 +35,7 @@ from shannon.domain.enums import Priority
 from shannon.domain.errors import RepositoryMismatchError, ShannonError
 from shannon.services.workflow import WorkflowOutcome
 from tests.fakes.discord_objects import FakeInteraction, FakeMember
+from tests.support.commands import press
 from tests.unit.commands.conftest import (
     FakeAccess,
     FakeVerification,
@@ -43,7 +43,6 @@ from tests.unit.commands.conftest import (
     default_gate,
 )
 from tests.unit.commands.test_board_command import Built, StubBoards
-from tests.unit.commands.test_board_command import fire as fire_half
 from tests.unit.commands.test_conversation_commands import StubLog
 from tests.unit.commands.test_label_commands import StubLabels, StubSuggestions
 from tests.unit.commands.test_link_team_command import FakeRole as TeamRole
@@ -62,8 +61,6 @@ pytestmark = pytest.mark.unit
 
 THREAD = 9001
 REFUSAL = "This server is registered to acme/widget, not acme/gadget."
-
-Callback = Callable[..., Awaitable[None]]
 
 # What a case is: given the refusal its service is to raise, run the command once.
 Runs = Callable[[ShannonError], Awaitable[None]]
@@ -89,12 +86,10 @@ class Moves(StubWorkflow):
 async def fire(command: SlashCommand, *options: object, guild_id: int = 1) -> None:
     """Run a command in an item's thread as somebody every tier lets in.
 
-    An administrator, so no case here is stopped by its gate before it reaches the service, and
-    the callback typed once: the interaction is a stand-in and `app_commands.Command` declares its
-    parameters as `...`.
+    An administrator, so no case here is stopped by its gate before it reaches the service.
     """
     interaction = FakeInteraction(user=administrator(), channel_id=THREAD, guild_id=guild_id)
-    await cast(Callback, command.callback)(interaction, *options)
+    await press(command, interaction, *options)
 
 
 def workflow(name: str) -> Callable[[ShannonError], SlashCommand]:
@@ -173,7 +168,7 @@ def board(half: str, *args: str) -> Runs:
     async def run(error: ShannonError) -> None:
         built = Built(boards=StubBoards(error=error))
         interaction = FakeInteraction(user=administrator(), channel_id=THREAD, guild_id=1)
-        await fire_half(built.sub(half), interaction, *args)
+        await press(built.sub(half), interaction, *args)
 
     return run
 

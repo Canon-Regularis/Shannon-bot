@@ -12,7 +12,6 @@ but its caller can see, which is only assertable at all since the fakes started 
 
 from __future__ import annotations
 
-from typing import cast
 from unittest.mock import MagicMock
 
 import discord
@@ -24,8 +23,9 @@ from shannon.discord_bot.permissions import PermissionGate
 from shannon.discord_bot.responses import REFUSED
 from shannon.discord_bot.slash import SlashCommand
 from shannon.domain.enums import VerificationPurpose
-from tests.fakes.discord_objects import FakeInteraction, FakeMember
+from tests.fakes.discord_objects import FakeInteraction, FakeMember, FakeResponse
 from tests.fakes.grants import FakeGrants
+from tests.support.commands import press
 from tests.unit.commands.conftest import (
     administrator,
     default_gate,
@@ -54,27 +54,12 @@ class FakeVerification:
         return "https://shannon.example.com/oauth/start?state=abc"
 
 
-async def fire(
-    command: SlashCommand, interaction: FakeInteraction, member: FakeMember | None = None
-) -> None:
-    """Run the command, with discord.py's typing answered once rather than at every call.
-
-    Two things it cannot see through: the interaction and the member are stand-ins, so they are
-    cast to the real ones, and `app_commands.Command` declares its parameters as `...`, which
-    pyright reads as a definite arity rather than as anything goes. One suppression with its
-    reason beside it leaves this file gated rather than sitting on the ratchet.
-    """
-    theirs = cast(discord.Interaction, interaction)
-    them = cast(discord.Member, member) if member is not None else None
-    await command.callback(theirs, them)  # type: ignore[arg-type]  # pyright: ignore[reportCallIssue]
-
-
 def run_it(
     *,
     verification: FakeVerification | None = None,
     who: FakeMember | None = None,
     gate: PermissionGate | None = None,
-):
+) -> tuple[SlashCommand, FakeInteraction, FakeVerification]:
     verification = verification or FakeVerification()
     command = build_link_command(verification, gate or default_gate())
     caller = who or developer()
@@ -94,7 +79,7 @@ class TestConnectingYourOwn:
         proving who they are — and a developer is the lowest tier that holds a role at all."""
         command, interaction, verification = run_it()
 
-        await fire(command, interaction)
+        await press(command, interaction)
 
         assert verification.issued_for == [ALICE]
 
@@ -105,7 +90,7 @@ class TestConnectingYourOwn:
         me.id = ALICE
         command, interaction, verification = run_it(who=me)
 
-        await fire(command, interaction, me)
+        await press(command, interaction, me)
 
         assert verification.issued_for == [ALICE]
 
@@ -115,7 +100,7 @@ class TestConnectingYourOwn:
         followed one, but issuing nothing for an argument is the rule that rests on."""
         command, interaction, verification = run_it()
 
-        await fire(command, interaction, somebody_else())
+        await press(command, interaction, somebody_else())
 
         assert BOB not in verification.issued_for
 
@@ -124,7 +109,7 @@ class TestConnectingYourOwn:
         Asking for the wrong one here would send somebody to `/unregister`."""
         command, interaction, verification = run_it()
 
-        await fire(command, interaction)
+        await press(command, interaction)
 
         assert verification.purposes == [VerificationPurpose.LINK]
 
@@ -133,7 +118,7 @@ class TestConnectingYourOwn:
         there is would send somebody back to a command with nothing left to do."""
         command, interaction, _ = run_it()
 
-        await fire(command, interaction)
+        await press(command, interaction)
 
         assert "again" not in interaction.reply
 
@@ -142,7 +127,7 @@ class TestConnectingYourOwn:
         for the member it was issued for, which is worth knowing before Discord asks."""
         command, interaction, _ = run_it()
 
-        await fire(command, interaction)
+        await press(command, interaction)
 
         assert "in your browser" in interaction.reply
         assert "Discord checks that it is you" in interaction.reply
@@ -154,7 +139,7 @@ class TestConnectingYourOwn:
         command, interaction, verification = run_it()
         interaction.guild_id = None
 
-        await fire(command, interaction)
+        await press(command, interaction)
 
         assert interaction.said == "Run this inside a server channel."
         assert verification.issued_for == []
@@ -166,7 +151,7 @@ class TestConnectingYourOwn:
             verification=FakeVerification(can_prove_identity=False)
         )
 
-        await fire(command, interaction)
+        await press(command, interaction)
 
         assert "cannot check who you are on GitHub" in interaction.reply
         assert "SHANNON_DISCORD_CLIENT_ID" in interaction.reply
@@ -180,7 +165,7 @@ class TestConnectingYourOwn:
         on since #267, and the two sentences have to join on exactly one space."""
         command, interaction, _ = run_it(verification=FakeVerification(can_prove_identity=False))
 
-        await fire(command, interaction)
+        await press(command, interaction)
 
         assert interaction.said == (
             "This bot cannot check who you are on GitHub, so there is nothing to connect to. An "
@@ -200,14 +185,14 @@ class TestAskingSomebodyElse:
         """
         command, interaction, verification = run_it(who=project_manager())
 
-        await fire(command, interaction, somebody_else())
+        await press(command, interaction, somebody_else())
 
         assert verification.issued_for == []
 
     async def test_the_note_names_them(self) -> None:
         command, interaction, _ = run_it(who=project_manager())
 
-        await fire(command, interaction, somebody_else())
+        await press(command, interaction, somebody_else())
 
         assert f"<@{BOB}>" in interaction.reply
         assert "/link" in interaction.reply
@@ -217,21 +202,21 @@ class TestAskingSomebodyElse:
         to somebody who did not run the command and is not watching for a reply."""
         command, interaction, _ = run_it(who=project_manager())
 
-        await fire(command, interaction, somebody_else())
+        await press(command, interaction, somebody_else())
 
         assert interaction.ephemerally == [False]
 
     async def test_a_project_manager_may(self) -> None:
         command, interaction, _ = run_it(who=project_manager())
 
-        await fire(command, interaction, somebody_else())
+        await press(command, interaction, somebody_else())
 
         assert interaction.ephemerally == [False]
 
     async def test_an_administrator_may(self) -> None:
         command, interaction, _ = run_it(who=administrator())
 
-        await fire(command, interaction, somebody_else())
+        await press(command, interaction, somebody_else())
 
         assert interaction.ephemerally == [False]
 
@@ -240,7 +225,7 @@ class TestAskingSomebodyElse:
         this command that keeps a gate."""
         command, interaction, verification = run_it(who=developer())
 
-        await fire(command, interaction, somebody_else())
+        await press(command, interaction, somebody_else())
 
         assert "You need one of these roles" in interaction.reply
         assert verification.issued_for == []
@@ -248,7 +233,7 @@ class TestAskingSomebodyElse:
     async def test_a_refusal_is_private_like_every_other_one(self) -> None:
         command, interaction, _ = run_it(who=developer())
 
-        await fire(command, interaction, somebody_else())
+        await press(command, interaction, somebody_else())
 
         assert interaction.ephemerally == [True]
 
@@ -257,24 +242,30 @@ class TestAskingSomebodyElse:
         one refusal this command answers for. Left to the tree's handler it would read as
         "Something went wrong here" and the person owed an explanation would get none."""
         command, interaction, _ = run_it(who=project_manager())
-        landed = interaction.response.send_message
 
-        async def only_in_private(
-            content: str | None = None, *, ephemeral: bool = False, **rest: object
-        ) -> None:
+        class OnlyInPrivate(FakeResponse):
             """A channel this bot may not post in, which is not a channel it may not answer in.
 
             The asymmetry is the whole of why there is a fallback at all: an ephemeral response
             is part of the interaction and always lands, and only the public note needs Send
             Messages. A stand-in that refused both would have the explanation fail too.
             """
-            if not ephemeral:
-                raise discord.HTTPException(MagicMock(status=403), "no")
-            await landed(content, ephemeral=ephemeral, **rest)
 
-        interaction.response.send_message = only_in_private
+            async def send_message(
+                self,
+                content: str | None = None,
+                *,
+                view: object = None,
+                ephemeral: bool = False,
+                **rest: object,
+            ) -> None:
+                if not ephemeral:
+                    raise discord.HTTPException(MagicMock(status=403), "no")
+                await super().send_message(content, view=view, ephemeral=ephemeral, **rest)
 
-        await fire(command, interaction, somebody_else())
+        interaction.response = OnlyInPrivate()
+
+        await press(command, interaction, somebody_else())
 
         assert interaction.said == CANNOT_POST
         assert interaction.ephemerally == [True]
@@ -289,7 +280,7 @@ class TestGitHubNeverStandsInForAskingSomebodyElse:
         grants = FakeGrants(None)
         command, interaction, verification = run_it(who=FakeMember(), gate=gate_with(grants))
 
-        await fire(command, interaction, somebody_else())
+        await press(command, interaction, somebody_else())
 
         assert grants.asked == [], "GitHub was asked, which would have meant deferring first"
         assert interaction.response.deferred is False
@@ -303,7 +294,7 @@ class TestGitHubNeverStandsInForAskingSomebodyElse:
         grants = FakeGrants(None)
         command, interaction, verification = run_it(who=FakeMember(), gate=gate_with(grants))
 
-        await fire(command, interaction)
+        await press(command, interaction)
 
         assert grants.asked == []
         assert verification.issued_for == [ALICE]

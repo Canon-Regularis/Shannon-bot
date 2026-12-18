@@ -19,6 +19,7 @@ from shannon.discord_bot.capture import CapturedMessage
 from shannon.discord_bot.client import ShannonBot, build_intents
 from shannon.discord_bot.responses import refused
 from tests.fakes.discord_objects import FakeAuthor, FakeChannel, FakeInteraction, a_message
+from tests.support.commands import backstop
 
 THREAD = 9001
 
@@ -279,12 +280,7 @@ class TestTheBackstopItself:
         monkeypatch.setattr(interaction.response, "send_message", disconnected)
 
         with caplog.at_level("WARNING", logger="shannon.discord_bot.client"):
-            # discord.Interaction is a concrete class, so no stand-in can be typed as one, and
-            # this is discord.py's own handler, whose signature cannot be changed to accept it.
-            await bot.tree.on_error(
-                interaction,  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
-                app_commands.AppCommandError("boom"),
-            )
+            await backstop(bot, interaction, app_commands.AppCommandError("boom"))
 
         [warning] = [r for r in caplog.records if r.levelname == "WARNING"]
         assert "could not reach Discord to answer the failed slash command" in warning.getMessage()

@@ -23,11 +23,13 @@ from shannon.commands.refresh import (
     build_refresh_command,
 )
 from shannon.discord_bot.responses import OWED, REFUSED
+from shannon.discord_bot.slash import SlashCommand
 from shannon.domain.errors import NotRegisteredError
 from shannon.github.errors import GitHubRateLimitError
 from shannon.services.sync.refresh import MissedTickets, RefreshOutcome, RefreshScope
 from tests.fakes.discord_objects import FakeInteraction, FakeMember, FakeResponse
 from tests.fakes.grants import FakeGrants
+from tests.support.commands import press
 from tests.unit.commands.conftest import (
     administrator,
     default_gate,
@@ -41,9 +43,33 @@ pytestmark = pytest.mark.unit
 FULL_NAME = "Canon-Regularis/Shannon-bot"
 
 
-def an_outcome(**overrides) -> RefreshOutcome:
-    fields = {"full_name": FULL_NAME, "mirrored": 0, "already": 0, "failed": 0, "left": 0}
-    return RefreshOutcome(**{**fields, **overrides})
+def an_outcome(
+    *,
+    mirrored: int = 0,
+    already: int = 0,
+    failed: int = 0,
+    left: int = 0,
+    tickets_missed: MissedTickets | None = None,
+    redrawn: int = 0,
+    rebuilt: int = 0,
+    redraws_failed: int = 0,
+    unreached: int = 0,
+    left_to_the_board: int = 0,
+) -> RefreshOutcome:
+    """A run on `FULL_NAME` that did nothing, but for what a test says it did."""
+    return RefreshOutcome(
+        full_name=FULL_NAME,
+        mirrored=mirrored,
+        already=already,
+        failed=failed,
+        left=left,
+        tickets_missed=tickets_missed,
+        redrawn=redrawn,
+        rebuilt=rebuilt,
+        redraws_failed=redraws_failed,
+        unreached=unreached,
+        left_to_the_board=left_to_the_board,
+    )
 
 
 class StubRefresh:
@@ -98,7 +124,7 @@ async def run(
     choice = None
     if scope is not None:
         choice = next(c for c in the_scope_option(command).choices if c.value == scope.value)
-    await command.callback(interaction, choice)
+    await press(command, interaction, choice)
     return interaction
 
 
@@ -416,7 +442,7 @@ class TestHowSoonItMayRunAgain:
         interaction = FakeInteraction(
             guild_id=guild_id, channel_id=99, user=member if member is not None else developer()
         )
-        await command.callback(interaction, None)
+        await press(command, interaction, None)
         return interaction
 
     async def test_a_second_run_inside_the_minute_is_told_how_long_is_left(self) -> None:
@@ -552,7 +578,7 @@ class TestHowSoonItMayRunAgain:
         dropped = FakeInteraction(guild_id=1, channel_id=99, user=developer())
         dropped.response = _TooLate()
         with pytest.raises(discord.NotFound):
-            await command.callback(dropped, None)
+            await press(command, dropped, None)
 
         interaction = await self.fire(command)
 
@@ -575,14 +601,14 @@ class TestACooldownAndTheGitHubRoute:
     """Issue #94. The wait is still asked about after the tier, so GitHub standing in for the role
     moves nothing about who spends a turn; it moves only where a granted member's amber lands."""
 
-    def taking_turns(self, service: StubRefresh, clock: Clock, grants: FakeGrants):
+    def taking_turns(self, service: StubRefresh, clock: Clock, grants: FakeGrants) -> SlashCommand:
         return build_refresh_command(
             service, gate_with(grants), cooldown=Cooldown(REFRESH_SPACING_SECONDS, clock=clock)
         )
 
-    async def fire(self, command, member: FakeMember) -> FakeInteraction:
+    async def fire(self, command: SlashCommand, member: FakeMember) -> FakeInteraction:
         interaction = FakeInteraction(guild_id=1, channel_id=99, user=member)
-        await command.callback(interaction, None)
+        await press(command, interaction, None)
         return interaction
 
     async def test_a_member_github_turns_away_spends_nobodys_turn(self) -> None:

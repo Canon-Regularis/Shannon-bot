@@ -9,7 +9,14 @@ from typing import Protocol
 import discord
 from discord import app_commands
 
-from shannon.discord_bot.capture import CapturedMessage, captured, from_a_person, has_words
+from shannon.discord_bot.capture import (
+    CapturedMessage,
+    Said,
+    captured,
+    from_a_person,
+    has_words,
+)
+from shannon.discord_bot.invocation import DiscordInvocation
 from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.responses import reply
 from shannon.discord_bot.slash import Installable
@@ -124,7 +131,7 @@ class ShannonBot(discord.Client):
         # say so (#269).
         try:
             with contextlib.suppress(discord.HTTPException):
-                await reply(interaction, self._explain_error(error))
+                await reply(DiscordInvocation(interaction), self._explain_error(error))
         except UNREACHABLE as unreachable:
             logger.warning(
                 "could not reach Discord to answer the failed slash command: %r", unreachable
@@ -186,12 +193,15 @@ class ShannonBot(discord.Client):
         """
         return self._connected and self.is_ready()
 
-    async def on_message(self, message: discord.Message) -> None:
+    async def on_message(self, message: Said) -> None:
         """One of these for every message in every channel of every server this bot is in.
 
         The order of the checks below is the design: the set lookup rules out almost everything. A
         dropped transcript line is gone and nothing rebuilds it, so a failure here is logged with
         its traceback rather than in one line as it is in the deletion handlers below.
+
+        Discord hands this a `discord.Message`, which satisfies `Said`. `discord.Client` declares
+        no `on_message` of its own, so taking the protocol overrides nothing. Issue #207.
         """
         if self._capturing is None:
             return

@@ -17,6 +17,7 @@ from shannon.commands._permissions import REGISTER_ROLES
 from shannon.commands._replies import reply_for
 from shannon.commands._words import SIGN_IN_SETTINGS
 from shannon.db.stores.identities import ProvedAccount
+from shannon.discord_bot.invocation import DiscordInvocation
 from shannon.discord_bot.permissions import PermissionGate
 from shannon.discord_bot.responses import defer, done, owed, refused, reply
 from shannon.discord_bot.slash import SlashCommand
@@ -74,28 +75,29 @@ def build_unregister_command(
     )
     @app_commands.guild_only()
     async def unregister(interaction: discord.Interaction, repository: str) -> None:
-        guild_id = await in_a_server(interaction, "unregister", gate, REGISTER_ROLES)
+        invocation = DiscordInvocation(interaction)
+        guild_id = await in_a_server(invocation, "unregister", gate, REGISTER_ROLES)
         if guild_id is None:
             return
         if not verification.can_prove_identity:
             # The role check is above this, so somebody who could not run the command anyway is
             # not told how the deployment is configured.
-            await reply(interaction, refused(NOT_CONFIGURED))
+            await reply(invocation, refused(NOT_CONFIGURED))
             return
 
-        await defer(interaction)
+        await defer(invocation)
         # Outside the try for `/register`'s reason: only the service raises a `ShannonError`.
         proved = await verification.proved_just_now(
-            guild_id=guild_id, discord_user_id=interaction.user.id
+            guild_id=guild_id, discord_user_id=invocation.user.id
         )
         if proved is None:
             link = await verification.link_for(
                 guild_id=guild_id,
-                discord_user_id=interaction.user.id,
+                discord_user_id=invocation.user.id,
                 purpose=VerificationPurpose.UNREGISTER,
             )
             await reply(
-                interaction,
+                invocation,
                 owed(
                     "First, prove to GitHub that you can administer this repository. "
                     "Open this link in your browser and sign in - Discord checks that it is "
@@ -111,9 +113,9 @@ def build_unregister_command(
         except ShannonError as error:
             # Worded as every other command words it, so one search finds them all (#267).
             logger.warning("/unregister could not finish: %s", error.message)
-            await reply(interaction, reply_for(error, noun="repository"))
+            await reply(invocation, reply_for(error, noun="repository"))
         else:
-            await reply(interaction, done(_said(outcome)))
+            await reply(invocation, done(_said(outcome)))
 
     # `app_commands.command()` leaves the command's binding type unknown; `discord_bot/slash.py`
     # explains why `Any` is the only truthful thing to put there.

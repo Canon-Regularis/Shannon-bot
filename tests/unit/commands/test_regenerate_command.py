@@ -17,6 +17,7 @@ from shannon.commands._cooldowns import Cooldown
 from shannon.commands.regenerate import REGENERATE_SPACING_SECONDS, build_regenerate_command
 from shannon.discord_bot.errors import DiscordGatewayError
 from shannon.discord_bot.responses import OWED, REFUSED
+from shannon.discord_bot.slash import SlashCommand
 from shannon.domain.errors import RepositoryMismatchError
 from shannon.github.errors import GitHubNotFoundError
 from shannon.services.locating import NotAnItemThreadError
@@ -24,6 +25,7 @@ from shannon.services.sync.items import SyncFailedError
 from shannon.services.sync.regenerate import RegenerateOutcome
 from tests.fakes.discord_objects import FakeInteraction, FakeMember, FakeResponse
 from tests.fakes.grants import FakeGrants
+from tests.support.commands import press
 from tests.unit.commands.conftest import (
     administrator,
     default_gate,
@@ -57,7 +59,12 @@ class StubRegeneration:
         return self.outcome
 
 
-def run_it(*, service: StubRegeneration | None = None, who=None, channel_id: int | None = THREAD):
+def run_it(
+    *,
+    service: StubRegeneration | None = None,
+    who: FakeMember | None = None,
+    channel_id: int | None = THREAD,
+) -> tuple[SlashCommand, FakeInteraction, StubRegeneration]:
     service = service or StubRegeneration()
     command = build_regenerate_command(service, default_gate())
     interaction = FakeInteraction(user=who or developer(), channel_id=channel_id)
@@ -68,21 +75,21 @@ class TestWhoMayRunIt:
     async def test_a_developer_may(self) -> None:
         command, interaction, service = run_it(who=developer())
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert service.calls == [THREAD]
 
     async def test_a_project_manager_may(self) -> None:
         command, interaction, service = run_it(who=project_manager())
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert service.calls == [THREAD]
 
     async def test_an_administrator_outranks_the_configuration(self) -> None:
         command, interaction, service = run_it(who=administrator())
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert service.calls == [THREAD]
 
@@ -93,7 +100,7 @@ class TestWhoMayRunIt:
 
         command, interaction, service = run_it(who=member_with("Reviewer"))
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert "You need one of these roles" in interaction.reply
         assert service.calls == []
@@ -104,7 +111,7 @@ class TestWhereItHasToBeRun:
         command, interaction, service = run_it()
         interaction.guild_id = None
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert interaction.said == "Run this inside a server channel."
         assert service.calls == []
@@ -114,7 +121,7 @@ class TestWhereItHasToBeRun:
         works."""
         command, interaction, service = run_it(channel_id=None)
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert interaction.said == "Run this inside the item's thread."
         assert service.calls == []
@@ -124,7 +131,7 @@ class TestWhereItHasToBeRun:
         take no argument at all."""
         command, interaction, service = run_it(channel_id=4242)
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert service.calls == [4242]
 
@@ -133,7 +140,7 @@ class TestWhatItSays:
     async def test_the_ordinary_redraw(self) -> None:
         command, interaction, _ = run_it()
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert interaction.said == (
             f"Redrew acme/widget#7 from GitHub: <#{THREAD}>. Nobody was pinged."
@@ -154,7 +161,7 @@ class TestWhatItSays:
             )
         )
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert "had gone, so it has a new one: <#5555>" in interaction.reply
         assert "Nobody was pinged." in interaction.reply
@@ -174,7 +181,7 @@ class TestWhatItSays:
             )
         )
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert "could not be closed again" in interaction.reply
         assert "Manage Threads" in interaction.reply
@@ -185,7 +192,7 @@ class TestWhatItSays:
         notifications that usually go with them."""
         command, interaction, _ = run_it()
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert interaction.said.endswith("Nobody was pinged.")
 
@@ -205,7 +212,7 @@ class TestWhatItRefuses:
     ) -> None:
         command, interaction, _ = run_it(service=StubRegeneration(error=error))
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert expected in interaction.reply
 
@@ -214,7 +221,7 @@ class TestWhatItRefuses:
         and does not know which kind of item it is in until it has looked."""
         command, interaction, _ = run_it(service=StubRegeneration(error=GitHubNotFoundError("x")))
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert interaction.said == "GitHub could not find that item."
 
@@ -223,7 +230,7 @@ class TestWhatItRefuses:
             service=StubRegeneration(error=DiscordGatewayError("Discord said no"))
         )
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert interaction.reply != ""
 
@@ -233,7 +240,7 @@ class TestWhatItRefuses:
         command, interaction, _ = run_it(service=StubRegeneration(error=RuntimeError("a bug")))
 
         with pytest.raises(RuntimeError, match="a bug"):
-            await command.callback(interaction)
+            await press(command, interaction)
 
 
 class Clock:
@@ -256,14 +263,20 @@ class _TooLate(FakeResponse):
 class TestHowSoonItMayRunAgainInAThread:
     """Issue #185. One redraw per thread at a time, and the next five seconds after the last."""
 
-    def taking_turns(self, service: StubRegeneration, clock: Clock):
+    def taking_turns(self, service: StubRegeneration, clock: Clock) -> SlashCommand:
         return build_regenerate_command(
             service, default_gate(), cooldown=Cooldown(REGENERATE_SPACING_SECONDS, clock=clock)
         )
 
-    async def fire(self, command, *, channel_id: int | None = THREAD, who=None) -> FakeInteraction:
+    async def fire(
+        self,
+        command: SlashCommand,
+        *,
+        channel_id: int | None = THREAD,
+        who: FakeMember | None = None,
+    ) -> FakeInteraction:
         interaction = FakeInteraction(user=who or developer(), channel_id=channel_id)
-        await command.callback(interaction)
+        await press(command, interaction)
         return interaction
 
     async def test_the_same_thread_within_five_seconds_is_told_how_long_is_left(self) -> None:
@@ -383,7 +396,7 @@ class TestHowSoonItMayRunAgainInAThread:
         dropped = FakeInteraction(user=developer(), channel_id=THREAD)
         dropped.response = _TooLate()
         with pytest.raises(discord.NotFound):
-            await command.callback(dropped)
+            await press(command, dropped)
 
         interaction = await self.fire(command)
 
@@ -392,10 +405,10 @@ class TestHowSoonItMayRunAgainInAThread:
 
     async def test_built_without_one_it_keeps_its_own(self) -> None:
         command, first, _ = run_it()
-        await command.callback(first)
+        await press(command, first)
         second = FakeInteraction(user=developer(), channel_id=THREAD)
 
-        await command.callback(second)
+        await press(command, second)
 
         assert second.mark == OWED
 
@@ -407,16 +420,16 @@ class TestACooldownAndTheGitHubRoute:
     """Issue #94, as `/refresh` has it: GitHub standing in for the role changes nothing about who
     spends a turn, and only where a granted member's amber lands."""
 
-    def taking_turns(self, service: StubRegeneration, grants: FakeGrants):
+    def taking_turns(self, service: StubRegeneration, grants: FakeGrants) -> SlashCommand:
         return build_regenerate_command(
             service,
             gate_with(grants),
             cooldown=Cooldown(REGENERATE_SPACING_SECONDS, clock=Clock()),
         )
 
-    async def fire(self, command, who) -> FakeInteraction:
+    async def fire(self, command: SlashCommand, who: FakeMember) -> FakeInteraction:
         interaction = FakeInteraction(user=who, channel_id=THREAD)
-        await command.callback(interaction)
+        await press(command, interaction)
         return interaction
 
     async def test_a_member_github_turns_away_spends_nobodys_turn(self) -> None:

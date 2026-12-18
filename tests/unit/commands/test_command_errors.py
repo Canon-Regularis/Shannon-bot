@@ -30,7 +30,8 @@ from shannon.services.boards import BoardMovedError, BoardTakenError
 from shannon.services.linking import NoTeamsHereError
 from shannon.services.reminders.book import TooManyRemindersError
 from shannon.services.sync.one_at_a_time import ItemBusyError
-from tests.fakes.discord_objects import FakeInteraction
+from tests.fakes.discord_objects import FakeInteraction, FakeResponse
+from tests.support.commands import backstop
 
 
 def wrapped(error: Exception) -> app_commands.CommandInvokeError:
@@ -239,7 +240,7 @@ class TestTheBackstop:
         bot = ShannonBot(explain_error=reply_for)
         interaction = FakeInteraction()
 
-        await bot.tree.on_error(interaction, wrapped(RuntimeError("pool exhausted")))
+        await backstop(bot, interaction, wrapped(RuntimeError("pool exhausted")))
 
         assert interaction.said == UNEXPECTED
 
@@ -247,7 +248,7 @@ class TestTheBackstop:
         bot = ShannonBot(explain_error=reply_for)
         interaction = FakeInteraction()
 
-        await bot.tree.on_error(interaction, wrapped(NotRegisteredError("Run /register first.")))
+        await backstop(bot, interaction, wrapped(NotRegisteredError("Run /register first.")))
 
         assert interaction.said == "Run /register first."
 
@@ -256,7 +257,7 @@ class TestTheBackstop:
         bot = ShannonBot(explain_error=reply_for)
         interaction = FakeInteraction()
 
-        await bot.tree.on_error(interaction, wrapped(GitHubRateLimitError("x", retry_after=120)))
+        await backstop(bot, interaction, wrapped(GitHubRateLimitError("x", retry_after=120)))
 
         assert interaction.mark == OWED
         assert interaction.said == "GitHub's rate limit is spent. Try again in about 2 minutes."
@@ -265,9 +266,9 @@ class TestTheBackstop:
         """The handler raising would log a second traceback and still tell nobody."""
         bot = ShannonBot(explain_error=reply_for)
         interaction = FakeInteraction()
-        interaction.response.send_message = _refusing
+        interaction.response = GoneResponse()
 
-        await bot.tree.on_error(interaction, wrapped(RuntimeError("boom")))
+        await backstop(bot, interaction, wrapped(RuntimeError("boom")))
 
     async def test_it_says_which_command_failed_in_the_log(
         self, caplog: pytest.LogCaptureFixture
@@ -282,7 +283,8 @@ class TestTheBackstop:
         """
         bot = ShannonBot(explain_error=reply_for)
         with caplog.at_level("ERROR", logger="shannon.discord_bot.client"):
-            await bot.tree.on_error(
+            await backstop(
+                bot,
                 FakeInteraction(command=a_command("refresh")),
                 wrapped(RuntimeError("boom")),
             )
@@ -297,13 +299,16 @@ class TestTheBackstop:
         the name off nothing would raise inside the handler that exists to stop exactly that."""
         bot = ShannonBot(explain_error=reply_for)
         with caplog.at_level("ERROR", logger="shannon.discord_bot.client"):
-            await bot.tree.on_error(FakeInteraction(), wrapped(RuntimeError("boom")))
+            await backstop(bot, FakeInteraction(), wrapped(RuntimeError("boom")))
 
         assert "the slash command (unknown) failed" in caplog.text
 
 
-async def _refusing(*_args: object, **_kwargs: object) -> None:
-    raise discord.NotFound(MagicMock(status=404), "unknown interaction")
+class GoneResponse(FakeResponse):
+    """An interaction Discord no longer knows, which refuses every answer sent to it."""
+
+    async def send_message(self, *_args: object, **_kwargs: object) -> None:
+        raise discord.NotFound(MagicMock(status=404), "unknown interaction")
 
 
 class TestARepliesThatWouldNotFit:

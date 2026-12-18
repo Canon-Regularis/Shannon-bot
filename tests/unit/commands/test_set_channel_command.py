@@ -7,6 +7,7 @@ import pytest
 from discord import app_commands
 
 from shannon.commands.set_channel import build_set_channel_command
+from shannon.discord_bot.slash import SlashCommand
 from shannon.domain.enums import ObjectType
 from shannon.domain.errors import NotRegisteredError
 from shannon.services.channels import ChannelAssignment, PinnedKind
@@ -17,6 +18,7 @@ from tests.fakes.discord_objects import (
     FakeMember,
     FakeRole,
 )
+from tests.support.commands import press
 from tests.unit.commands.conftest import default_gate, project_manager
 
 
@@ -69,7 +71,7 @@ class StubRelocation:
         return self.outcome
 
 
-def command(service: StubChannels, relocation: StubRelocation | None = None):
+def command(service: StubChannels, relocation: StubRelocation | None = None) -> SlashCommand:
     return build_set_channel_command(
         service, relocation if relocation is not None else StubRelocation(), default_gate()
     )
@@ -98,7 +100,7 @@ async def test_a_project_manager_can_map_the_issue_channel() -> None:
     service = StubChannels()
     interaction = FakeInteraction(guild_id=1, user=project_manager())
 
-    await command(service).callback(interaction, choice("ISSUE"), text_channel())
+    await press(command(service), interaction, choice("ISSUE"), text_channel())
 
     assert service.calls == [{"guild_id": 1, "object_type": ObjectType.ISSUE, "channel_id": 4242}]
     assert "<#4242>" in interaction.reply
@@ -110,7 +112,7 @@ async def test_an_administrator_can_map_a_channel() -> None:
         guild_id=1, user=FakeMember(guild_permissions=FakeGuildPermissions(administrator=True))
     )
 
-    await command(service).callback(interaction, choice("PR"), text_channel())
+    await press(command(service), interaction, choice("PR"), text_channel())
 
     assert service.calls[0]["object_type"] is ObjectType.PR
 
@@ -119,7 +121,7 @@ async def test_a_developer_cannot_map_a_channel() -> None:
     service = StubChannels()
     interaction = FakeInteraction(guild_id=1, user=FakeMember(roles=[FakeRole("Developer")]))
 
-    await command(service).callback(interaction, choice("ISSUE"), text_channel())
+    await press(command(service), interaction, choice("ISSUE"), text_channel())
 
     assert service.calls == []
     assert "You need one of these roles to use /set_channel" in interaction.reply
@@ -138,7 +140,7 @@ async def test_replacing_a_mapping_says_how_many_threads_moved() -> None:
     relocation = StubRelocation(RelocationOutcome(moved=7, failed=0, left=0))
     interaction = FakeInteraction(guild_id=1, user=project_manager())
 
-    await command(service, relocation).callback(interaction, choice("ISSUE"), text_channel())
+    await press(command(service, relocation), interaction, choice("ISSUE"), text_channel())
 
     assert "7 threads already open moved there too" in interaction.reply
     assert "links to its replacement and is locked" in interaction.reply
@@ -151,9 +153,7 @@ async def test_nothing_left_behind_says_so_rather_than_nothing() -> None:
     """Silence would read as the command having done only half its job."""
     interaction = FakeInteraction(guild_id=1, user=project_manager())
 
-    await command(StubChannels(replaced=1111)).callback(
-        interaction, choice("ISSUE"), text_channel()
-    )
+    await press(command(StubChannels(replaced=1111)), interaction, choice("ISSUE"), text_channel())
 
     assert "No threads were left in another channel." in interaction.reply
 
@@ -162,7 +162,7 @@ async def test_a_run_that_could_not_finish_says_to_run_it_again() -> None:
     relocation = StubRelocation(RelocationOutcome(moved=10, failed=0, left=4))
     interaction = FakeInteraction(guild_id=1, user=project_manager())
 
-    await command(StubChannels(), relocation).callback(interaction, choice("ISSUE"), text_channel())
+    await press(command(StubChannels(), relocation), interaction, choice("ISSUE"), text_channel())
 
     assert "4 are still in another channel, so run /set_channel again" in interaction.reply
 
@@ -171,7 +171,7 @@ async def test_one_thread_left_is_not_told_it_are_still_anywhere() -> None:
     relocation = StubRelocation(RelocationOutcome(moved=1, failed=0, left=1))
     interaction = FakeInteraction(guild_id=1, user=project_manager())
 
-    await command(StubChannels(), relocation).callback(interaction, choice("ISSUE"), text_channel())
+    await press(command(StubChannels(), relocation), interaction, choice("ISSUE"), text_channel())
 
     assert "1 thread already open moved" in interaction.reply
     assert "1 is still in another channel" in interaction.reply
@@ -181,7 +181,7 @@ async def test_failures_are_named_as_part_of_what_is_left() -> None:
     relocation = StubRelocation(RelocationOutcome(moved=2, failed=3, left=3))
     interaction = FakeInteraction(guild_id=1, user=project_manager())
 
-    await command(StubChannels(), relocation).callback(interaction, choice("ISSUE"), text_channel())
+    await press(command(StubChannels(), relocation), interaction, choice("ISSUE"), text_channel())
 
     assert "3 are still in another channel" in interaction.reply
     assert "3 could not be moved just now and are among those" in interaction.reply
@@ -198,8 +198,8 @@ class TestARunThatMovedNothing:
         relocation = StubRelocation(RelocationOutcome(moved=0, failed=2, left=2))
         interaction = FakeInteraction(guild_id=1, user=project_manager())
 
-        await command(StubChannels(), relocation).callback(
-            interaction, choice("ISSUE"), text_channel(4242)
+        await press(
+            command(StubChannels(), relocation), interaction, choice("ISSUE"), text_channel(4242)
         )
 
         assert interaction.said == (
@@ -213,8 +213,8 @@ class TestARunThatMovedNothing:
         relocation = StubRelocation(RelocationOutcome(moved=0, failed=0, left=3))
         interaction = FakeInteraction(guild_id=1, user=project_manager())
 
-        await command(StubChannels(), relocation).callback(
-            interaction, choice("ISSUE"), text_channel(4242)
+        await press(
+            command(StubChannels(), relocation), interaction, choice("ISSUE"), text_channel(4242)
         )
 
         assert interaction.said == (
@@ -227,8 +227,8 @@ class TestARunThatMovedNothing:
         relocation = StubRelocation(RelocationOutcome(moved=0, failed=1, left=1))
         interaction = FakeInteraction(guild_id=1, user=project_manager())
 
-        await command(StubChannels(), relocation).callback(
-            interaction, choice("ISSUE"), text_channel()
+        await press(
+            command(StubChannels(), relocation), interaction, choice("ISSUE"), text_channel()
         )
 
         assert "None of the threads already open moved. 1 is still" in interaction.reply
@@ -242,8 +242,8 @@ async def test_a_relocation_that_failed_still_reports_the_mapping_as_written() -
     relocation = StubRelocation(error=NotRegisteredError("This server has no repository yet."))
     interaction = FakeInteraction(guild_id=1, user=project_manager())
 
-    await command(StubChannels(), relocation).callback(
-        interaction, choice("ISSUE"), text_channel(4242)
+    await press(
+        command(StubChannels(), relocation), interaction, choice("ISSUE"), text_channel(4242)
     )
 
     assert interaction.said.startswith("Issues for Canon-Regularis/Shannon-bot will now appear")
@@ -254,7 +254,7 @@ async def test_it_names_the_new_channel_and_the_kind_of_item() -> None:
     service = StubChannels(replaced=1111)
     interaction = FakeInteraction(guild_id=1, user=project_manager())
 
-    await command(service).callback(interaction, choice("ISSUE"), text_channel(4242))
+    await press(command(service), interaction, choice("ISSUE"), text_channel(4242))
 
     assert interaction.said.startswith("Issues for Canon-Regularis/Shannon-bot will now appear")
     assert "<#4242>" in interaction.reply
@@ -267,7 +267,7 @@ async def test_remapping_to_the_same_channel_still_moves_what_was_left_behind() 
     relocation = StubRelocation(RelocationOutcome(moved=3, failed=0, left=0))
     interaction = FakeInteraction(guild_id=1, user=project_manager())
 
-    await command(service, relocation).callback(interaction, choice("ISSUE"), text_channel(4242))
+    await press(command(service, relocation), interaction, choice("ISSUE"), text_channel(4242))
 
     assert relocation.calls == [
         {"guild_id": 1, "object_type": ObjectType.ISSUE, "channel_id": 4242}
@@ -279,7 +279,7 @@ async def test_a_forum_channel_is_accepted() -> None:
     service = StubChannels()
     interaction = FakeInteraction(guild_id=1, user=project_manager())
 
-    await command(service).callback(interaction, choice("ISSUE"), forum_channel())
+    await press(command(service), interaction, choice("ISSUE"), forum_channel())
 
     assert service.calls[0]["channel_id"] == 7777
 
@@ -293,9 +293,7 @@ async def test_a_forum_that_demands_a_tag_is_refused_here_rather_than_behind_the
     service = StubChannels()
     interaction = FakeInteraction(guild_id=1, user=project_manager())
 
-    await command(service).callback(
-        interaction, choice("ISSUE"), forum_channel(requires_a_tag=True)
-    )
+    await press(command(service), interaction, choice("ISSUE"), forum_channel(requires_a_tag=True))
 
     assert service.calls == [], "it was mapped to a channel that will refuse every thread"
     assert "Require Tags" in interaction.reply
@@ -307,7 +305,7 @@ async def test_a_channel_that_cannot_hold_threads_is_refused() -> None:
     voice.id = 5555
     interaction = FakeInteraction(guild_id=1, user=project_manager())
 
-    await command(service).callback(interaction, choice("ISSUE"), voice)
+    await press(command(service), interaction, choice("ISSUE"), voice)
 
     assert service.calls == []
     assert "Threads cannot be opened in <#5555>." in interaction.said
@@ -319,7 +317,7 @@ async def test_an_unregistered_server_is_told_to_register_first() -> None:
     )
     interaction = FakeInteraction(guild_id=1, user=project_manager())
 
-    await command(service).callback(interaction, choice("ISSUE"), text_channel())
+    await press(command(service), interaction, choice("ISSUE"), text_channel())
 
     assert interaction.said == "This server has no repository yet. Run /register first."
 
@@ -328,7 +326,7 @@ async def test_running_outside_a_guild_is_refused() -> None:
     service = StubChannels()
     interaction = FakeInteraction(guild_id=None, user=project_manager())
 
-    await command(service).callback(interaction, choice("ISSUE"), text_channel())
+    await press(command(service), interaction, choice("ISSUE"), text_channel())
 
     assert service.calls == []
     assert interaction.said == "Run this inside a server channel."
@@ -369,7 +367,7 @@ class TestAKindLeftWhereItWas:
         service = StubChannels(pinned=(PinnedKind(ObjectType.ISSUE, 98),))
         interaction = FakeInteraction(guild_id=1, user=project_manager())
 
-        await command(service).callback(interaction, choice("PR"), text_channel())
+        await press(command(service), interaction, choice("PR"), text_channel())
 
         assert "Issues stay in <#98>" in interaction.reply
         assert "/set_channel issues moves them" in interaction.reply
@@ -381,7 +379,7 @@ class TestAKindLeftWhereItWas:
         relocation = StubRelocation(error=NotRegisteredError("gone"))
         interaction = FakeInteraction(guild_id=1, user=project_manager())
 
-        await command(service, relocation).callback(interaction, choice("PR"), text_channel())
+        await press(command(service, relocation), interaction, choice("PR"), text_channel())
 
         assert "Issues stay in <#98>" in interaction.reply
         assert "left where they are" in interaction.reply
@@ -390,6 +388,6 @@ class TestAKindLeftWhereItWas:
         """The commonest case by far: every kind already has a channel of its own."""
         interaction = FakeInteraction(guild_id=1, user=project_manager())
 
-        await command(StubChannels()).callback(interaction, choice("PR"), text_channel())
+        await press(command(StubChannels()), interaction, choice("PR"), text_channel())
 
         assert "stay in" not in interaction.reply

@@ -31,6 +31,7 @@ import discord
 from discord import app_commands
 
 from shannon.commands._guards import server_of
+from shannon.discord_bot.invocation import DiscordInvocation
 from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.responses import defer, reply
 from shannon.discord_bot.slash import SlashCommand
@@ -75,15 +76,16 @@ def build_linked_command(service: RemembersWhoIsLinked, linking: OffersLinks) ->
     )
     @app_commands.guild_only()
     async def linked(interaction: discord.Interaction) -> None:
-        guild_id = await server_of(interaction)
+        invocation = DiscordInvocation(interaction)
+        guild_id = await server_of(invocation)
         if guild_id is None:
             return
 
-        await defer(interaction)
-        standing = await service.standing(guild_id=guild_id, discord_user_id=interaction.user.id)
+        await defer(invocation)
+        standing = await service.standing(guild_id=guild_id, discord_user_id=invocation.user.id)
         # An answer to a question carries no mark, as `/mentions` reading its setting carries
         # none: a tick would claim that something changed, and nothing did.
-        await reply(interaction, Panel.of_text(_said(standing, linking.can_prove_identity)))
+        await reply(invocation, Panel.of_text(_said(standing, linking.can_prove_identity)))
 
     # `app_commands.command()` leaves the command's binding type unknown; one line here rather
     # than a suppression over the whole file.

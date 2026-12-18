@@ -114,6 +114,12 @@ layers. Four tests hold what a contract cannot say. These things hold it:
 - Libraries stay in their layer:
   - FastAPI is only used by `api/`, `runtime/` and `main.py`.
   - discord.py is only imported by `discord_bot/` and `commands/`.
+  - Inside `commands/`, only the functions discord.py calls name it: a command's callback and an
+    autocomplete. The callback wraps its interaction once in a `DiscordInvocation`
+    ([discord_bot/invocation.py](shannon/discord_bot/invocation.py)), and the guards, the replies
+    and every helper take that. A test checks it
+    ([test_only_callbacks_name_discord.py](tests/unit/commands/test_only_callbacks_name_discord.py))
+    (#207).
   - No command imports SQLAlchemy.
 - When a lower layer needs something from a higher one, the higher one hands it in. For example,
   the bot is given its error translator (`reply_for` in
@@ -225,7 +231,14 @@ repeat.
 
 Take `/pr <link>` ([commands/sync_link.py](shannon/commands/sync_link.py)):
 
-1. A shared guard ([commands/_guards.py](shannon/commands/_guards.py)) checks that the command was
+1. Discord calls the command's callback with a `discord.Interaction`. The callback wraps it in a
+   `DiscordInvocation`, an `Invocation` that offers only what the commands read: who ran it,
+   where, and the way to answer. Everything below takes the `Invocation`, so a test hands the
+   same code a stand-in (#207).
+   - Not a protocol the interaction satisfies by itself. pyright cannot match one: the
+     interaction's `response` is a discord.py descriptor, and pyright compares the descriptor
+     rather than what reading it returns. The wrapper reads it, and hands on what it read.
+2. A shared guard ([commands/_guards.py](shannon/commands/_guards.py)) checks that the command was
    run in a server. Then it asks the permission gate
    ([discord_bot/permissions.py](shannon/discord_bot/permissions.py)) whether the member holds the
    tier the command needs.
@@ -246,10 +259,10 @@ Take `/pr <link>` ([commands/sync_link.py](shannon/commands/sync_link.py)):
      is let through on the role, unless `SHANNON_REQUIRE_PROVED_LINKS` is on. If GitHub cannot
      be reached, the role decides (#158).
    - `/pr` changes nothing on GitHub, so it skips the second question.
-2. The command calls a service. Here, `ManualSync`
+3. The command calls a service. Here, `ManualSync`
    ([services/sync/manual.py](shannon/services/sync/manual.py)) reads the item from GitHub's REST
    API. Then it calls the same `ItemSyncService.sync` as the worker.
-3. If the service raises a `ShannonError` (the bot's own error type), `reply_for`
+4. If the service raises a `ShannonError` (the bot's own error type), `reply_for`
    ([commands/_replies.py](shannon/commands/_replies.py)) turns the error into the reply the
    member sees.
 
@@ -471,9 +484,11 @@ it. Building on the server would ship something nobody tested and use a small se
 CI tested ([Dockerfile](Dockerfile)).
 
 **Two strict type checkers and 100% branch coverage.** Editors run Pyright, and CI runs Pyright and
-mypy, so an error in the editor is an error in CI. The coverage number is a floor, not a target:
-statement and branch coverage are both 100% today, so anything under it is a regression
-([pyproject.toml](pyproject.toml)).
+mypy, so an error in the editor is an error in CI. Neither checker skips any file, and a test
+keeps it that way
+([test_the_checker_exemption_lists.py](tests/unit/test_the_checker_exemption_lists.py)). The
+coverage number is a floor, not a target: statement and branch coverage are both 100% today, so
+anything under it is a regression ([pyproject.toml](pyproject.toml)).
 
 **`/health` reports work, not just that the port is open.** With a dead worker or a dropped gateway,
 the endpoint still accepts deliveries, and no work for Discord gets done
@@ -525,9 +540,7 @@ Issues #205 to #226 carry the `awaiting re-write` label. The label means: ignore
 were written with an LLM and nobody has agreed them yet. They are listed so you know what may come
 later. Do not start one until it has been rewritten and agreed.
 
-- **Architecture and typing:** protocols for the commands' discord.py use (#207), after which the
-  command tests, the last files on the type-checker exemption lists, can leave them (#205); make
-  the two lists match (#206); split large modules (#208, #210); shorten `_commands`' signature
+- **Architecture and typing:** split large modules (#208, #210); shorten `_commands`' signature
   (#209).
 - **Running it:** off-site backups (#211) and restore checks (#212); recovery targets and a runbook
   (#213); a leader for board polling (#214); more than one worker (#215).

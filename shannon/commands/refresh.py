@@ -11,6 +11,7 @@ from shannon.commands._guards import in_a_server, its_turn
 from shannon.commands._permissions import SYNC_ROLES
 from shannon.commands._replies import reply_for
 from shannon.commands._words import NOBODY_PINGED
+from shannon.discord_bot.invocation import DiscordInvocation
 from shannon.discord_bot.permissions import PermissionGate
 from shannon.discord_bot.responses import defer, done, reply
 from shannon.discord_bot.slash import SlashCommand
@@ -87,28 +88,29 @@ def build_refresh_command(
     async def refresh(
         interaction: discord.Interaction, scope: app_commands.Choice[str] | None = None
     ) -> None:
-        guild_id = await in_a_server(interaction, "refresh", gate, SYNC_ROLES)
+        invocation = DiscordInvocation(interaction)
+        guild_id = await in_a_server(invocation, "refresh", gate, SYNC_ROLES)
         if guild_id is None:
             return
 
         wanted = RefreshScope.EVERYTHING if scope is None else RefreshScope(scope.value)
 
-        if not await its_turn(interaction, turns, guild_id, _not_yet):
+        if not await its_turn(invocation, turns, guild_id, _not_yet):
             return
         # Every way out finishes the run, a failure included, which starts the wait just the same.
         # The work a failed run did is spent either way, and a run that never ended would hold
         # the server until a restart.
         try:
-            await defer(interaction)
+            await defer(invocation)
             try:
                 outcome = await service.refresh(guild_id=guild_id, scope=wanted)
             except ShannonError as error:
                 # `repository` rather than a kind: an item that fails is counted rather than
                 # raised, so what reaches here is about the repository or about GitHub.
                 logger.warning("/refresh could not finish: %s", error.message)
-                await reply(interaction, reply_for(error, noun="repository"))
+                await reply(invocation, reply_for(error, noun="repository"))
             else:
-                await reply(interaction, done(_said(outcome, _KINDS[wanted])))
+                await reply(invocation, done(_said(outcome, _KINDS[wanted])))
         finally:
             turns.finish(guild_id)
 

@@ -6,6 +6,7 @@ import discord
 from discord import app_commands
 
 from shannon.commands._guards import server_of
+from shannon.discord_bot.invocation import DiscordInvocation
 from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.responses import defer, done, reply
 from shannon.discord_bot.slash import SlashCommand
@@ -65,27 +66,28 @@ def build_mentions_command(service: RemembersWhoWantsPinging) -> SlashCommand:
     async def mentions(
         interaction: discord.Interaction, state: app_commands.Choice[str] | None = None
     ) -> None:
-        guild_id = await server_of(interaction)
+        invocation = DiscordInvocation(interaction)
+        guild_id = await server_of(invocation)
         if guild_id is None:
             return
 
-        await defer(interaction)
+        await defer(invocation)
         if state is None:
             wanted = await service.wants_mentions(
-                guild_id=guild_id, discord_user_id=interaction.user.id
+                guild_id=guild_id, discord_user_id=invocation.user.id
             )
         else:
             wanted = state.value == "on"
             await service.set_mentions(
                 guild_id=guild_id,
-                discord_user_id=interaction.user.id,
+                discord_user_id=invocation.user.id,
                 wanted=wanted,
             )
 
         said = _ON if wanted else _OFF + _STILL_REACHES_YOU
         # Reading the setting carries no mark. The three of them say what became of a change
         # and this made none; a tick on an answer to a question would be claiming one.
-        await reply(interaction, Panel.of_text(said) if state is None else done(said))
+        await reply(invocation, Panel.of_text(said) if state is None else done(said))
 
     # `app_commands.command()` leaves the command's binding type unknown; one line here rather
     # than a suppression over the whole file.

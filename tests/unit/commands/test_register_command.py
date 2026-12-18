@@ -10,6 +10,7 @@ from shannon.commands._replies import words_for
 from shannon.commands.register import build_register_command
 from shannon.discord_bot.permissions import PermissionGate
 from shannon.discord_bot.responses import REFUSED
+from shannon.discord_bot.slash import SlashCommand
 from shannon.domain.enums import VerificationPurpose
 from shannon.domain.errors import DuplicateRegistrationError, UnparseableLinkError
 from shannon.github.errors import GitHubNotFoundError, GitHubRateLimitError, GitHubUnavailableError
@@ -19,6 +20,7 @@ from tests.fakes.discord_objects import (
     FakeMember,
 )
 from tests.fakes.grants import FakeGrants
+from tests.support.commands import press
 from tests.unit.commands.conftest import (
     FakeVerification,
     administrator,
@@ -61,7 +63,7 @@ def command(
     service: StubRegistration,
     verification: FakeVerification | None = None,
     gate: PermissionGate | None = None,
-):
+) -> SlashCommand:
     """Proved by default, so every test that is not about #135 reads as it always did."""
     return build_register_command(
         service,
@@ -77,7 +79,7 @@ async def run(
     verification: FakeVerification | None = None,
 ) -> FakeInteraction:
     interaction = FakeInteraction(guild_id=1, channel_id=99, user=member)
-    await command(service, verification).callback(interaction, link)
+    await press(command(service, verification), interaction, link)
     return interaction
 
 
@@ -184,7 +186,7 @@ async def test_running_outside_a_guild_is_refused() -> None:
     service = StubRegistration()
     interaction = FakeInteraction(guild_id=None, channel_id=None, user=administrator())
 
-    await command(service).callback(interaction, LINK)
+    await press(command(service), interaction, LINK)
 
     assert service.calls == []
     assert interaction.said == "Run this inside a server channel."
@@ -194,7 +196,7 @@ async def test_the_command_defers_before_doing_slow_work() -> None:
     service = StubRegistration()
     interaction = FakeInteraction(guild_id=1, channel_id=99, user=project_manager())
 
-    await command(service).callback(interaction, LINK)
+    await press(command(service), interaction, LINK)
 
     assert interaction.response.deferred is True
     assert interaction.followup.messages != []
@@ -204,7 +206,7 @@ async def test_a_rejected_user_is_answered_without_deferring() -> None:
     service = StubRegistration()
     interaction = FakeInteraction(guild_id=1, channel_id=99, user=developer())
 
-    await command(service).callback(interaction, LINK)
+    await press(command(service), interaction, LINK)
 
     assert interaction.response.deferred is False
     assert interaction.response.messages != []
@@ -222,7 +224,7 @@ async def test_registering_where_threads_cannot_be_opened_is_refused() -> None:
         guild_id=1, channel_id=99, user=project_manager(), channel=MagicMock(spec=discord.Thread)
     )
 
-    await command(service).callback(interaction, LINK)
+    await press(command(service), interaction, LINK)
 
     assert "text or forum channel" in interaction.reply
     assert service.calls == []
@@ -242,7 +244,7 @@ async def test_a_forum_channel_is_accepted() -> None:
         guild_id=1, channel_id=99, user=project_manager(), channel=forum_channel()
     )
 
-    await command(service).callback(interaction, LINK)
+    await press(command(service), interaction, LINK)
 
     assert service.calls == [{"guild_id": 1, "channel_id": 99, "link": LINK, "login": "octocat"}]
 
@@ -261,7 +263,7 @@ async def test_a_forum_that_demands_a_tag_is_refused_while_somebody_is_looking()
         channel=forum_channel(requires_a_tag=True),
     )
 
-    await command(service).callback(interaction, LINK)
+    await press(command(service), interaction, LINK)
 
     assert service.calls == [], "it registered a channel that will refuse every thread"
     assert "Require Tags" in interaction.reply
@@ -355,7 +357,7 @@ class TestGitHubNeverStandsInForTheRole:
         service = StubRegistration()
         verification = FakeVerification()
         interaction = FakeInteraction(guild_id=1, channel_id=99, user=FakeMember())
-        await command(service, verification, gate_with(grants)).callback(interaction, LINK)
+        await press(command(service, verification, gate_with(grants)), interaction, LINK)
 
         assert grants.asked == [], "GitHub was asked about a grant that could never apply"
         assert interaction.response.deferred is False

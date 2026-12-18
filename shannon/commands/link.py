@@ -34,6 +34,8 @@ from discord import app_commands
 from shannon.commands._guards import server_of
 from shannon.commands._permissions import REGISTER_ROLES
 from shannon.commands._words import SIGN_IN_SETTINGS
+from shannon.discord_bot.errors import DiscordGatewayError
+from shannon.discord_bot.invocation import DiscordInvocation, Invocation
 from shannon.discord_bot.permissions import PermissionGate
 from shannon.discord_bot.responses import defer, in_the_channel, owed, refused, reply
 from shannon.discord_bot.slash import SlashCommand
@@ -72,15 +74,16 @@ class ProvesIdentity(Protocol):
 
 
 def build_link_command(verification: ProvesIdentity, gate: PermissionGate) -> SlashCommand:
-    """Gated for one of its two halves, and no try/except.
+    """Gated for one of its two halves, and no try/except around the service.
 
     It keeps a `gate` parameter, so `_permissions.UNGATED` stays a list of commands anybody may
     run whatever the arguments, and the tier this applies is held by the command's own tests
     rather than by that table.
 
-    Nothing on this path raises a `ShannonError`: there is no login to doubt any more, which is
-    what taking the argument away bought. A clause catching one would be a branch nothing can
-    exercise under a coverage floor of a hundred per cent.
+    Nothing the service does raises a `ShannonError`: there is no login to doubt any more, which
+    is what taking the argument away bought. A clause catching one would be a branch nothing can
+    exercise under a coverage floor of a hundred per cent. The one `ShannonError` caught here is
+    Discord refusing the public note, which `_ask_them` answers for.
     """
 
     @app_commands.command(
@@ -89,30 +92,31 @@ def build_link_command(verification: ProvesIdentity, gate: PermissionGate) -> Sl
     @app_commands.describe(member="Ask somebody else to connect theirs, in this channel")
     @app_commands.guild_only()
     async def link(interaction: discord.Interaction, member: discord.Member | None = None) -> None:
-        guild_id = await server_of(interaction)
+        invocation = DiscordInvocation(interaction)
+        guild_id = await server_of(invocation)
         if guild_id is None:
             return
 
         # Above the branch, because neither half works without it: a deployment that cannot run
         # the round trip cannot link anybody, so asking somebody to go and try is no kinder.
         if not verification.can_prove_identity:
-            await reply(interaction, refused(NOT_CONFIGURED))
+            await reply(invocation, refused(NOT_CONFIGURED))
             return
 
         # On identity rather than on presence. Naming yourself is a self-link, or somebody who
         # typed their own name would be refused for something they are allowed to do.
-        if member is not None and member.id != interaction.user.id:
-            await _ask_them(interaction, member, gate)
+        if member is not None and member.id != invocation.user.id:
+            await _ask_them(invocation, member.id, gate)
             return
 
-        await defer(interaction)
+        await defer(invocation)
         url = await verification.link_for(
             guild_id=guild_id,
-            discord_user_id=interaction.user.id,
+            discord_user_id=invocation.user.id,
             purpose=VerificationPurpose.LINK,
         )
         await reply(
-            interaction,
+            invocation,
             owed(
                 "Open this link in your browser and sign in to GitHub. Discord checks that it is "
                 f"you first.\n{url}"
@@ -124,9 +128,7 @@ def build_link_command(verification: ProvesIdentity, gate: PermissionGate) -> Sl
     return link  # pyright: ignore[reportUnknownVariableType]
 
 
-async def _ask_them(
-    interaction: discord.Interaction, member: discord.Member, gate: PermissionGate
-) -> None:
+async def _ask_them(invocation: Invocation, member_id: int, gate: PermissionGate) -> None:
     """Ask somebody else to connect their account, and issue nothing.
 
     The note is public because it is addressed to them, and they are not the one watching for a
@@ -137,21 +139,21 @@ async def _ask_them(
     # server lets it elsewhere (issue #94). The note has to be this interaction's first response,
     # since a public message can be nothing else, and asking GitHub means deferring first. After
     # a private defer, sending the note raises `InteractionResponded`, which is not the
-    # `HTTPException` caught below, so the member would be told nothing at all.
-    if not gate.allows(interaction.user, REGISTER_ROLES):
-        await reply(interaction, refused(gate.denial("link", REGISTER_ROLES)))
+    # `DiscordGatewayError` caught below, so the member would be told nothing at all.
+    if not gate.allows(invocation.user, REGISTER_ROLES):
+        await reply(invocation, refused(gate.denial("link", REGISTER_ROLES)))
         return
 
     try:
         await in_the_channel(
-            interaction,
-            f"<@{member.id}> — this server mirrors GitHub, and connecting your account is how "
+            invocation,
+            f"<@{member_id}> — this server mirrors GitHub, and connecting your account is how "
             "its messages reach you by name. Run /link here to do it: you will get a "
             "private link to sign in with, and clicking it is the whole of it.",
         )
-    except discord.HTTPException as refusal:
+    except DiscordGatewayError as refusal:
         # An ephemeral reply always lands and a public one needs Send Messages, so this is the
         # one refusal this command has to answer for. Left to the tree's handler it would read
         # as "Something went wrong here", and the person owed an explanation would get none.
-        logger.warning("could not ask %s to link in the channel: %s", member.id, refusal)
-        await reply(interaction, refused(CANNOT_POST))
+        logger.warning("could not ask %s to link in the channel: %s", member_id, refusal)
+        await reply(invocation, refused(CANNOT_POST))

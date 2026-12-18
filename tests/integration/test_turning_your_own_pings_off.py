@@ -10,11 +10,13 @@ from __future__ import annotations
 import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from shannon.container import Container
 from shannon.db.models import Repository
 from shannon.db.stores.user_links import UserLinkStore
 from shannon.services.mentions import MentionPreferences
 from tests.fakes.discord_objects import FakeGuildPermissions, FakeInteraction, FakeMember
 from tests.fakes.threads import FakeThreadGateway
+from tests.support.commands import press, runnable
 from tests.support.stack import build_stack
 
 pytestmark = pytest.mark.integration
@@ -22,16 +24,18 @@ pytestmark = pytest.mark.integration
 ALICE = 555
 
 
-async def run_mentions(container, state: str | None, *, user_id: int = ALICE) -> str:
+async def run_mentions(container: Container, state: str | None, *, user_id: int = ALICE) -> str:
     """The real command out of the real container, with no roles on the member running it."""
-    command = next(c for c in container.commands if c.name == "mentions")
+    command = next(c for c in runnable(container.commands) if c.name == "mentions")
     interaction = FakeInteraction(
         user=FakeMember(id=user_id, roles=[], guild_permissions=FakeGuildPermissions())
     )
     choice = None
     if state is not None:
-        choice = next(c for c in command._params["state"].choices if c.value == state)
-    await command.callback(interaction, choice)
+        parameter = command.get_parameter("state")
+        assert parameter is not None, "/mentions has no state option"
+        choice = next(c for c in parameter.choices if c.value == state)
+    await press(command, interaction, choice)
     return interaction.reply
 
 

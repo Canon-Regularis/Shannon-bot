@@ -304,9 +304,9 @@ class TestStaleness:
 def an_issue(title: str, *, number: int = 1) -> IssueSnapshot:
     """The least an issue can be, for the properties that are only about one of its fields.
 
-    Written out rather than splatted from a dict: this file is not on either checker's ratchet, so
-    a `**overrides` of `object` would have needed a suppression to pass, and a suppression is the
-    thing the ratchet exists to stop being added.
+    Written out rather than splatted from a dict: both checkers gate this file, so a
+    `**overrides` of `object` would have needed a suppression to pass, and a suppression is the
+    thing strict checking exists to stop being added.
     """
     return IssueSnapshot(
         repository=REPO,

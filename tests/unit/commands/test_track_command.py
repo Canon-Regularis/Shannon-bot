@@ -9,9 +9,7 @@ tested beside it.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import cast
 
-import discord
 import pytest
 from discord import app_commands
 
@@ -24,6 +22,7 @@ from shannon.domain.tracking import HAPPENS_TO, TrackedEvent, Tracking
 from shannon.services.locating import NotAnItemThreadError
 from shannon.services.tracking import NOT_AN_ITEM_THREAD, ThreadLines
 from tests.fakes.discord_objects import FakeInteraction, FakeMember
+from tests.support.commands import press
 from tests.unit.commands.conftest import (
     administrator,
     default_gate,
@@ -85,20 +84,14 @@ async def fire(
     channel_id: int | None = THREAD,
     guild_id: int | None = 1,
 ) -> FakeInteraction:
-    """Run the command, with discord.py's typing answered once rather than at every call.
-
-    `app_commands.Command` declares its parameters as `...`, which pyright reads as a definite
-    arity, and the interaction is a stand-in for the real one. One suppression with its reason
-    beside it leaves this file gated.
-    """
+    """Run the command, with each choice made the way Discord hands it over."""
     caller = who or developer()
     caller.id = ALICE
     interaction = FakeInteraction(user=caller, channel_id=channel_id, guild_id=guild_id)
     command: SlashCommand = build_track_command(service, default_gate())
     picked = None if event is None else app_commands.Choice(name=event, value=event)
     turned = None if state is None else app_commands.Choice(name=state, value=state)
-    theirs = cast(discord.Interaction, interaction)
-    await command.callback(theirs, picked, turned)  # type: ignore[arg-type]  # pyright: ignore[reportCallIssue]
+    await press(command, interaction, picked, turned)
     return interaction
 
 

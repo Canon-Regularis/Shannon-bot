@@ -24,6 +24,7 @@ from discord import app_commands
 from shannon.commands._guards import in_a_thread
 from shannon.commands._permissions import SYNC_ROLES
 from shannon.commands._replies import reply_for
+from shannon.discord_bot.invocation import DiscordInvocation
 from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.permissions import PermissionGate
 from shannon.discord_bot.responses import defer, done, refused, reply
@@ -117,16 +118,17 @@ def build_track_command(service: ChoosesWhatAThreadIsTold, gate: PermissionGate)
     ) -> None:
         # Both optional, as `/refresh`'s scope is, so a registration Discord still holds from
         # before a kind was added falls back to reading rather than refusing to run.
-        where = await in_a_thread(interaction, "track", gate, SYNC_ROLES)
+        invocation = DiscordInvocation(interaction)
+        where = await in_a_thread(invocation, "track", gate, SYNC_ROLES)
         if where is None:
             return
         if event is None and state is not None:
-            await reply(interaction, refused(NO_KIND))
+            await reply(invocation, refused(NO_KIND))
             return
 
         kind = None if event is None else TrackedEvent(event.value)
         wanted = None if state is None else state.value == "on"
-        await defer(interaction)
+        await defer(invocation)
         try:
             if kind is None or wanted is None:
                 lines = await service.told(thread_id=where.channel_id)
@@ -135,13 +137,13 @@ def build_track_command(service: ChoosesWhatAThreadIsTold, gate: PermissionGate)
                     thread_id=where.channel_id,
                     event=kind,
                     wanted=wanted,
-                    by=interaction.user.id,
+                    by=invocation.user.id,
                 )
         except ShannonError as error:
             logger.warning("choosing which lines a thread is told failed: %s", error.message)
-            await reply(interaction, reply_for(error))
+            await reply(invocation, reply_for(error))
             return
-        await reply(interaction, _answer(lines, kind, wanted))
+        await reply(invocation, _answer(lines, kind, wanted))
 
     # `app_commands.command()` leaves the command's binding type unknown, which
     # `discord_bot/slash.py` argues `Any` is the only truthful thing to put in.
