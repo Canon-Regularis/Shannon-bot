@@ -13,7 +13,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from typing import cast
 from unittest.mock import MagicMock
 
 import discord
@@ -30,6 +29,7 @@ from shannon.github import people
 from shannon.services.reminders.book import TooManyRemindersError
 from tests.fakes.discord_objects import FakeInteraction, FakeMember
 from tests.fakes.grants import FakeGrants
+from tests.support.commands import press
 from tests.unit.commands.conftest import (
     administrator,
     default_gate,
@@ -87,27 +87,6 @@ class FakeReminders:
         return DUE
 
 
-async def fire(
-    command: SlashCommand,
-    interaction: FakeInteraction,
-    member: FakeMember,
-    *,
-    days: int = 0,
-    hours: int = 0,
-    minutes: int = 0,
-    message: str | None = None,
-) -> None:
-    """Run the command, with discord.py's typing answered once rather than at every call.
-
-    The interaction and the member are stand-ins, so they are cast to the real ones, and
-    `app_commands.Command` declares its parameters as `...`, which pyright reads as a definite
-    arity. One suppression with its reason beside it leaves this file gated.
-    """
-    theirs = cast(discord.Interaction, interaction)
-    them = cast(discord.Member, member)
-    await command.callback(theirs, them, days, hours, minutes, message)  # type: ignore[arg-type]  # pyright: ignore[reportCallIssue]
-
-
 def person(
     member_id: int, *, bot: bool = False, sees: discord.Permissions | None = None
 ) -> FakeMember:
@@ -141,7 +120,7 @@ class TestRemindingYourself:
         remind, reminders = command()
         interaction = ran_by(FakeMember())
 
-        await fire(remind, interaction, person(ALICE), hours=3, message="look at the river")
+        await press(remind, interaction, person(ALICE), hours=3, message="look at the river")
         await deletes.settle()
 
         assert interaction.mark == SUCCEEDED
@@ -161,14 +140,14 @@ class TestRemindingYourself:
     async def test_with_nothing_to_say_it_says_nothing(self) -> None:
         remind, reminders = command()
 
-        await fire(remind, ran_by(), person(ALICE), minutes=1)
+        await press(remind, ran_by(), person(ALICE), minutes=1)
 
         assert reminders.added[0]["message"] is None
 
     async def test_the_time_given_is_added_up_exactly(self) -> None:
         remind, reminders = command()
 
-        await fire(remind, ran_by(), person(ALICE), days=365, hours=23, minutes=59)
+        await press(remind, ran_by(), person(ALICE), days=365, hours=23, minutes=59)
 
         assert reminders.added[0]["after"] == timedelta(days=365, hours=23, minutes=59)
 
@@ -186,7 +165,7 @@ class TestRemindingYourself:
     ) -> None:
         remind, reminders = command()
 
-        await fire(remind, ran_by(), person(ALICE), days=days, hours=hours, minutes=minutes)
+        await press(remind, ran_by(), person(ALICE), days=days, hours=hours, minutes=minutes)
 
         assert reminders.added[0]["after"] == after
 
@@ -197,7 +176,7 @@ class TestRemindingSomebodyElse:
         remind, reminders = command()
         interaction = ran_by(developer())
 
-        await fire(remind, interaction, person(BOB), hours=1)
+        await press(remind, interaction, person(BOB), hours=1)
 
         assert interaction.mark == REFUSED
         assert interaction.said == (
@@ -212,7 +191,7 @@ class TestRemindingSomebodyElse:
         remind, reminders = command()
         interaction = ran_by(caller())
 
-        await fire(remind, interaction, person(BOB), hours=1)
+        await press(remind, interaction, person(BOB), hours=1)
 
         assert interaction.mark == SUCCEEDED
         assert interaction.said == (
@@ -230,7 +209,7 @@ class TestRemindingSomebodyElseWhereGitHubCounts:
         remind, reminders = command(gate=gate_with(grants))
         interaction = ran_by(FakeMember())
 
-        await fire(remind, interaction, person(BOB), hours=1)
+        await press(remind, interaction, person(BOB), hours=1)
 
         assert grants.asked == [(1, ALICE, people.ADMIN)]
         assert interaction.mark == SUCCEEDED
@@ -244,7 +223,7 @@ class TestRemindingSomebodyElseWhereGitHubCounts:
         remind, reminders = command(gate=gate_with(FakeGrants(turned_away)))
         interaction = ran_by(FakeMember())
 
-        await fire(remind, interaction, person(BOB), hours=1)
+        await press(remind, interaction, person(BOB), hours=1)
 
         assert interaction.mark == REFUSED
         assert interaction.said == (
@@ -257,7 +236,7 @@ class TestRemindingSomebodyElseWhereGitHubCounts:
         grants = FakeGrants(None)
         remind, reminders = command(gate=gate_with(grants))
 
-        await fire(remind, ran_by(FakeMember()), person(ALICE), hours=1)
+        await press(remind, ran_by(FakeMember()), person(ALICE), hours=1)
 
         assert grants.asked == []
         assert len(reminders.added) == 1
@@ -267,7 +246,7 @@ class TestRemindingSomebodyElseWhereGitHubCounts:
         remind, _ = command()
         interaction = ran_by(developer())
 
-        await fire(remind, interaction, person(BOB), hours=1)
+        await press(remind, interaction, person(BOB), hours=1)
 
         assert interaction.response.deferred is False
         assert interaction.response.messages == [
@@ -281,7 +260,7 @@ class TestWhatCouldNeverArrive:
         remind, reminders = command()
         interaction = ran_by(project_manager())
 
-        await fire(remind, interaction, person(BOB, bot=True), hours=1)
+        await press(remind, interaction, person(BOB, bot=True), hours=1)
 
         assert (interaction.mark, interaction.said) == (REFUSED, A_BOT)
         assert reminders.added == []
@@ -291,7 +270,7 @@ class TestWhatCouldNeverArrive:
         remind, _ = command()
         interaction = ran_by(developer())
 
-        await fire(remind, interaction, person(BOB, bot=True), hours=1)
+        await press(remind, interaction, person(BOB, bot=True), hours=1)
 
         assert interaction.said.endswith("Reminding yourself needs no role.")
 
@@ -300,7 +279,7 @@ class TestWhatCouldNeverArrive:
         interaction = ran_by(project_manager())
         blind = person(BOB, sees=discord.Permissions(send_messages=True))
 
-        await fire(remind, interaction, blind, hours=1)
+        await press(remind, interaction, blind, hours=1)
 
         assert interaction.said == (
             f"A reminder here would never reach <@{BOB}>, who cannot see this channel."
@@ -311,7 +290,7 @@ class TestWhatCouldNeverArrive:
         remind, reminders = command()
         seeing = person(BOB, sees=discord.Permissions(view_channel=True))
 
-        await fire(remind, ran_by(project_manager()), seeing, hours=1)
+        await press(remind, ran_by(project_manager()), seeing, hours=1)
 
         assert len(reminders.added) == 1
 
@@ -320,7 +299,7 @@ class TestWhatCouldNeverArrive:
         made up in either direction."""
         remind, reminders = command()
 
-        await fire(remind, ran_by(project_manager()), person(BOB), hours=1)
+        await press(remind, ran_by(project_manager()), person(BOB), hours=1)
 
         assert len(reminders.added) == 1
 
@@ -328,7 +307,7 @@ class TestWhatCouldNeverArrive:
         remind, reminders = command()
         interaction = ran_by()
 
-        await fire(remind, interaction, person(ALICE))
+        await press(remind, interaction, person(ALICE))
 
         assert (interaction.mark, interaction.said) == (REFUSED, NO_TIME)
         assert reminders.added == []
@@ -341,7 +320,7 @@ class TestWhereItWouldGoOff:
         interaction = ran_by()
         interaction.permissions = discord.Permissions(view_channel=True)
 
-        await fire(remind, interaction, person(ALICE), hours=1)
+        await press(remind, interaction, person(ALICE), hours=1)
 
         assert (interaction.mark, interaction.said) == (REFUSED, YOU_CANNOT_POST)
         assert reminders.added == []
@@ -351,7 +330,7 @@ class TestWhereItWouldGoOff:
         interaction = ran_by()
         interaction.app_permissions = discord.Permissions(view_channel=True)
 
-        await fire(remind, interaction, person(ALICE), hours=1)
+        await press(remind, interaction, person(ALICE), hours=1)
 
         assert interaction.said == (
             "This bot cannot post in this channel, so the reminder would never go off. It has "
@@ -364,7 +343,7 @@ class TestWhereItWouldGoOff:
         interaction = ran_by()
         interaction.app_permissions = discord.Permissions.none()
 
-        await fire(remind, interaction, person(ALICE), hours=1)
+        await press(remind, interaction, person(ALICE), hours=1)
 
         assert "given View Channel or Send Messages here." in interaction.said
 
@@ -375,7 +354,7 @@ class TestWhereItWouldGoOff:
         interaction.channel = a_thread()
         interaction.app_permissions = discord.Permissions(view_channel=True, send_messages=True)
 
-        await fire(remind, interaction, person(ALICE), hours=1)
+        await press(remind, interaction, person(ALICE), hours=1)
 
         assert interaction.said.endswith("It has not been given Send Messages in Threads here.")
         assert reminders.added == []
@@ -388,7 +367,7 @@ class TestWhereItWouldGoOff:
         interaction.permissions = only_threads
         interaction.app_permissions = only_threads
 
-        await fire(remind, interaction, person(ALICE), hours=1)
+        await press(remind, interaction, person(ALICE), hours=1)
 
         assert interaction.mark == SUCCEEDED
         assert len(reminders.added) == 1
@@ -399,7 +378,7 @@ class TestWhereItWouldGoOff:
         interaction.channel = a_thread()
         interaction.permissions = discord.Permissions(view_channel=True, send_messages=True)
 
-        await fire(remind, interaction, person(ALICE), hours=1)
+        await press(remind, interaction, person(ALICE), hours=1)
 
         assert interaction.said == YOU_CANNOT_POST
         assert reminders.added == []
@@ -423,7 +402,7 @@ class TestALockedThread:
         interaction.permissions = self.MODERATING
         interaction.app_permissions = self.THREADS
 
-        await fire(remind, interaction, person(ALICE), days=2)
+        await press(remind, interaction, person(ALICE), days=2)
 
         assert interaction.said == (
             "This bot cannot post in this channel, so the reminder would never go off. It has "
@@ -438,7 +417,7 @@ class TestALockedThread:
         interaction.permissions = self.MODERATING
         interaction.app_permissions = self.MODERATING
 
-        await fire(remind, interaction, person(ALICE), days=2)
+        await press(remind, interaction, person(ALICE), days=2)
 
         assert interaction.mark == SUCCEEDED
         assert len(reminders.added) == 1
@@ -451,7 +430,7 @@ class TestALockedThread:
         interaction.permissions = self.THREADS
         interaction.app_permissions = self.MODERATING
 
-        await fire(remind, interaction, person(ALICE), days=2)
+        await press(remind, interaction, person(ALICE), days=2)
 
         assert (interaction.mark, interaction.said) == (REFUSED, YOU_CANNOT_POST)
         assert reminders.added == []
@@ -463,7 +442,7 @@ class TestALockedThread:
         interaction.permissions = self.MODERATING
         interaction.app_permissions = discord.Permissions.none()
 
-        await fire(remind, interaction, person(ALICE), days=2)
+        await press(remind, interaction, person(ALICE), days=2)
 
         assert interaction.said.endswith(
             "It has not been given View Channel, Send Messages in Threads or Manage Threads here."
@@ -477,7 +456,7 @@ class TestHowItAnswers:
         interaction = ran_by()
         interaction.guild_id = None
 
-        await fire(remind, interaction, person(ALICE), hours=1)
+        await press(remind, interaction, person(ALICE), hours=1)
 
         assert (interaction.mark, interaction.said) == (
             REFUSED,
@@ -490,7 +469,7 @@ class TestHowItAnswers:
         interaction = ran_by()
         interaction.channel_id = None
 
-        await fire(remind, interaction, person(ALICE), hours=1)
+        await press(remind, interaction, person(ALICE), hours=1)
 
         assert interaction.mark == REFUSED
         assert reminders.added == []
@@ -501,7 +480,7 @@ class TestHowItAnswers:
         remind, _ = command(FakeReminders(refusing=full))
         interaction = ran_by()
 
-        await fire(remind, interaction, person(ALICE), hours=1)
+        await press(remind, interaction, person(ALICE), hours=1)
 
         assert interaction.mark == OWED
         assert interaction.said == "You already have 25 reminders waiting in this server."
@@ -513,7 +492,7 @@ class TestHowItAnswers:
         interaction = ran_by()
         reminders.watching = interaction
 
-        await fire(remind, interaction, person(ALICE), hours=1)
+        await press(remind, interaction, person(ALICE), hours=1)
 
         assert reminders.answered_before_writing == [True]
         assert interaction.response.deferred_ephemerally is True
@@ -529,7 +508,7 @@ class TestHowItAnswers:
         remind, _ = command()
         interaction = ran_by()
 
-        await fire(remind, interaction, person(ALICE), hours=hours, minutes=minutes)
+        await press(remind, interaction, person(ALICE), hours=hours, minutes=minutes)
 
         assert interaction.ephemerally == [True]
 
@@ -546,7 +525,7 @@ class TestTheCountdown:
         remind, _ = command()
         interaction = ran_by()
 
-        await fire(remind, interaction, person(ALICE), minutes=10)
+        await press(remind, interaction, person(ALICE), minutes=10)
         await deletes.settle()
 
         assert interaction.said == f"This bot will remind you here {WHEN}."
@@ -556,7 +535,7 @@ class TestTheCountdown:
         remind, _ = command()
         interaction = ran_by(project_manager())
 
-        await fire(remind, interaction, person(BOB), minutes=5)
+        await press(remind, interaction, person(BOB), minutes=5)
         await deletes.settle()
 
         assert interaction.said == f"This bot will remind <@{BOB}> here {WHEN}."
@@ -573,7 +552,7 @@ class TestTheCountdown:
         remind, _ = command()
         interaction = ran_by()
 
-        await fire(remind, interaction, person(ALICE), minutes=minutes)
+        await press(remind, interaction, person(ALICE), minutes=minutes)
         await deletes.settle()
 
         assert (":R>" in interaction.said) is counted_down
@@ -590,7 +569,7 @@ class TestTheCountdown:
         remind, _ = command()
         interaction = ran_by()
 
-        await fire(remind, interaction, person(ALICE), days=days, hours=hours, minutes=minutes)
+        await press(remind, interaction, person(ALICE), days=days, hours=hours, minutes=minutes)
         await deletes.settle()
 
         assert ":R>" not in interaction.said
@@ -618,7 +597,7 @@ class TestTheCountdown:
         remind, _ = command()
         interaction = ran_by()
 
-        await fire(remind, interaction, person(ALICE), days=days, hours=hours, minutes=minutes)
+        await press(remind, interaction, person(ALICE), days=days, hours=hours, minutes=minutes)
 
         assert (
             interaction.said == f"This bot will remind you here {ON}, {spelled} after you set it."
@@ -628,7 +607,7 @@ class TestTheCountdown:
         remind, _ = command()
         interaction = ran_by(project_manager())
 
-        await fire(remind, interaction, person(BOB), days=2, hours=3, minutes=1)
+        await press(remind, interaction, person(BOB), days=2, hours=3, minutes=1)
 
         assert interaction.said == (
             f"This bot will remind <@{BOB}> here {ON}, 2 days, 3 hours and 1 minute after you set "
@@ -640,7 +619,7 @@ class TestTheCountdown:
         remind, _ = command()
         interaction = ran_by()
 
-        await fire(remind, interaction, person(ALICE))
+        await press(remind, interaction, person(ALICE))
         await deletes.settle()
 
         assert interaction.said == NO_TIME
@@ -651,7 +630,7 @@ class TestTheCountdown:
         remind, _ = command(FakeReminders(refusing=full))
         interaction = ran_by()
 
-        await fire(remind, interaction, person(ALICE), minutes=5)
+        await press(remind, interaction, person(ALICE), minutes=5)
         await deletes.settle()
 
         assert interaction.mark == OWED

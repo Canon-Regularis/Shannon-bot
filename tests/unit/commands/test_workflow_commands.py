@@ -12,12 +12,15 @@ what the last two tests here hold.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 from discord import app_commands
 
 from shannon.commands._choices import MOST_CHARACTERS, MOST_CHOICES
 from shannon.commands._permissions import WORKFLOW_ROLES
 from shannon.commands.workflow import OWN_NAMES, PRIORITY_CHOICES, build_workflow_commands
+from shannon.discord_bot.slash import SlashCommand
 from shannon.domain.board import status_from_column
 from shannon.domain.enums import Priority, Status, spoken
 from shannon.domain.text import code_span
@@ -28,6 +31,7 @@ from shannon.github.projects import BoardColumn
 from shannon.services.locating import NotAnItemThreadError
 from shannon.services.workflow import WorkflowOutcome
 from tests.fakes.discord_objects import FakeInteraction, FakeMember
+from tests.support.commands import press
 from tests.unit.commands.conftest import (
     FakeAccess,
     GitHubGives,
@@ -70,7 +74,7 @@ class StubWorkflow:
         return self.outcome
 
     async def set_priority(
-        self, *, thread_id: int, priority: Priority, acting: int
+        self, *, thread_id: int, priority: Priority, acting: int | None = None
     ) -> WorkflowOutcome:
         self.calls.append(("priority", thread_id, priority))
         self.acted.append(acting)
@@ -105,7 +109,7 @@ def commands(
     service: StubWorkflow,
     access: FakeAccess | None = None,
     columns: FakeColumns | None = None,
-) -> dict[str, app_commands.Command]:
+) -> dict[str, SlashCommand]:
     built = build_workflow_commands(
         service, default_gate(), access or FakeAccess(), columns or FakeColumns()
     )
@@ -125,7 +129,7 @@ async def run(
     # between them now: a priority is the same three everywhere and stays a validated
     # dropdown, and a status is whatever columns somebody arranged on their board.
     handed: object = value if name == "status" else app_commands.Choice(name=value, value=value)
-    await commands(service, access, columns)[name].callback(interaction, handed)
+    await press(commands(service, access, columns)[name], interaction, handed)
     return interaction
 
 
@@ -159,7 +163,9 @@ async def test_each_priority_can_be_picked(priority: Priority) -> None:
 
 
 @pytest.mark.parametrize("who", [project_manager, administrator])
-async def test_project_managers_and_administrators_may_run_them(who) -> None:
+async def test_project_managers_and_administrators_may_run_them(
+    who: Callable[[], FakeMember],
+) -> None:
     service = StubWorkflow()
 
     await run("status", service, who(), spoken(Status.IN_REVIEW))
@@ -288,7 +294,7 @@ async def test_it_refuses_outside_a_server() -> None:
     service = StubWorkflow()
     interaction = FakeInteraction(user=member_with("Project Manager"), guild_id=None)
 
-    await commands(service)["status"].callback(interaction, spoken(Status.IN_REVIEW))
+    await press(commands(service)["status"], interaction, spoken(Status.IN_REVIEW))
 
     assert service.calls == []
     assert said(interaction) == "Run this inside a server channel."
@@ -299,7 +305,7 @@ async def test_it_refuses_with_no_channel_to_act_on() -> None:
     service = StubWorkflow()
     interaction = FakeInteraction(user=member_with("Project Manager"), channel_id=None)
 
-    await commands(service)["status"].callback(interaction, spoken(Status.IN_REVIEW))
+    await press(commands(service)["status"], interaction, spoken(Status.IN_REVIEW))
 
     assert service.calls == []
     assert said(interaction) == "Run this inside the item's thread."
@@ -337,9 +343,9 @@ def test_no_priority_can_be_picked_that_has_no_label_to_write() -> None:
 
 def test_between_them_the_pickers_offer_every_state_but_the_empty_one() -> None:
     """Re-homed from the domain tests, where it held the same invariant against a table
-    of command names that no longer exists. Here rather than there because that file is on
-    neither type-suppression list, and putting discord.py's choice types into it would be a
-    new strict-typing surface in a file that has none.
+    of command names that no longer exists. Here rather than there because putting
+    discord.py's choice types into the domain tests would be a new strict-typing surface in
+    a file that has none.
 
     Through `status_from_column` for the status half, which is what the callback does with what
     the picker hands back. A name this picker offers that reads back as None would be an entry
@@ -361,7 +367,7 @@ class TestWhatGitHubSays:
         access = FakeAccess(refusal="GitHub does not have monalisa as a collaborator.")
         interaction = FakeInteraction(user=member_with("Project Manager"), channel_id=THREAD_ID)
 
-        await commands(service, access)["status"].callback(interaction, spoken(Status.IN_REVIEW))
+        await press(commands(service, access)["status"], interaction, spoken(Status.IN_REVIEW))
 
         assert service.calls == [], "it wrote to GitHub after GitHub said no"
         assert "not have monalisa as a collaborator" in said(interaction)
@@ -373,7 +379,7 @@ class TestWhatGitHubSays:
         access = FakeAccess(refusal="GitHub says no.")
         interaction = FakeInteraction(user=developer(), channel_id=THREAD_ID)
 
-        await commands(service, access)["status"].callback(interaction, spoken(Status.IN_REVIEW))
+        await press(commands(service, access)["status"], interaction, spoken(Status.IN_REVIEW))
 
         assert "You need one of these roles" in said(interaction)
         assert access.asked == [], "it asked GitHub about somebody the role already refused"
@@ -395,8 +401,10 @@ class TestWhatGitHubSays:
         access = FakeAccess(refusal="GitHub says no.")
         interaction = FakeInteraction(user=member_with("Project Manager"), channel_id=THREAD_ID)
 
-        await commands(service, access)["priority"].callback(
-            interaction, app_commands.Choice(name="High", value=Priority.HIGH.value)
+        await press(
+            commands(service, access)["priority"],
+            interaction,
+            app_commands.Choice(name="High", value=Priority.HIGH.value),
         )
 
         assert service.calls == []
@@ -406,7 +414,9 @@ class TestWhereGitHubStandsInForTheRole:
     """Issue #94, through the real command. `/status` is the project manager's alone, so the
     GitHub that stands in for it is admin: write lets somebody run `/pr`, and not this."""
 
-    def status(self, github: GitHubGives, service: StubWorkflow, access: FakeAccess):
+    def status(
+        self, github: GitHubGives, service: StubWorkflow, access: FakeAccess
+    ) -> SlashCommand:
         built = build_workflow_commands(service, gate_with(github), access, FakeColumns())
         return {command.name: command for command in built}["status"]
 
@@ -414,7 +424,7 @@ class TestWhereGitHubStandsInForTheRole:
         service, access, github = StubWorkflow(), FakeAccess(), GitHubGives(people.WRITE)
         interaction = FakeInteraction(user=FakeMember(), channel_id=THREAD_ID)
 
-        await self.status(github, service, access).callback(interaction, spoken(Status.DONE))
+        await press(self.status(github, service, access), interaction, spoken(Status.DONE))
 
         assert github.asked == [people.ADMIN]
         assert service.calls == []
@@ -428,7 +438,7 @@ class TestWhereGitHubStandsInForTheRole:
         service, access, github = StubWorkflow(), FakeAccess(), GitHubGives(people.ADMIN)
         interaction = FakeInteraction(user=FakeMember(), channel_id=THREAD_ID)
 
-        await self.status(github, service, access).callback(interaction, spoken(Status.IN_REVIEW))
+        await press(self.status(github, service, access), interaction, spoken(Status.IN_REVIEW))
 
         assert service.calls == [("status", THREAD_ID, Status.IN_REVIEW)]
         assert [asked[2] for asked in access.asked] == [people.WRITE]
@@ -442,10 +452,17 @@ class TestWhenTheBoardHadNowhereToPutIt:
     that did not land reads as nothing having happened.
     """
 
-    def nowhere(self, **extra: object) -> WorkflowOutcome:
-        fields: dict[str, object] = {"changed": True, "board_has_no_column": True}
-        fields.update(extra)
-        return WorkflowOutcome("Canon-Regularis/Shannon-bot", 7, **fields)  # type: ignore[arg-type]
+    def nowhere(
+        self, *, changed: bool = True, lock_refused: bool = False, wanted_locked: bool = False
+    ) -> WorkflowOutcome:
+        return WorkflowOutcome(
+            "Canon-Regularis/Shannon-bot",
+            7,
+            changed=changed,
+            board_has_no_column=True,
+            lock_refused=lock_refused,
+            wanted_locked=wanted_locked,
+        )
 
     async def test_it_says_the_card_was_left_where_it_was(self) -> None:
         service = StubWorkflow(outcome=self.nowhere())
@@ -545,7 +562,9 @@ class TestThePicker:
 
     async def suggest(self, columns: FakeColumns, typed: str = "") -> list[str]:
         picker = commands(StubWorkflow(), columns=columns)["status"]
-        found = await picker._params["to"].autocomplete(  # pyright: ignore[reportPrivateUsage]
+        suggest = picker._params["to"].autocomplete  # pyright: ignore[reportPrivateUsage]
+        assert suggest is not None
+        found: list[app_commands.Choice[str]] = await suggest(
             FakeInteraction(user=project_manager(), channel_id=THREAD_ID), typed
         )
         return [choice.name for choice in found]
@@ -642,7 +661,9 @@ class TestThePicker:
         columns = FakeColumns("Backlog")
         picker = commands(StubWorkflow(), columns=columns)["status"]
 
-        found = await picker._params["to"].autocomplete(  # pyright: ignore[reportPrivateUsage]
+        suggest = picker._params["to"].autocomplete  # pyright: ignore[reportPrivateUsage]
+        assert suggest is not None
+        found: list[app_commands.Choice[str]] = await suggest(
             FakeInteraction(user=project_manager(), channel_id=THREAD_ID, guild_id=None), ""
         )
 
