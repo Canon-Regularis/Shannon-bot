@@ -8,6 +8,8 @@ that was told logging is on can always be made to stop.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 
 from shannon.commands.conversations import (
@@ -15,6 +17,7 @@ from shannon.commands.conversations import (
     build_log_conversation_command,
     build_stop_conversation_command,
 )
+from shannon.discord_bot.slash import SlashCommand
 from shannon.domain.errors import RepositoryMismatchError
 from shannon.github import people
 from shannon.services.locating import NotAnItemThreadError
@@ -23,7 +26,8 @@ from shannon.services.transcripts.log import (
     CannotLogError,
     NotLoggingError,
 )
-from tests.fakes.discord_objects import FakeInteraction
+from tests.fakes.discord_objects import FakeInteraction, FakeMember
+from tests.support.commands import press
 from tests.unit.commands.conftest import (
     FakeAccess,
     administrator,
@@ -60,12 +64,12 @@ class StubLog:
 def run_it(
     *,
     service: StubLog | None = None,
-    who=None,
+    who: FakeMember | None = None,
     channel_id: int | None = THREAD,
     stopping: bool = False,
     capturing: bool = True,
     access: FakeAccess | None = None,
-):
+) -> tuple[SlashCommand, FakeInteraction, StubLog]:
     service = service or StubLog()
     command = (
         build_stop_conversation_command(service, default_gate())
@@ -80,10 +84,10 @@ def run_it(
 
 class TestWhoMayRunIt:
     @pytest.mark.parametrize("who", [developer, project_manager, administrator])
-    async def test_the_tiers_that_may(self, who) -> None:
+    async def test_the_tiers_that_may(self, who: Callable[[], FakeMember]) -> None:
         command, interaction, service = run_it(who=who())
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert service.started == [(THREAD, interaction.user.id)]
 
@@ -92,7 +96,7 @@ class TestWhoMayRunIt:
 
         command, interaction, service = run_it(who=member_with("Reviewer"))
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert "You need one of these roles" in interaction.reply
         assert service.started == []
@@ -103,7 +107,7 @@ class TestWhereItHasToBeRun:
         command, interaction, service = run_it()
         interaction.guild_id = None
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert interaction.said == "Run this inside a server channel."
         assert service.started == []
@@ -111,7 +115,7 @@ class TestWhereItHasToBeRun:
     async def test_with_no_channel_at_all(self) -> None:
         command, interaction, service = run_it(channel_id=None)
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert interaction.said == "Run this inside the item's thread."
         assert service.started == []
@@ -123,7 +127,7 @@ class TestWhenTheDeploymentCannotReadMessages:
         starting. So the setting is the gate, and this is what somebody sees until both are on."""
         command, interaction, service = run_it(capturing=False)
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert interaction.said == NOT_CAPTURING
         assert service.started == []
@@ -133,7 +137,7 @@ class TestWhenTheDeploymentCannotReadMessages:
         captured into them, but somebody in that thread has been told logging is on."""
         command, interaction, service = run_it(stopping=True)
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert service.stopped == [(THREAD, interaction.user.id)]
 
@@ -144,7 +148,7 @@ class TestWhatItSays:
         command cannot see their own ephemeral reply and the thread line at the same time."""
         command, interaction, _ = run_it()
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert interaction.said == (
             "Logging this thread to acme/widget#7. Everyone in the thread has been told."
@@ -153,7 +157,7 @@ class TestWhatItSays:
     async def test_stopping_says_the_tail_is_still_coming(self) -> None:
         command, interaction, _ = run_it(stopping=True)
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert interaction.said == (
             "Stopped logging this thread to acme/widget#7. Anything still waiting will be "
@@ -177,7 +181,7 @@ class TestWhatItRefuses:
     ) -> None:
         command, interaction, _ = run_it(service=StubLog(error=error))
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert expected in interaction.reply
 
@@ -185,7 +189,7 @@ class TestWhatItRefuses:
         command, interaction, _ = run_it(service=StubLog(error=RuntimeError("a bug")))
 
         with pytest.raises(RuntimeError, match="a bug"):
-            await command.callback(interaction)
+            await press(command, interaction)
 
 
 class TestWhetherGitHubAllowsIt:
@@ -199,7 +203,7 @@ class TestWhetherGitHubAllowsIt:
     async def test_a_refusal_from_github_stops_the_start(self) -> None:
         command, interaction, service = run_it(access=FakeAccess("GitHub says no."))
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert service.started == [], "it published on a refusal"
         assert "GitHub says no." in interaction.said
@@ -210,7 +214,7 @@ class TestWhetherGitHubAllowsIt:
         access = FakeAccess()
         command, interaction, _ = run_it(access=access)
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert [wanted for _, _, wanted in access.asked] == [people.WRITE]
 
@@ -220,7 +224,7 @@ class TestWhetherGitHubAllowsIt:
         access = FakeAccess("GitHub says no.")
         command, interaction, _ = run_it(who=member_with("nothing"), access=access)
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert access.asked == [], "it asked GitHub about somebody the role had already refused"
         assert "You need one of these roles" in interaction.said
@@ -232,6 +236,6 @@ class TestWhetherGitHubAllowsIt:
         """
         command, interaction, service = run_it(stopping=True)
 
-        await command.callback(interaction)
+        await press(command, interaction)
 
         assert [thread for thread, _ in service.stopped] == [THREAD]
