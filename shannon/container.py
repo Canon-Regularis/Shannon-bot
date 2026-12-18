@@ -324,6 +324,57 @@ def _every(*announcers: AnnouncesInThread) -> AnnouncesInThread:
     return _EveryAnnouncer(announcers)
 
 
+@dataclass(frozen=True, slots=True)
+class _Shared:
+    """What the commands are built from, whatever they do: the database, GitHub, and two checks.
+
+    The services `_commands` builds are handed the database and GitHub. `gate` is the tier a
+    command needs in Discord, which every command but two is handed, and `access` is what the
+    person running one may do on GitHub. Issue #209: grouped so `_commands` takes its eighteen
+    collaborators as three groups and the conversation log, rather than one argument each.
+    """
+
+    sessionmaker: async_sessionmaker[AsyncSession]
+    github: GitHubClient
+    gate: PermissionGate
+    access: GitHubAccess
+
+
+@dataclass(frozen=True, slots=True)
+class _ItemPaths:
+    """What acts on items and their threads.
+
+    One item for most of these. `refresh` sweeps a whole repository, and `relocation` moves the
+    threads a changed channel mapping left behind.
+    """
+
+    workflow: ItemWorkflow
+    pr_sync: ItemSyncService
+    issue_sync: ItemSyncService
+    refresh: RepositoryRefresh
+    regenerate: ItemRegeneration
+    relocation: ThreadRelocation
+    people: ItemPeople
+    # The columns of a linked board, which the workflow commands offer as statuses.
+    board_columns: BoardColumns
+
+
+@dataclass(frozen=True, slots=True)
+class _Identities:
+    """Who is who: the App's installations, the accounts members linked, and the boards linked.
+
+    `verification` hands out every one-time link and follows it, so it sits with what those
+    links write: a `user_links` row through `links`, and a board through `boards` and
+    `board_credentials`.
+    """
+
+    installations: InstallationTokens
+    verification: GitHubIdentityVerification
+    links: UserLinkingService
+    boards: BoardLinkingService
+    board_credentials: BoardCredentials
+
+
 def _sync_services(
     sessionmaker: async_sessionmaker[AsyncSession], threads: ThreadGateway
 ) -> tuple[ItemSyncService, ItemSyncService]:
@@ -754,24 +805,10 @@ def _people(
 
 
 def _commands(
-    sessionmaker: async_sessionmaker[AsyncSession],
-    github: GitHubClient,
-    gate: PermissionGate,
-    workflow: ItemWorkflow,
-    pr_sync: ItemSyncService,
-    issue_sync: ItemSyncService,
-    refresh: RepositoryRefresh,
-    regenerate: ItemRegeneration,
-    relocation: ThreadRelocation,
-    installations: InstallationTokens,
-    verification: GitHubIdentityVerification,
-    links: UserLinkingService,
-    people: ItemPeople,
+    shared: _Shared,
+    items: _ItemPaths,
+    identities: _Identities,
     conversations: ConversationLog,
-    boards: BoardLinkingService,
-    board_columns: BoardColumns,
-    board_credentials: BoardCredentials,
-    access: GitHubAccess,
     *,
     capturing: bool,
 ) -> tuple[Installable, ...]:
@@ -780,9 +817,17 @@ def _commands(
     A command missing from here is one that silently stops existing in Discord, so the tuple is
     built once at wiring time rather than assembled on demand.
     """
+    sessionmaker, github, gate, access = (
+        shared.sessionmaker,
+        shared.github,
+        shared.gate,
+        shared.access,
+    )
+    verification = identities.verification
+    workflow = items.workflow
     return (
         build_register_command(
-            RepositoryRegistrationService(sessionmaker, github, installations),
+            RepositoryRegistrationService(sessionmaker, github, identities.installations),
             verification,
             gate,
         ),
@@ -790,16 +835,16 @@ def _commands(
             RepositoryUnregistrationService(sessionmaker, github), verification, gate
         ),
         build_set_channel_command(
-            ChannelMappingService(sessionmaker, channel_fallbacks()), relocation, gate
+            ChannelMappingService(sessionmaker, channel_fallbacks()), items.relocation, gate
         ),
         # One command for a board, with five halves, since issue #201. It is gated on all but one
         # of them - withdrawing your own authorisation takes no tier - so it keeps its `gate`, and
         # `/linked` and `/mentions` below are the only commands with none.
-        build_board_command(boards, verification, board_credentials, gate),
-        build_pr_command(build_pull_request_link_sync(sessionmaker, github, pr_sync), gate),
-        build_issue_command(build_issue_link_sync(sessionmaker, github, issue_sync), gate),
-        build_refresh_command(refresh, gate),
-        build_regenerate_command(regenerate, gate),
+        build_board_command(identities.boards, verification, identities.board_credentials, gate),
+        build_pr_command(build_pull_request_link_sync(sessionmaker, github, items.pr_sync), gate),
+        build_issue_command(build_issue_link_sync(sessionmaker, github, items.issue_sync), gate),
+        build_refresh_command(items.refresh, gate),
+        build_regenerate_command(items.regenerate, gate),
         # Which kinds of line the thread it is run in gets. Issue #163.
         build_track_command(ThreadTracking(sessionmaker), gate),
         build_link_command(verification, gate),
@@ -809,7 +854,7 @@ def _commands(
         # `/linked` reads back through the service a followed link binds with, which was handed
         # in here unused from issue #144 until something asked about a link, and asks the
         # verification service only whether `/link` can run here at all. Issue #232.
-        build_linked_command(links, verification),
+        build_linked_command(identities.links, verification),
         build_mentions_command(MentionPreferences(sessionmaker)),
         # Gated on one of its halves, as `/link` is: reminding yourself takes no role, reminding
         # somebody else does.
@@ -817,10 +862,10 @@ def _commands(
         # The four that write a PERSON to GitHub rather than a label: a pair for assignees and a
         # pair for reviewers. All four are given the same service, and each command picks its own
         # role by the method it calls, so the service never guesses one from the thread. #267.
-        build_assign_command(people, gate, access),
-        build_unassign_command(people, gate, access),
-        build_request_review_command(people, gate, access),
-        build_unrequest_review_command(people, gate, access),
+        build_assign_command(items.people, gate, access),
+        build_unassign_command(items.people, gate, access),
+        build_request_review_command(items.people, gate, access),
+        build_unrequest_review_command(items.people, gate, access),
         # The workflow service twice over, behind two narrow protocols: one that may move a
         # label and one that may only suggest a name. The picker is asked on every keystroke by
         # somebody who has not run anything yet, so it holds the handle that cannot write.
@@ -831,7 +876,7 @@ def _commands(
         # has been told logging is on, so stopping has to keep working.
         build_log_conversation_command(conversations, gate, access, capturing=capturing),
         build_stop_conversation_command(conversations, gate),
-        *build_workflow_commands(workflow, gate, access, board_columns),
+        *build_workflow_commands(workflow, gate, access, items.board_columns),
     )
 
 
@@ -1117,29 +1162,37 @@ def build_container(
             tick=timedelta(seconds=settings.reminder_tick_seconds),
         ),
         commands=_commands(
-            sessionmaker,
-            github,
-            gate,
-            workflow,
-            pr_sync,
-            issue_sync,
-            _refresh(sessionmaker, github, threads, boards),
-            _regenerate(sessionmaker, github, threads),
-            _relocation(sessionmaker, github, threads),
-            tokens,
-            verification,
-            links,
-            _people(
-                sessionmaker,
-                github,
-                verification,
-                require_proved=settings.require_proved_links,
+            _Shared(
+                sessionmaker=sessionmaker,
+                github=github,
+                gate=gate,
+                access=GitHubAccess(
+                    sessionmaker, github, verification, settings.require_proved_links
+                ),
+            ),
+            _ItemPaths(
+                workflow=workflow,
+                pr_sync=pr_sync,
+                issue_sync=issue_sync,
+                refresh=_refresh(sessionmaker, github, threads, boards),
+                regenerate=_regenerate(sessionmaker, github, threads),
+                relocation=_relocation(sessionmaker, github, threads),
+                people=_people(
+                    sessionmaker,
+                    github,
+                    verification,
+                    require_proved=settings.require_proved_links,
+                ),
+                board_columns=board_columns,
+            ),
+            _Identities(
+                installations=tokens,
+                verification=verification,
+                links=links,
+                boards=board_linking,
+                board_credentials=board_credentials,
             ),
             conversations,
-            board_linking,
-            board_columns,
-            board_credentials,
-            GitHubAccess(sessionmaker, github, verification, settings.require_proved_links),
             capturing=settings.capture_discord_messages,
         ),
         also_opened=(app_http, transport),
