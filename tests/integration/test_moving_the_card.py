@@ -24,6 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from shannon.config import Settings
+from shannon.container import Container
 from shannon.db.models import Repository, TrackedItem
 from shannon.domain.enums import Priority, Status
 from shannon.github.errors import GitHubRefusedError
@@ -45,6 +46,7 @@ from tests.fakes.discord_objects import (
 from tests.fakes.github import FakeGitHubClient, FakeGitHubTransport
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
+from tests.support.commands import press, runnable
 from tests.support.credentials import BOARD_KEY
 from tests.support.signing import SECRET
 from tests.support.stack import build_stack
@@ -796,13 +798,13 @@ class TestTheWireFromTheContainer:
             }
         )
 
-    async def run_status(self, container: object, to: str, thread_id: int) -> FakeInteraction:
-        command = next(c for c in container.commands if c.name == "status")  # type: ignore[attr-defined]
+    async def run_status(self, container: Container, to: str, thread_id: int) -> FakeInteraction:
+        command = next(c for c in runnable(container.commands) if c.name == "status")
         interaction = FakeInteraction(
             channel_id=thread_id,
             user=FakeMember(id=909, roles=[], guild_permissions=FakeGuildPermissions(True)),
         )
-        await command.callback(interaction, to)
+        await press(command, interaction, to)
         return interaction
 
     @pytest.fixture

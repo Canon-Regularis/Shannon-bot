@@ -8,11 +8,8 @@ repository through the container the bot actually builds, follows whether that d
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-from typing import cast
 
-import discord
 import pytest
 from pydantic import SecretStr
 from sqlalchemy import select
@@ -26,7 +23,7 @@ from shannon.db.stores.user_links import UserLinkStore
 from tests.fakes.discord_objects import FakeGuildPermissions, FakeInteraction, FakeMember
 from tests.fakes.github import FakeGitHubClient
 from tests.fakes.threads import FakeThreadGateway
-from tests.support.commands import runnable
+from tests.support.commands import press, runnable
 from tests.support.signing import SECRET
 from tests.support.stack import build_stack
 
@@ -46,8 +43,6 @@ SIGN_IN_SET_UP = Settings(
     discord_client_secret=SecretStr("discord-shh"),
 )
 
-Run = Callable[[discord.Interaction], Awaitable[None]]
-
 
 def stack(engine: AsyncEngine, *, github: FakeGitHubClient | None = None) -> Container:
     return build_stack(engine, threads=FakeThreadGateway(), github=github, settings=SIGN_IN_SET_UP)
@@ -60,7 +55,7 @@ async def ask(container: Container, *, guild_id: int = 1) -> str:
         user=FakeMember(id=ALICE, roles=[], guild_permissions=FakeGuildPermissions()),
         guild_id=guild_id,
     )
-    await cast(Run, command.callback)(cast(discord.Interaction, interaction))
+    await press(command, interaction)
     return interaction.said
 
 

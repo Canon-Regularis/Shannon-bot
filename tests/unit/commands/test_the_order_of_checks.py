@@ -14,9 +14,8 @@ a shared helper, which is exactly where they could be reordered, so they are pin
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import cast
 
 import pytest
 
@@ -31,6 +30,7 @@ from shannon.github import people
 from shannon.services.workflow import WorkflowOutcome
 from tests.fakes.discord_objects import FakeInteraction, FakeMember
 from tests.fakes.grants import FakeGrants
+from tests.support.commands import press
 from tests.unit.commands.conftest import (
     FakeAccess,
     administrator,
@@ -48,8 +48,6 @@ pytestmark = pytest.mark.unit
 
 THREAD = 9001
 NO = "GitHub does not have monalisa as a collaborator."
-
-Callback = Callable[..., Awaitable[None]]
 
 
 class Moves(StubWorkflow):
@@ -153,12 +151,6 @@ GATED = [
 LABELS = [pytest.param(label, id="label"), pytest.param(unlabel, id="unlabel")]
 
 
-async def fire(ready: Ready, interaction: FakeInteraction) -> None:
-    """The callback typed once: the interaction is a stand-in, and `app_commands.Command`
-    declares its parameters as `...`."""
-    await cast(Callback, ready.command.callback)(interaction, *ready.options)
-
-
 def in_the_thread(who: FakeMember) -> FakeInteraction:
     return FakeInteraction(user=who, channel_id=THREAD)
 
@@ -171,7 +163,8 @@ class TestGitHubIsAskedOnlyOnceDeferred:
         interaction = in_the_thread(administrator())
         access = WatchingAccess(interaction)
 
-        await fire(builds(access, default_gate()), interaction)
+        ready = builds(access, default_gate())
+        await press(ready.command, interaction, *ready.options)
 
         assert access.deferred_when_asked == [True]
 
@@ -182,7 +175,8 @@ class TestGitHubIsAskedOnlyOnceDeferred:
         interaction = in_the_thread(administrator())
         access = FakeAccess()
 
-        await fire(builds(access, default_gate()), interaction)
+        ready = builds(access, default_gate())
+        await press(ready.command, interaction, *ready.options)
 
         assert [at_least for _, _, at_least in access.asked] == [people.WRITE]
 
@@ -194,7 +188,8 @@ class TestGitHubIsAskedOnlyOnceDeferred:
         and in production it would be racing Discord's three seconds to get there."""
         interaction = in_the_thread(administrator())
 
-        await fire(builds(FakeAccess(NO), default_gate()), interaction)
+        ready = builds(FakeAccess(NO), default_gate())
+        await press(ready.command, interaction, *ready.options)
 
         assert interaction.response.messages == []
         assert interaction.followup.messages == [f"{REFUSED} {NO}"]
@@ -207,7 +202,8 @@ class TestTheRoleIsCheckedBeforeGitHub:
         interaction = in_the_thread(member_with("Reviewer"))
         access = FakeAccess(NO)
 
-        await fire(builds(access, default_gate()), interaction)
+        ready = builds(access, default_gate())
+        await press(ready.command, interaction, *ready.options)
 
         assert access.asked == [], "it asked GitHub about somebody the role already refused"
         assert "You need one of these roles" in interaction.reply
@@ -219,7 +215,8 @@ class TestTheRoleIsCheckedBeforeGitHub:
         so its refusal goes out before anything is deferred."""
         interaction = in_the_thread(member_with("Reviewer"))
 
-        await fire(builds(FakeAccess(NO), default_gate()), interaction)
+        ready = builds(FakeAccess(NO), default_gate())
+        await press(ready.command, interaction, *ready.options)
 
         assert interaction.response.deferred is False
         assert interaction.followup.messages == []
@@ -234,7 +231,8 @@ class TestTheRoleIsCheckedBeforeGitHub:
         grants = FakeGrants(None, watching=interaction)
         access = WatchingAccess(interaction)
 
-        await fire(builds(access, gate_with(grants)), interaction)
+        ready = builds(access, gate_with(grants))
+        await press(ready.command, interaction, *ready.options)
 
         assert grants.deferred_when_asked == [True]
         assert access.deferred_when_asked == [True]
@@ -247,7 +245,8 @@ class TestTheRoleIsCheckedBeforeGitHub:
         interaction = in_the_thread(member_with("Reviewer"))
         access = FakeAccess()
 
-        await fire(builds(access, gate_with(FakeGrants())), interaction)
+        ready = builds(access, gate_with(FakeGrants()))
+        await press(ready.command, interaction, *ready.options)
 
         assert access.asked == []
 
@@ -258,7 +257,7 @@ class TestARefusalStopsTheCommand:
         interaction = in_the_thread(member_with("nothing"))
         ready = builds(FakeAccess(), default_gate())
 
-        await fire(ready, interaction)
+        await press(ready.command, interaction, *ready.options)
 
         assert ready.writes() == 0
 
@@ -267,7 +266,7 @@ class TestARefusalStopsTheCommand:
         interaction = in_the_thread(administrator())
         ready = builds(FakeAccess(NO), default_gate())
 
-        await fire(ready, interaction)
+        await press(ready.command, interaction, *ready.options)
 
         assert ready.writes() == 0
 
@@ -277,6 +276,6 @@ class TestARefusalStopsTheCommand:
         interaction = in_the_thread(administrator())
         ready = builds(FakeAccess(), default_gate())
 
-        await fire(ready, interaction)
+        await press(ready.command, interaction, *ready.options)
 
         assert ready.writes() == 1
