@@ -1,14 +1,18 @@
-"""Every file mypy exempts, pyright exempts too.
+"""Neither type checker has a list of files it skips.
 
-mypy and pyright each keep a list of test files they do not check yet, and the two had drifted:
-files sat on one list and not the other, with nothing saying whether that was meant (#206). The
-rule now is that mypy's list is part of pyright's. pyright may list more, and pyproject.toml says
-why those are only on its list. A listed file that no longer exists also fails here, so an entry
-cannot outlive its file.
+There were two: mypy's `ignore_errors` overrides and pyright's `ignore`, which let both checkers
+gate the tree before the tests were clean. The tests were fixed a folder at a time (#205), the
+two lists were held to each other while they lasted (#206), and the command tests, the last on
+them, left once the commands stopped handing their helpers a `discord.Interaction` (#207).
+
+The lists were a ratchet, and a ratchet only turns one way. A file that fails a checker now is
+fixed, not listed; anybody who really needs a list back has to delete this test to add one, and
+that is a decision a reviewer will see.
 """
 
 from __future__ import annotations
 
+import re
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -21,36 +25,36 @@ def config() -> dict[str, Any]:
         return tomllib.load(file)
 
 
-def path_of(module: str) -> str:
-    """The file a dotted module name is read from, as pyright's list spells it."""
-    base = module.replace(".", "/")
-    return f"{base}/__init__.py" if (ROOT / base).is_dir() else f"{base}.py"
+def test_mypy_skips_no_module() -> None:
+    overrides = config()["tool"]["mypy"].get("overrides", [])
+    skipped = [override["module"] for override in overrides if override.get("ignore_errors")]
+
+    assert not skipped, f"mypy skips {skipped}. Fix them for mypy rather than listing them"
 
 
-def mypy_exempt() -> set[str]:
-    """The files under a mypy override that switches checking off."""
-    exempt: set[str] = set()
-    for override in config().get("tool", {}).get("mypy", {}).get("overrides", []):
-        if override.get("ignore_errors"):
-            modules = override["module"]
-            exempt.update(path_of(m) for m in ([modules] if isinstance(modules, str) else modules))
-    return exempt
+def test_pyright_ignores_no_file() -> None:
+    ignored = config()["tool"]["pyright"].get("ignore", [])
+
+    assert not ignored, f"pyright ignores {ignored}. Fix them for pyright rather than listing them"
 
 
-def pyright_exempt() -> set[str]:
-    return set(config().get("tool", {}).get("pyright", {}).get("ignore", []))
+# What a file says to be skipped, or held to less, without being listed: mypy's own switch,
+# pyright's lower levels and a rule turned down for the file, and a bare `# type: ignore` on a line
+# of its own, which both checkers read as the whole file when it comes before any code. An inline
+# suppression trails code on its line, so none of these reads one.
+OPT_OUTS = re.compile(
+    r"^# *(mypy: *ignore-errors"
+    r"|pyright: *(basic|standard|off|ignore *$|report\w+ *= *(false|none|warning|information))"
+    r"|type: *ignore *$)"
+)
 
 
-def test_every_file_mypy_exempts_pyright_exempts_too() -> None:
-    only_mypy = mypy_exempt() - pyright_exempt()
-
-    assert not only_mypy, (
-        f"exempt from mypy but checked by pyright: {sorted(only_mypy)}. Fix them for mypy, or "
-        "list them for pyright too"
+def test_no_file_skips_itself() -> None:
+    skipping = sorted(
+        str(path.relative_to(ROOT))
+        for folder in ("shannon", "tests")
+        for path in (ROOT / folder).rglob("*.py")
+        if any(OPT_OUTS.match(line) for line in path.read_text(encoding="utf-8").splitlines())
     )
 
-
-def test_every_exempt_file_exists() -> None:
-    missing = sorted(p for p in mypy_exempt() | pyright_exempt() if not (ROOT / p).is_file())
-
-    assert not missing, f"listed as exempt but not there: {missing}. Take them off the lists"
+    assert not skipping, f"{skipping} switch a checker off for the whole file"
