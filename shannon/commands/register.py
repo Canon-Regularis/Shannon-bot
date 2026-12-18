@@ -11,6 +11,7 @@ from shannon.commands._permissions import REGISTER_ROLES
 from shannon.commands._replies import reply_for
 from shannon.commands._words import SIGN_IN_SETTINGS
 from shannon.db.stores.identities import ProvedAccount
+from shannon.discord_bot.invocation import DiscordInvocation
 from shannon.discord_bot.permissions import PermissionGate
 from shannon.discord_bot.responses import defer, done, owed, refused, reply
 from shannon.discord_bot.slash import SlashCommand
@@ -78,8 +79,9 @@ def build_register_command(
     @app_commands.describe(github_repo_link="Link to the GitHub repository")
     @app_commands.guild_only()
     async def register(interaction: discord.Interaction, github_repo_link: str) -> None:
-        if interaction.guild_id is None or interaction.channel_id is None:
-            await reply(interaction, refused(NOT_IN_A_SERVER))
+        invocation = DiscordInvocation(interaction)
+        if invocation.guild_id is None or invocation.channel_id is None:
+            await reply(invocation, refused(NOT_IN_A_SERVER))
             return
         # The role alone, and not the tier guard, so GitHub never stands in for it here even
         # where a server lets it elsewhere (issue #94). It could never apply: GitHub is asked
@@ -87,36 +89,36 @@ def build_register_command(
         # there is one this refuses as already registered. Sent through anyway, somebody would be
         # asked to sign in to GitHub for nothing, and that sign-in replaces the proof every other
         # grant they hold rests on. GitHub's own admin check below is what decides this command.
-        if not gate.allows(interaction.user, REGISTER_ROLES):
-            await reply(interaction, refused(gate.denial("register", REGISTER_ROLES)))
+        if not gate.allows(invocation.user, REGISTER_ROLES):
+            await reply(invocation, refused(gate.denial("register", REGISTER_ROLES)))
             return
         # The channel this was run in becomes the home for pull request threads. Refusing here
         # is the last chance to say so: the sync path hits it hours later with nobody to tell.
         refusal = why_threads_will_not_open(interaction.channel)
         if refusal is not None:
-            await reply(interaction, refused(f"Threads cannot be opened here. {refusal}"))
+            await reply(invocation, refused(f"Threads cannot be opened here. {refusal}"))
             return
         # Above the browser trip rather than after it: sending somebody to GitHub and then
         # refusing them on something already known is a round trip spent for nothing.
         if not verification.can_prove_identity:
-            await reply(interaction, refused(NOT_CONFIGURED))
+            await reply(invocation, refused(NOT_CONFIGURED))
             return
 
-        await defer(interaction)
+        await defer(invocation)
         # Outside the try, as `/link` leaves its own `link_for`: neither of these raises a
         # `ShannonError`, so a try around them reads as guarding the proof when all it can catch
         # is the service's refusal (#267).
         proved = await verification.proved_just_now(
-            guild_id=interaction.guild_id, discord_user_id=interaction.user.id
+            guild_id=invocation.guild_id, discord_user_id=invocation.user.id
         )
         if proved is None:
             link = await verification.link_for(
-                guild_id=interaction.guild_id,
-                discord_user_id=interaction.user.id,
+                guild_id=invocation.guild_id,
+                discord_user_id=invocation.user.id,
                 purpose=VerificationPurpose.REGISTER,
             )
             await reply(
-                interaction,
+                invocation,
                 owed(
                     "First, prove to GitHub that you administer this repository. Open this "
                     "link in your browser and sign in - Discord checks that it is you first "
@@ -128,18 +130,18 @@ def build_register_command(
 
         try:
             result = await service.register(
-                guild_id=interaction.guild_id,
-                channel_id=interaction.channel_id,
+                guild_id=invocation.guild_id,
+                channel_id=invocation.channel_id,
                 link=github_repo_link,
                 login=proved.login,
             )
         except ShannonError as error:
             # Worded as every other command words it, so one search finds them all (#267).
             logger.warning("/register could not finish: %s", error.message)
-            await reply(interaction, reply_for(error, noun="repository"))
+            await reply(invocation, reply_for(error, noun="repository"))
         else:
             await reply(
-                interaction,
+                invocation,
                 done(
                     f"Registered {result.full_name}. Pull request threads will appear "
                     f"in <#{result.pr_channel_id}>."

@@ -40,6 +40,7 @@ from shannon.commands._choices import MOST_CHARACTERS, MOST_CHOICES, Suggesting
 from shannon.commands._guards import in_a_server, server_of
 from shannon.commands._permissions import BOARD_ROLES, REGISTER_ROLES
 from shannon.commands._replies import reply_for
+from shannon.discord_bot.invocation import DiscordInvocation, Invocation
 from shannon.discord_bot.permissions import PermissionGate
 from shannon.discord_bot.responses import defer, done, owed, refused, reply
 from shannon.discord_bot.roles import CommandRole
@@ -255,32 +256,33 @@ def build_board_command(
         board: str,
         owner: app_commands.Range[str, None, 39] = "",
     ) -> None:
-        guild_id = await in_a_server(interaction, "board link", gate, REGISTER_ROLES)
+        invocation = DiscordInvocation(interaction)
+        guild_id = await in_a_server(invocation, "board link", gate, REGISTER_ROLES)
         if guild_id is None:
             return
 
         chosen = _wanted(board)
         if chosen is None:
             if not board.strip():
-                await reply(interaction, refused(NOTHING_TYPED))
+                await reply(invocation, refused(NOTHING_TYPED))
                 return
             # Cut before it is quoted, so the closing fence and the sentence after it survive:
             # Discord allows six thousand characters here and a reply two thousand, so an uncut
             # paste was quoted back whole and the part that said what to do instead never arrived.
             shown = code_span(_clipped(board.strip()))
-            await reply(interaction, refused(NOT_A_BOARD.format(board=shown)))
+            await reply(invocation, refused(NOT_A_BOARD.format(board=shown)))
             return
         typed = owner.strip()
         if typed and _LOGIN.fullmatch(typed) is None:
             named = code_span(_clipped(typed))
-            await reply(interaction, refused(NOT_AN_ACCOUNT.format(owner=named)))
+            await reply(invocation, refused(NOT_AN_ACCOUNT.format(owner=named)))
             return
         # What was typed beats what was pasted. Somebody who filled in both meant the one they
         # typed, and silently preferring the URL would be this command overruling them about the
         # half of the address people get wrong.
         wanted = ChosenBoard(number=chosen.number, owner=typed or chosen.owner)
 
-        await defer(interaction)
+        await defer(invocation)
         try:
             linked = await boards.assign(
                 guild_id=guild_id,
@@ -289,14 +291,14 @@ def build_board_command(
                 # Whoever ran it, and not a parameter anybody can name. Their GitHub authorisation
                 # is what this board is read under from here on, so linking one on somebody else's
                 # behalf would put a server back on one person's credential.
-                acting=interaction.user.id,
+                acting=invocation.user.id,
             )
         except BoardNotAuthorisedError:
-            await _sign_in_to_link(interaction, verification, guild_id, wanted, reason="")
+            await _sign_in_to_link(invocation, verification, guild_id, wanted, reason="")
             return
         except BoardUnreadableError as unopenable:
             await _sign_in_to_link(
-                interaction, verification, guild_id, wanted, reason=unopenable.message
+                invocation, verification, guild_id, wanted, reason=unopenable.message
             )
             return
         except ShannonError as error:
@@ -305,93 +307,97 @@ def build_board_command(
             # wait, and nothing reached the log. The board's own refusals have rows of their own
             # there, so their words are unchanged. Issue #267.
             logger.warning("/board link could not finish: %s", error.message)
-            await reply(interaction, reply_for(error, noun="board"))
+            await reply(invocation, reply_for(error, noun="board"))
             return
 
-        await reply(interaction, done(said(linked)))
+        await reply(invocation, done(said(linked)))
 
     link.autocomplete("board")(_suggesting(boards))
 
     @group.command(name="unlink", description="Stop mirroring this server's board")
     async def unlink(interaction: discord.Interaction) -> None:
-        guild_id = await in_a_server(interaction, "board unlink", gate, REGISTER_ROLES)
+        invocation = DiscordInvocation(interaction)
+        guild_id = await in_a_server(invocation, "board unlink", gate, REGISTER_ROLES)
         if guild_id is None:
             return
 
         # Deferred although nothing here talks to GitHub: unlinking forgets every card pairing
         # in the repository in one bulk update, then deletes a credential in a second
         # transaction, and a large repository or a lock wait can outrun Discord's three seconds.
-        await defer(interaction)
+        await defer(invocation)
         try:
             unlinked = await boards.unassign(guild_id=guild_id)
         except NotRegisteredError as error:
-            await reply(interaction, reply_for(error, noun="repository"))
+            await reply(invocation, reply_for(error, noun="repository"))
             return
 
-        await reply(interaction, done(_unlinked(unlinked)))
+        await reply(invocation, done(_unlinked(unlinked)))
 
     @group.command(
         name="authorise", description="Let the cards you move from Discord move as you on GitHub"
     )
     async def authorise(interaction: discord.Interaction) -> None:
-        guild_id = await in_a_server(interaction, "board authorise", gate, BOARD_ROLES)
+        invocation = DiscordInvocation(interaction)
+        guild_id = await in_a_server(invocation, "board authorise", gate, BOARD_ROLES)
         if guild_id is None:
             return
 
         if not verification.can_authorise_a_board:
-            await reply(interaction, refused(NOT_CONFIGURED))
+            await reply(invocation, refused(NOT_CONFIGURED))
             return
 
-        await defer(interaction)
+        await defer(invocation)
         # Issued for whoever ran it, never for an argument; see the module docstring.
         url = await verification.link_for(
             guild_id=guild_id,
-            discord_user_id=interaction.user.id,
+            discord_user_id=invocation.user.id,
             purpose=VerificationPurpose.BOARD,
             tier=BOARD_ROLES,
         )
-        await reply(interaction, owed(SIGN_IN.format(url=url)))
+        await reply(invocation, owed(SIGN_IN.format(url=url)))
 
     @group.command(
         name="withdraw", description="Take back the GitHub authorisation you gave this bot"
     )
     async def withdraw(interaction: discord.Interaction) -> None:
+        invocation = DiscordInvocation(interaction)
         # The server check without a tier, because this half has none: see the module docstring.
-        guild_id = await server_of(interaction)
+        guild_id = await server_of(invocation)
         if guild_id is None:
             return
 
         # No deferral: one delete, and nothing that talks to GitHub.
-        gone = await authorisations.forget(guild_id=guild_id, discord_user_id=interaction.user.id)
-        await reply(interaction, done(WITHDRAWN if gone else NOTHING_TO_WITHDRAW))
+        gone = await authorisations.forget(guild_id=guild_id, discord_user_id=invocation.user.id)
+        await reply(invocation, done(WITHDRAWN if gone else NOTHING_TO_WITHDRAW))
 
     @group.command(
         name="show", description="Which board this server mirrors, and whose access reads it"
     )
     async def show(interaction: discord.Interaction) -> None:
-        guild_id = await in_a_server(interaction, "board show", gate, BOARD_ROLES)
+        invocation = DiscordInvocation(interaction)
+        guild_id = await in_a_server(invocation, "board show", gate, BOARD_ROLES)
         if guild_id is None:
             return
 
-        await defer(interaction)
+        await defer(invocation)
         try:
-            standing = await boards.standing(guild_id=guild_id, asking=interaction.user.id)
+            standing = await boards.standing(guild_id=guild_id, asking=invocation.user.id)
         except ShannonError as error:
             # Through the reply table, for the reason `link` gives. Issue #267.
             logger.warning("/board show could not finish: %s", error.message)
-            await reply(interaction, reply_for(error, noun="board"))
+            await reply(invocation, reply_for(error, noun="board"))
             return
 
         # Owed where the board is linked and is not being read, because that is something
         # somebody has to do; done otherwise, including a server with no board at all.
         healthy = standing.number is None or standing.title is not None
-        await reply(interaction, done(_shown(standing)) if healthy else owed(_shown(standing)))
+        await reply(invocation, done(_shown(standing)) if healthy else owed(_shown(standing)))
 
     return group
 
 
 async def _sign_in_to_link(
-    interaction: discord.Interaction,
+    invocation: Invocation,
     verification: AuthorisesBoards,
     guild_id: int,
     wanted: ChosenBoard,
@@ -412,12 +418,12 @@ async def _sign_in_to_link(
     if not verification.can_authorise_a_board:
         # Nobody can be sent anywhere. Where the board would not open, the reason is still the
         # answer worth giving; where nobody had authorised, there is nothing to authorise with.
-        await reply(interaction, refused(reason or NOT_CONFIGURED))
+        await reply(invocation, refused(reason or NOT_CONFIGURED))
         return
 
     url = await verification.link_for(
         guild_id=guild_id,
-        discord_user_id=interaction.user.id,
+        discord_user_id=invocation.user.id,
         purpose=VerificationPurpose.BOARD,
         board=wanted,
         # The tier `/board link` is gated on, which is the only half that comes through here.
@@ -428,7 +434,7 @@ async def _sign_in_to_link(
         if reason
         else SIGN_IN_TO_LINK.format(board=_named(wanted), url=url)
     )
-    await reply(interaction, owed(message))
+    await reply(invocation, owed(message))
 
 
 def _named(wanted: ChosenBoard) -> str:

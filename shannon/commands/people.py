@@ -16,6 +16,7 @@ from discord import app_commands
 from shannon.commands._guards import DecidesGitHubAccess, github_allows, in_a_thread
 from shannon.commands._permissions import SYNC_ROLES
 from shannon.commands._replies import reply_for
+from shannon.discord_bot.invocation import DiscordInvocation, Invocation
 from shannon.discord_bot.permissions import PermissionGate
 from shannon.discord_bot.responses import defer, done, reply
 from shannon.discord_bot.slash import SlashCommand
@@ -49,7 +50,8 @@ def build_assign_command(
     @app_commands.describe(member="Who to put on this item")
     @app_commands.guild_only()
     async def assign(interaction: discord.Interaction, member: discord.Member) -> None:
-        await _act(interaction, "assign", gate, access, member, service.assign)
+        invocation = DiscordInvocation(interaction)
+        await _act(invocation, "assign", gate, access, member.id, service.assign)
 
     # discord.py's decorator leaves the binding parameter unsolved for a module-level command, so
     # it hands back `Command[Unknown, ...]` whatever this is declared as. See `discord_bot/slash`.
@@ -63,7 +65,8 @@ def build_unassign_command(
     @app_commands.describe(member="Who to take off this item")
     @app_commands.guild_only()
     async def unassign(interaction: discord.Interaction, member: discord.Member) -> None:
-        await _act(interaction, "unassign", gate, access, member, service.unassign)
+        invocation = DiscordInvocation(interaction)
+        await _act(invocation, "unassign", gate, access, member.id, service.unassign)
 
     return unassign  # pyright: ignore[reportUnknownVariableType]
 
@@ -77,7 +80,8 @@ def build_request_review_command(
     @app_commands.describe(member="Who to ask for a review")
     @app_commands.guild_only()
     async def request_review(interaction: discord.Interaction, member: discord.Member) -> None:
-        await _act(interaction, "request_review", gate, access, member, service.request_review)
+        invocation = DiscordInvocation(interaction)
+        await _act(invocation, "request_review", gate, access, member.id, service.request_review)
 
     return request_review  # pyright: ignore[reportUnknownVariableType]
 
@@ -91,7 +95,10 @@ def build_unrequest_review_command(
     @app_commands.describe(member="Whose review request to withdraw")
     @app_commands.guild_only()
     async def unrequest_review(interaction: discord.Interaction, member: discord.Member) -> None:
-        await _act(interaction, "unrequest_review", gate, access, member, service.unrequest_review)
+        invocation = DiscordInvocation(interaction)
+        await _act(
+            invocation, "unrequest_review", gate, access, member.id, service.unrequest_review
+        )
 
     return unrequest_review  # pyright: ignore[reportUnknownVariableType]
 
@@ -103,11 +110,11 @@ class _Change(Protocol):
 
 
 async def _act(
-    interaction: discord.Interaction,
+    invocation: Invocation,
     name: str,
     gate: PermissionGate,
     access: DecidesGitHubAccess,
-    member: discord.Member,
+    discord_user_id: int,
     call: _Change,
 ) -> None:
     """The half all four commands share: check, defer, call, answer.
@@ -115,20 +122,20 @@ async def _act(
     Nothing is posted into the thread: GitHub sends the change back as a delivery, and the
     ordinary mirror rewrites the block and says who was asked, exactly once.
     """
-    where = await in_a_thread(interaction, name, gate, SYNC_ROLES)
+    where = await in_a_thread(invocation, name, gate, SYNC_ROLES)
     if where is None:
         return
 
-    await defer(interaction)
-    if not await github_allows(interaction, access, where.guild_id, at_least=github_people.WRITE):
+    await defer(invocation)
+    if not await github_allows(invocation, access, where.guild_id, at_least=github_people.WRITE):
         return
     try:
-        outcome = await call(thread_id=where.channel_id, discord_user_id=member.id)
+        outcome = await call(thread_id=where.channel_id, discord_user_id=discord_user_id)
     except ShannonError as error:
         logger.warning("/%s could not finish: %s", name, error.message)
-        await reply(interaction, reply_for(error))
+        await reply(invocation, reply_for(error))
     else:
-        await reply(interaction, done(_said(outcome, member.id)))
+        await reply(invocation, done(_said(outcome, discord_user_id)))
 
 
 def _said(outcome: PeopleOutcome, discord_user_id: int) -> str:

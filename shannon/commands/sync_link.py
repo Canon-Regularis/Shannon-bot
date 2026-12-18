@@ -15,6 +15,7 @@ from discord import app_commands
 from shannon.commands._guards import in_a_server
 from shannon.commands._permissions import SYNC_ROLES
 from shannon.commands._replies import reply_for
+from shannon.discord_bot.invocation import DiscordInvocation, Invocation
 from shannon.discord_bot.permissions import PermissionGate
 from shannon.discord_bot.responses import defer, done, reply
 from shannon.discord_bot.slash import SlashCommand
@@ -31,7 +32,7 @@ class SyncsByLink(Protocol):
 
 
 async def _act(
-    interaction: discord.Interaction,
+    invocation: Invocation,
     link: str,
     *,
     name: str,
@@ -43,20 +44,20 @@ async def _act(
 
     Each keeps its own parameter name, because that is what somebody types in Discord.
     """
-    guild_id = await in_a_server(interaction, name, gate, SYNC_ROLES)
+    guild_id = await in_a_server(invocation, name, gate, SYNC_ROLES)
     if guild_id is None:
         return
 
-    await defer(interaction)
+    await defer(invocation)
     try:
         outcome = await service.sync_link(guild_id=guild_id, link=link)
     except ShannonError as error:
         logger.warning("/%s could not finish: %s", name, error.message)
-        await reply(interaction, reply_for(error, noun=noun))
+        await reply(invocation, reply_for(error, noun=noun))
     else:
         verb = "Opened" if outcome.created else "Updated"
         await reply(
-            interaction,
+            invocation,
             done(
                 f"{verb} the thread for {outcome.full_name}#{outcome.number}: "
                 f"<#{outcome.thread_id}>."
@@ -69,7 +70,8 @@ def build_pr_command(service: SyncsByLink, gate: PermissionGate) -> SlashCommand
     @app_commands.describe(pr_link="Link to the GitHub pull request")
     @app_commands.guild_only()
     async def pr(interaction: discord.Interaction, pr_link: str) -> None:
-        await _act(interaction, pr_link, name="pr", noun="pull request", service=service, gate=gate)
+        invocation = DiscordInvocation(interaction)
+        await _act(invocation, pr_link, name="pr", noun="pull request", service=service, gate=gate)
 
     # `app_commands.command()` leaves the command's binding type unknown, and
     # `discord_bot/slash.py` argues `Any` is the only truthful thing to put in.
@@ -81,7 +83,8 @@ def build_issue_command(service: SyncsByLink, gate: PermissionGate) -> SlashComm
     @app_commands.describe(issue_link="Link to the GitHub issue")
     @app_commands.guild_only()
     async def issue(interaction: discord.Interaction, issue_link: str) -> None:
-        await _act(interaction, issue_link, name="issue", noun="issue", service=service, gate=gate)
+        invocation = DiscordInvocation(interaction)
+        await _act(invocation, issue_link, name="issue", noun="issue", service=service, gate=gate)
 
     # `app_commands.command()` leaves the command's binding type unknown, and
     # `discord_bot/slash.py` argues `Any` is the only truthful thing to put in.

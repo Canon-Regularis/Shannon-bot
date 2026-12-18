@@ -9,6 +9,7 @@ from discord import app_commands
 from shannon.commands._guards import in_a_server
 from shannon.commands._permissions import REGISTER_ROLES
 from shannon.commands._replies import reply_for
+from shannon.discord_bot.invocation import DiscordInvocation, Permits, permits
 from shannon.discord_bot.permissions import PermissionGate
 from shannon.discord_bot.responses import defer, done, refused, reply
 from shannon.discord_bot.slash import SlashCommand
@@ -33,18 +34,19 @@ def build_link_team_command(service: LinksTeams, gate: PermissionGate) -> SlashC
     async def link_team(
         interaction: discord.Interaction, github_team: str, role: discord.Role
     ) -> None:
+        invocation = DiscordInvocation(interaction)
         # Unlike /link there is no anybody-may-claim-their-own case: this points a whole role
         # at a name, which is the same kind of decision as mapping a channel.
-        guild_id = await in_a_server(interaction, "link_team", gate, REGISTER_ROLES)
+        guild_id = await in_a_server(invocation, "link_team", gate, REGISTER_ROLES)
         if guild_id is None:
             return
         if role.is_default():
             # `@everyone` is a role Discord gives every member, and pinging it is what the
             # mention rules in the client exist to make impossible.
-            await reply(interaction, refused("Pick a real role. Everyone is not a review team."))
+            await reply(invocation, refused("Pick a real role. Everyone is not a review team."))
             return
 
-        await defer(interaction)
+        await defer(invocation)
         try:
             linked = await service.link(
                 guild_id=guild_id,
@@ -53,14 +55,12 @@ def build_link_team_command(service: LinksTeams, gate: PermissionGate) -> SlashC
             )
         except ShannonError as error:
             logger.warning("/link_team could not finish: %s", error.message)
-            await reply(interaction, reply_for(error, noun="team"))
+            await reply(invocation, reply_for(error, noun="team"))
         else:
+            warning = _unmentionable_role_warning(role, permits(interaction.app_permissions))
             await reply(
-                interaction,
-                done(
-                    f"Reviews asked of the {linked} team will now ping <@&{role.id}>."
-                    f"{_unmentionable_role_warning(interaction, role)}"
-                ),
+                invocation,
+                done(f"Reviews asked of the {linked} team will now ping <@&{role.id}>.{warning}"),
             )
 
     # `app_commands.command()` leaves the command's binding type unknown, and
@@ -68,7 +68,17 @@ def build_link_team_command(service: LinksTeams, gate: PermissionGate) -> SlashC
     return link_team  # pyright: ignore[reportUnknownVariableType]
 
 
-def _unmentionable_role_warning(interaction: discord.Interaction, role: discord.Role) -> str:
+class PingedRole(Protocol):
+    """The role a team is pointed at, as far as whether its ping will reach anybody."""
+
+    @property
+    def id(self) -> int: ...
+
+    @property
+    def mentionable(self) -> bool: ...
+
+
+def _unmentionable_role_warning(role: PingedRole, bot_may: Permits) -> str:
     """Warn when the mention this command promises will reach nobody, or say nothing.
 
     Discord notifies a role's members only if the role is mentionable or the sender holds Mention
@@ -77,7 +87,7 @@ def _unmentionable_role_warning(interaction: discord.Interaction, role: discord.
     a refusal, but the ping is stamped as spent whether or not anybody read it, so every review
     request that passes before the fix is silent.
     """
-    if role.mentionable or interaction.app_permissions.mention_everyone:
+    if role.mentionable or bot_may.mention_everyone:
         return ""
     return (
         f" Nobody will be notified by that yet: <@&{role.id}> is not mentionable, so Discord "

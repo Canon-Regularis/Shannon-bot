@@ -23,6 +23,7 @@ from discord import app_commands
 from shannon.commands._guards import DecidesGitHubAccess, github_allows, in_a_thread
 from shannon.commands._permissions import SYNC_ROLES
 from shannon.commands._replies import reply_for
+from shannon.discord_bot.invocation import DiscordInvocation, Invocation
 from shannon.discord_bot.permissions import PermissionGate
 from shannon.discord_bot.responses import defer, done, refused, reply
 from shannon.discord_bot.slash import SlashCommand
@@ -58,8 +59,9 @@ def build_log_conversation_command(
     )
     @app_commands.guild_only()
     async def log_conversation(interaction: discord.Interaction) -> None:
+        invocation = DiscordInvocation(interaction)
         await _act(
-            interaction,
+            invocation,
             "log_conversation",
             gate,
             service,
@@ -98,15 +100,16 @@ def build_stop_conversation_command(
     )
     @app_commands.guild_only()
     async def stop_conversation(interaction: discord.Interaction) -> None:
+        invocation = DiscordInvocation(interaction)
         # Not the deployment's flag: `True` is the "always works" above, spelled where the capture
         # check reads it, so a stop gets past that check whatever capture is set to (#267).
-        await _act(interaction, "stop_conversation", gate, service, starting=False, capturing=True)
+        await _act(invocation, "stop_conversation", gate, service, starting=False, capturing=True)
 
     return stop_conversation  # pyright: ignore[reportUnknownVariableType]
 
 
 async def _act(
-    interaction: discord.Interaction,
+    interaction: Invocation,
     command: str,
     gate: PermissionGate,
     service: LogsConversations,

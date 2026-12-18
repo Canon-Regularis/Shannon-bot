@@ -10,10 +10,9 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Protocol
 
-import discord
-
 from shannon.commands._cooldowns import Cooldown, NotYet
 from shannon.commands._replies import comes_right
+from shannon.discord_bot.invocation import Invocation
 from shannon.discord_bot.permissions import PermissionGate
 from shannon.discord_bot.responses import defer, owed, refused, reply
 from shannon.discord_bot.roles import CommandRole
@@ -39,7 +38,7 @@ class InAThread:
     channel_id: int
 
 
-async def server_of(interaction: discord.Interaction) -> int | None:
+async def server_of(interaction: Invocation) -> int | None:
     """The guild this was run in, or None having said why not. No tier is asked about.
 
     For a command anybody may run, and for the half of one that needs no role. Each such command
@@ -53,7 +52,7 @@ async def server_of(interaction: discord.Interaction) -> int | None:
 
 
 async def in_a_server(
-    interaction: discord.Interaction,
+    interaction: Invocation,
     command: str,
     gate: PermissionGate,
     roles: Collection[CommandRole],
@@ -68,7 +67,7 @@ async def in_a_server(
 
 
 async def holds_the_tier(
-    interaction: discord.Interaction,
+    interaction: Invocation,
     guild_id: int,
     command: str,
     gate: PermissionGate,
@@ -125,7 +124,7 @@ def _joined(*parts: str) -> str:
 
 
 async def its_turn(
-    interaction: discord.Interaction,
+    interaction: Invocation,
     cooldown: Cooldown,
     key: int,
     said: Callable[[NotYet], str],
@@ -150,7 +149,7 @@ async def its_turn(
 
 
 async def in_a_thread(
-    interaction: discord.Interaction,
+    interaction: Invocation,
     command: str,
     gate: PermissionGate,
     roles: Collection[CommandRole],
@@ -177,7 +176,7 @@ class DecidesGitHubAccess(Protocol):
 
 
 async def github_allows(
-    interaction: discord.Interaction,
+    interaction: Invocation,
     access: DecidesGitHubAccess,
     guild_id: int,
     *,

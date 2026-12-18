@@ -23,6 +23,7 @@ from shannon.commands._guards import in_a_thread, its_turn
 from shannon.commands._permissions import SYNC_ROLES
 from shannon.commands._replies import reply_for
 from shannon.commands._words import NOBODY_PINGED
+from shannon.discord_bot.invocation import DiscordInvocation
 from shannon.discord_bot.permissions import PermissionGate
 from shannon.discord_bot.responses import defer, done, reply
 from shannon.discord_bot.slash import SlashCommand
@@ -53,17 +54,18 @@ def build_regenerate_command(
     )
     @app_commands.guild_only()
     async def regenerate(interaction: discord.Interaction) -> None:
-        where = await in_a_thread(interaction, "regenerate", gate, SYNC_ROLES)
+        invocation = DiscordInvocation(interaction)
+        where = await in_a_thread(invocation, "regenerate", gate, SYNC_ROLES)
         if where is None:
             return
 
         # Keyed on the thread, which inside one is Discord's `channel_id`.
-        if not await its_turn(interaction, turns, where.channel_id, _not_yet):
+        if not await its_turn(invocation, turns, where.channel_id, _not_yet):
             return
         # Every way out finishes the run, a failure included, as `/refresh` does and for its
         # reasons.
         try:
-            await defer(interaction)
+            await defer(invocation)
             try:
                 # Inside a thread Discord's `channel_id` is the thread's own id, which is why the
                 # command takes no argument.
@@ -72,9 +74,9 @@ def build_regenerate_command(
                 logger.warning("/regenerate could not finish: %s", error.message)
                 # No `noun`, so a 404 reads as "that item": the command does not know which kind
                 # of item it is in until it has looked.
-                await reply(interaction, reply_for(error))
+                await reply(invocation, reply_for(error))
             else:
-                await reply(interaction, done(_said(outcome)))
+                await reply(invocation, done(_said(outcome)))
         finally:
             turns.finish(where.channel_id)
 

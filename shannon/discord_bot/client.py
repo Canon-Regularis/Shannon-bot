@@ -10,6 +10,7 @@ import discord
 from discord import app_commands
 
 from shannon.discord_bot.capture import CapturedMessage, captured, from_a_person, has_words
+from shannon.discord_bot.invocation import DiscordInvocation
 from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.responses import reply
 from shannon.discord_bot.slash import Installable
@@ -124,7 +125,7 @@ class ShannonBot(discord.Client):
         # say so (#269).
         try:
             with contextlib.suppress(discord.HTTPException):
-                await reply(interaction, self._explain_error(error))
+                await reply(DiscordInvocation(interaction), self._explain_error(error))
         except UNREACHABLE as unreachable:
             logger.warning(
                 "could not reach Discord to answer the failed slash command: %r", unreachable

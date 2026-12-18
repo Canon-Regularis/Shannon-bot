@@ -13,9 +13,7 @@ service's own integration tests' to check.
 from __future__ import annotations
 
 from collections.abc import Callable, Collection
-from typing import cast
 
-import discord
 import pytest
 
 from shannon.commands._guards import (
@@ -76,9 +74,8 @@ async def guarded(
     *,
     aside: str = "",
 ) -> bool:
-    """The guard on `/pr`'s tiers unless a test says otherwise, with the stand-in cast once."""
-    theirs = cast(discord.Interaction, interaction)
-    return await holds_the_tier(theirs, GUILD, "pr", gate, roles, aside=aside)
+    """The guard on `/pr`'s tiers unless a test says otherwise."""
+    return await holds_the_tier(interaction, GUILD, "pr", gate, roles, aside=aside)
 
 
 class TestAMemberWithTheRole:
@@ -179,9 +176,7 @@ class TestAMemberGitHubLetsIn:
     async def test_the_server_guard_hands_back_the_guild(self) -> None:
         interaction = ran_by()
 
-        found = await in_a_server(
-            cast(discord.Interaction, interaction), "pr", gate_with(FakeGrants(None)), SYNC_ROLES
-        )
+        found = await in_a_server(interaction, "pr", gate_with(FakeGrants(None)), SYNC_ROLES)
 
         assert found == GUILD
 
@@ -256,9 +251,7 @@ class TestWhereItWasRun:
         interaction = ran_by()
         interaction.guild_id = None
 
-        found = await in_a_server(
-            cast(discord.Interaction, interaction), "pr", gate_with(grants), SYNC_ROLES
-        )
+        found = await in_a_server(interaction, "pr", gate_with(grants), SYNC_ROLES)
 
         assert found is None
         assert grants.asked == []
@@ -268,12 +261,7 @@ class TestWhereItWasRun:
         """The channel is checked after the tier, with GitHub as much as with the role."""
         interaction = ran_by(channel_id=None)
 
-        found = await in_a_thread(
-            cast(discord.Interaction, interaction),
-            "pr",
-            gate_with(FakeGrants(READ_ONLY)),
-            SYNC_ROLES,
-        )
+        found = await in_a_thread(interaction, "pr", gate_with(FakeGrants(READ_ONLY)), SYNC_ROLES)
 
         assert found is None
         assert interaction.said.endswith(READ_ONLY)
@@ -281,9 +269,7 @@ class TestWhereItWasRun:
     async def test_in_no_channel_somebody_github_lets_in_is_told_about_the_channel(self) -> None:
         interaction = ran_by(channel_id=None)
 
-        found = await in_a_thread(
-            cast(discord.Interaction, interaction), "pr", gate_with(FakeGrants(None)), SYNC_ROLES
-        )
+        found = await in_a_thread(interaction, "pr", gate_with(FakeGrants(None)), SYNC_ROLES)
 
         assert found is None
         assert interaction.followup.messages == [f"{REFUSED} {NOT_IN_A_THREAD}"]
@@ -296,7 +282,7 @@ class TestTheGuardThatAsksNoTier:
         interaction = ran_by()
         interaction.guild_id = None
 
-        found = await server_of(cast(discord.Interaction, interaction))
+        found = await server_of(interaction)
 
         assert found is None
         assert interaction.response.messages == [f"{REFUSED} {NOT_IN_A_SERVER}"]
@@ -305,7 +291,7 @@ class TestTheGuardThatAsksNoTier:
     async def test_inside_one_it_hands_back_the_guild_and_says_nothing(self) -> None:
         interaction = ran_by()
 
-        found = await server_of(cast(discord.Interaction, interaction))
+        found = await server_of(interaction)
 
         assert found == GUILD
         assert interaction.replies == []

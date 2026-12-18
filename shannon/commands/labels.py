@@ -17,6 +17,7 @@ from shannon.commands._choices import MOST_CHOICES, Suggesting
 from shannon.commands._guards import DecidesGitHubAccess, github_allows, in_a_thread
 from shannon.commands._permissions import SYNC_ROLES
 from shannon.commands._replies import reply_for
+from shannon.discord_bot.invocation import DiscordInvocation, Invocation
 from shannon.discord_bot.permissions import PermissionGate
 from shannon.discord_bot.responses import defer, done, reply
 from shannon.discord_bot.slash import SlashCommand
@@ -53,7 +54,8 @@ def build_label_command(
     @app_commands.describe(name="Which label, from the ones this repository has")
     @app_commands.guild_only()
     async def label(interaction: discord.Interaction, name: str) -> None:
-        await _act(interaction, "label", gate, access, name, service, adding=True)
+        invocation = DiscordInvocation(interaction)
+        await _act(invocation, "label", gate, access, name, service, adding=True)
 
     label.autocomplete("name")(_suggesting(suggestions))
     # discord.py's decorator leaves the binding parameter unsolved for a module-level command,
@@ -72,7 +74,8 @@ def build_unlabel_command(
     @app_commands.describe(name="Which label to remove")
     @app_commands.guild_only()
     async def unlabel(interaction: discord.Interaction, name: str) -> None:
-        await _act(interaction, "unlabel", gate, access, name, service, adding=False)
+        invocation = DiscordInvocation(interaction)
+        await _act(invocation, "unlabel", gate, access, name, service, adding=False)
 
     unlabel.autocomplete("name")(_suggesting(suggestions))
     return unlabel  # pyright: ignore[reportUnknownVariableType]
@@ -106,7 +109,7 @@ def _suggesting(suggestions: SuggestsLabels) -> Suggesting:
 
 
 async def _act(
-    interaction: discord.Interaction,
+    interaction: Invocation,
     command: str,
     gate: PermissionGate,
     access: DecidesGitHubAccess,
