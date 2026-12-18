@@ -14,6 +14,7 @@ from __future__ import annotations
 import inspect
 from typing import Any
 
+import discord
 import pytest
 
 # `typing` has this from 3.13 on, and 3.12 is still supported. Before it, the only way in was
@@ -46,7 +47,16 @@ from shannon.container import BoardTransport, Container
 from shannon.db.stores.muted_members import MutedMemberStore
 from shannon.db.stores.team_links import TeamLinkStore
 from shannon.db.stores.user_links import UserLinkStore
+from shannon.discord_bot.capture import NamesRolesAndChannels, Said
 from shannon.discord_bot.client import CapturesMessages, ShannonBot
+from shannon.discord_bot.invocation import (
+    Caller,
+    DiscordInvocation,
+    FollowsUp,
+    Invocation,
+    Responds,
+    SentReply,
+)
 from shannon.discord_bot.permissions import GrantsTiers, MemberTiers, RoleNames
 from shannon.discord_bot.roles import ConfiguredRoles
 from shannon.discord_bot.threads import (
@@ -191,6 +201,15 @@ from shannon.services.workflow import (
 from tests.fakes.board_credentials import FakeBoardCredentials
 from tests.fakes.board_links import NoBoardLinks
 from tests.fakes.boards import FakeBoard
+from tests.fakes.discord_objects import (
+    FakeFollowup,
+    FakeGuild,
+    FakeInteraction,
+    FakeMember,
+    FakeMessage,
+    FakeResponse,
+    FakeWebhookMessage,
+)
 from tests.fakes.github import FakeGitHubClient, FakeGitHubTransport
 from tests.fakes.grants import FakeGrants
 from tests.fakes.handlers import RecordingHandler
@@ -418,6 +437,26 @@ IMPLEMENTATIONS: list[tuple[type[Any], type[Any]]] = [
     (NamesColumns, BoardColumns),
     (AnnouncesInThread, EveryoneApprovedLine),
     (AnnouncesInThread, CommitLine),
+    # Issue #207. What every command reads its interaction through, against the adapter over the
+    # real one and the stand-in every command test runs against. The parts are rows of their own,
+    # against discord.py's classes as well as the fakes: the adapter's properties hand those over,
+    # so a member discord.py renames fails here, naming it, as well as in the type checkers.
+    (Invocation, DiscordInvocation),
+    (Invocation, FakeInteraction),
+    (Responds, discord.InteractionResponse),
+    (Responds, FakeResponse),
+    (FollowsUp, discord.Webhook),
+    (FollowsUp, FakeFollowup),
+    (SentReply, discord.WebhookMessage),
+    (SentReply, FakeWebhookMessage),
+    (Caller, FakeMember),
+    # Issue #207. What capture reads off a message, against discord.py's own and the stand-in
+    # every capture test runs against. The guild's two lookups are a row of their own, since
+    # they are the part with signatures to drift.
+    (Said, discord.Message),
+    (Said, FakeMessage),
+    (NamesRolesAndChannels, discord.Guild),
+    (NamesRolesAndChannels, FakeGuild),
 ]
 
 
@@ -459,6 +498,20 @@ def accepts_everything_promised(promised: inspect.Signature, real: inspect.Signa
     return None
 
 
+def offers(implementation: type[Any], name: str) -> bool:
+    """Whether the class has the member, or declares it for every instance to have.
+
+    An attribute set in `__init__` is not on the class until an instance exists, and building one
+    of every implementation here would need everything each is built from. So an annotation on
+    the class counts, which is how a dataclass field with a factory and a stand-in's declared
+    attributes are found (#207). Only an annotation: a name merely mentioned in a docstring or a
+    method body is not one.
+    """
+    return hasattr(implementation, name) or any(
+        name in inspect.get_annotations(klass) for klass in implementation.__mro__
+    )
+
+
 def describe(protocol: type[Any], implementation: type[Any]) -> str:
     return f"{implementation.__name__} against {protocol.__name__}"
 
@@ -469,7 +522,7 @@ def describe(protocol: type[Any], implementation: type[Any]) -> str:
 class TestNothingIsNarrowerThanWhatItReplaces:
     def test_every_member_exists(self, protocol: type[object], implementation: type[Any]) -> None:
         missing = sorted(
-            name for name in get_protocol_members(protocol) if not hasattr(implementation, name)
+            name for name in get_protocol_members(protocol) if not offers(implementation, name)
         )
 
         assert not missing, (

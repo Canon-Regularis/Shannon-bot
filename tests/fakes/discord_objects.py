@@ -84,9 +84,10 @@ class FakeWebhookMessage:
 class FakeFollowup:
     """Everything sent after the first answer, and the message each send handed back.
 
-    A message comes back whatever `wait` says, which is why `wait` is left in `**_`: discord.py
-    forces it for an interaction's followups, because those go through an application webhook, so
-    the real one always returns the message it sent. Issue #240.
+    A message comes back whatever `wait` says: discord.py forces it for an interaction's followups,
+    because those go through an application webhook, so the real one always returns the message it
+    sent. Issue #240. It is named all the same, so the conformance table can hold this to
+    `FollowsUp`, which names it (#207).
     """
 
     def __init__(self) -> None:
@@ -102,6 +103,7 @@ class FakeFollowup:
         *,
         view: object = None,
         ephemeral: bool = False,
+        wait: bool = False,
         **_: Any,
     ) -> FakeWebhookMessage:
         self.messages.append(_said(content, view))
@@ -227,7 +229,19 @@ def a_message(**changes: Any) -> FakeMessage:
 
 
 class FakeInteraction:
-    """Enough of discord.Interaction for command callbacks to run without Discord."""
+    """Enough of discord.Interaction for command callbacks to run without Discord.
+
+    What the commands read through `Invocation` is declared here on the class, so the conformance
+    table can see it without building one (#207). The rest is what a callback reads off the real
+    interaction itself, at the boundary: the channel, both sets of permissions, the options typed
+    so far, and the command Discord resolved.
+    """
+
+    guild_id: int | None
+    channel_id: int | None
+    user: FakeMember
+    response: FakeResponse
+    followup: FakeFollowup
 
     def __init__(
         self,
