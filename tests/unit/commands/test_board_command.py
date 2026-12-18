@@ -15,9 +15,8 @@ from __future__ import annotations
 import inspect
 import logging
 from collections.abc import Collection
-from typing import Any, cast
+from typing import Any
 
-import discord
 import pytest
 from discord import app_commands
 
@@ -49,6 +48,7 @@ from shannon.services.boards import (
     said,
 )
 from tests.fakes.discord_objects import FakeInteraction, FakeMember
+from tests.support.commands import press, typed_into
 from tests.unit.commands.conftest import administrator, default_gate, developer, project_manager
 
 pytestmark = pytest.mark.unit
@@ -194,19 +194,6 @@ class Built:
         return found
 
 
-async def fire(
-    command: app_commands.Command[Any, ..., Any], interaction: FakeInteraction, *args: str
-) -> None:
-    """Run one half, with discord.py's typing answered once rather than at every call.
-
-    Two things it cannot see through: the interaction is a stand-in, so it is cast to the real
-    one, and `app_commands.Command` declares its parameters as `...`, which pyright reads as a
-    definite arity rather than as anything goes. One suppression with its reason beside it.
-    """
-    theirs = cast(discord.Interaction, interaction)
-    await command.callback(theirs, *args)  # type: ignore[arg-type]  # pyright: ignore[reportCallIssue]
-
-
 def nobody() -> FakeMember:
     """A member holding no role this bot knows about."""
     return FakeMember()
@@ -270,7 +257,7 @@ class TestWhoMayRunEachHalf:
         built = Built()
         interaction = FakeInteraction(user=who())
 
-        await fire(built.sub(name), interaction, *args)
+        await press(built.sub(name), interaction, *args)
 
         assert built.boards.calls or built.boards.unassigned
 
@@ -281,7 +268,7 @@ class TestWhoMayRunEachHalf:
         built = Built()
         interaction = FakeInteraction(user=developer())
 
-        await fire(built.sub(name), interaction, *args)
+        await press(built.sub(name), interaction, *args)
 
         assert "You need one of these roles to use /board " in interaction.reply
         assert (built.boards.calls, built.boards.unassigned) == ([], [])
@@ -294,7 +281,7 @@ class TestWhoMayRunEachHalf:
         built = Built()
         interaction = FakeInteraction(user=who())
 
-        await fire(built.sub(name), interaction)
+        await press(built.sub(name), interaction)
 
         assert built.verification.issued_for or built.boards.asked
 
@@ -305,7 +292,7 @@ class TestWhoMayRunEachHalf:
         built = Built()
         interaction = FakeInteraction(user=developer())
 
-        await fire(built.sub(name), interaction)
+        await press(built.sub(name), interaction)
 
         assert "You need one of these roles" in interaction.reply
         assert (built.verification.issued_for, built.boards.asked) == ([], [])
@@ -318,7 +305,7 @@ class TestWhoMayRunEachHalf:
         built = Built()
         interaction = FakeInteraction(user=who())
 
-        await fire(built.sub("withdraw"), interaction)
+        await press(built.sub("withdraw"), interaction)
 
         assert built.authorisations.forgotten == [(GUILD, interaction.user.id)]
 
@@ -334,7 +321,7 @@ class TestWhoMayRunEachHalf:
         interaction = FakeInteraction()
         interaction.guild_id = None
 
-        await fire(built.sub(name), interaction, *args)
+        await press(built.sub(name), interaction, *args)
 
         assert interaction.said == "Run this inside a server channel."
         assert (built.boards.calls, built.boards.unassigned, built.boards.asked) == ([], [], [])
@@ -347,7 +334,7 @@ class TestWhatArrivesInTheBoardField:
     async def test_a_number_that_was_offered(self) -> None:
         built = Built()
 
-        await fire(built.sub("link"), FakeInteraction(user=administrator()), "3")
+        await press(built.sub("link"), FakeInteraction(user=administrator()), "3")
 
         assert built.boards.calls == [(GUILD, 3, "")]
 
@@ -363,7 +350,7 @@ class TestWhatArrivesInTheBoardField:
         built = Built()
         interaction = FakeInteraction(user=administrator())
 
-        await fire(built.sub("link"), interaction, typed)
+        await press(built.sub("link"), interaction, typed)
 
         assert "is not a board" in interaction.said
         assert "paste the board's URL" in interaction.said, "it offered no way in"
@@ -379,7 +366,7 @@ class TestWhatArrivesInTheBoardField:
         built = Built()
         interaction = FakeInteraction(user=administrator())
 
-        await fire(built.sub("link"), interaction, typed)
+        await press(built.sub("link"), interaction, typed)
 
         assert interaction.said.startswith("That is not a board. Pick one from the list")
         assert "``" not in interaction.said
@@ -392,14 +379,14 @@ class TestWhatArrivesInTheBoardField:
         the list was once answered with "that is not a board", told to somebody who just had."""
         built = Built()
 
-        await fire(built.sub("link"), FakeInteraction(user=administrator()), "#6 Shannon Bot")
+        await press(built.sub("link"), FakeInteraction(user=administrator()), "#6 Shannon Bot")
 
         assert built.boards.calls == [(GUILD, 6, "")]
 
     async def test_a_pasted_url_carries_its_owner(self) -> None:
         built = Built()
 
-        await fire(
+        await press(
             built.sub("link"),
             FakeInteraction(user=administrator()),
             "https://github.com/orgs/acme/projects/6",
@@ -410,7 +397,7 @@ class TestWhatArrivesInTheBoardField:
     async def test_a_typed_owner_is_passed_through(self) -> None:
         built = Built()
 
-        await fire(built.sub("link"), FakeInteraction(user=administrator()), "3", "acme")
+        await press(built.sub("link"), FakeInteraction(user=administrator()), "3", "acme")
 
         assert built.boards.calls == [(GUILD, 3, "acme")]
 
@@ -418,7 +405,7 @@ class TestWhatArrivesInTheBoardField:
         """Somebody who filled in both meant the one they typed."""
         built = Built()
 
-        await fire(
+        await press(
             built.sub("link"),
             FakeInteraction(user=administrator()),
             "https://github.com/users/mona/projects/6",
@@ -432,7 +419,7 @@ class TestWhatArrivesInTheBoardField:
         board one of them owns."""
         built = Built()
 
-        await fire(built.sub("link"), FakeInteraction(user=administrator()), "3", "mona-cat_octo")
+        await press(built.sub("link"), FakeInteraction(user=administrator()), "3", "mona-cat_octo")
 
         assert built.boards.calls == [(GUILD, 3, "mona-cat_octo")]
 
@@ -443,7 +430,7 @@ class TestWhatArrivesInTheBoardField:
         built = Built()
         interaction = FakeInteraction(user=administrator())
 
-        await fire(built.sub("link"), interaction, "3", owner)
+        await press(built.sub("link"), interaction, "3", owner)
 
         assert "is not a GitHub account name" in interaction.said
         assert built.boards.calls == []
@@ -456,7 +443,7 @@ class TestLinkingWithNoAuthorisationYet:
         built = Built(boards=StubBoards(error=BoardNotAuthorisedError("none")))
         interaction = FakeInteraction(user=administrator())
 
-        await fire(built.sub("link"), interaction, "3")
+        await press(built.sub("link"), interaction, "3")
 
         assert built.verification.purposes == [VerificationPurpose.BOARD]
         assert built.verification.boards == [ChosenBoard(number=3, owner="")]
@@ -465,7 +452,7 @@ class TestLinkingWithNoAuthorisationYet:
         built = Built(boards=StubBoards(error=BoardNotAuthorisedError("none")))
         interaction = FakeInteraction(user=project_manager())
 
-        await fire(built.sub("link"), interaction, "3")
+        await press(built.sub("link"), interaction, "3")
 
         assert built.verification.issued_for == [interaction.user.id]
 
@@ -473,7 +460,7 @@ class TestLinkingWithNoAuthorisationYet:
         built = Built(boards=StubBoards(error=BoardNotAuthorisedError("none")))
         interaction = FakeInteraction(user=administrator())
 
-        await fire(built.sub("link"), interaction, "3", "acme")
+        await press(built.sub("link"), interaction, "3", "acme")
 
         assert interaction.mark == OWED
         assert URL in interaction.said
@@ -486,7 +473,7 @@ class TestLinkingWithNoAuthorisationYet:
         built = Built(boards=StubBoards(error=BoardNotAuthorisedError("none")))
         interaction = FakeInteraction(user=administrator())
 
-        await fire(built.sub("link"), interaction, "3")
+        await press(built.sub("link"), interaction, "3")
 
         assert "moves as you" in interaction.said
         assert "the board is read with it" in interaction.said, "linking it is what it is for"
@@ -503,7 +490,7 @@ class TestLinkingWithNoAuthorisationYet:
         built = Built(boards=StubBoards(error=BoardNotAuthorisedError("none")), can=False)
         interaction = FakeInteraction(user=administrator())
 
-        await fire(built.sub("link"), interaction, "3")
+        await press(built.sub("link"), interaction, "3")
 
         assert interaction.said == NOT_CONFIGURED
         assert built.verification.issued_for == []
@@ -530,7 +517,7 @@ class TestLinkingABoardThatWillNotOpen:
         built = Built(boards=StubBoards(error=BoardUnreadableError("acme has no board numbered 3")))
         interaction = FakeInteraction(user=administrator())
 
-        await fire(built.sub("link"), interaction, "3")
+        await press(built.sub("link"), interaction, "3")
 
         assert interaction.said.startswith("acme has no board numbered 3")
         assert URL in interaction.said
@@ -546,7 +533,7 @@ class TestLinkingABoardThatWillNotOpen:
         )
         interaction = FakeInteraction(user=administrator())
 
-        await fire(built.sub("link"), interaction, "3")
+        await press(built.sub("link"), interaction, "3")
 
         assert interaction.mark == REFUSED
         assert interaction.said == "acme has no board numbered 3"
@@ -564,7 +551,7 @@ class TestWhenLinkingIsRefused:
         )
         interaction = FakeInteraction(user=administrator())
 
-        await fire(built.sub("link"), interaction, "3")
+        await press(built.sub("link"), interaction, "3")
 
         assert "/register" in interaction.said
 
@@ -572,7 +559,7 @@ class TestWhenLinkingIsRefused:
         built = Built(boards=StubBoards(error=BoardTakenError("Another server already mirrors it")))
         interaction = FakeInteraction(user=administrator())
 
-        await fire(built.sub("link"), interaction, "3")
+        await press(built.sub("link"), interaction, "3")
 
         assert interaction.mark == REFUSED
         assert interaction.said == "Another server already mirrors it"
@@ -584,7 +571,7 @@ class TestWhenLinkingIsRefused:
         built = Built(boards=StubBoards(error=BoardMovedError(moved)))
         interaction = FakeInteraction(user=administrator())
 
-        await fire(built.sub("link"), interaction, "3")
+        await press(built.sub("link"), interaction, "3")
 
         assert interaction.mark == REFUSED
         assert interaction.said == moved
@@ -600,7 +587,7 @@ class TestWhenLinkingIsRefused:
         )
         interaction = FakeInteraction(user=administrator())
 
-        await fire(built.sub("link"), interaction, "3")
+        await press(built.sub("link"), interaction, "3")
 
         assert interaction.mark == OWED
         assert interaction.said == "GitHub's rate limit is spent. Try again in about 2 minutes."
@@ -613,7 +600,7 @@ class TestWhenLinkingIsRefused:
         built = Built(boards=StubBoards(error=BoardTakenError("Another server already mirrors it")))
 
         with caplog.at_level(logging.WARNING, logger="shannon.commands.board"):
-            await fire(built.sub("link"), FakeInteraction(user=administrator()), "3")
+            await press(built.sub("link"), FakeInteraction(user=administrator()), "3")
 
         assert [record.getMessage() for record in caplog.records] == [
             "/board link could not finish: Another server already mirrors it"
@@ -627,7 +614,7 @@ class TestWhatLinkingSaysBack:
         built = Built(boards=StubBoards(result=link(replaced=9)))
         interaction = FakeInteraction(user=administrator())
 
-        await fire(built.sub("link"), interaction, "3")
+        await press(built.sub("link"), interaction, "3")
 
         assert interaction.mark == SUCCEEDED
         assert interaction.said == said(link(replaced=9))
@@ -637,7 +624,7 @@ class TestUnlinking:
     async def test_it_unlinks_this_servers_board(self) -> None:
         built = Built()
 
-        await fire(built.sub("unlink"), FakeInteraction(user=administrator()))
+        await press(built.sub("unlink"), FakeInteraction(user=administrator()))
 
         assert built.boards.unassigned == [GUILD]
 
@@ -648,7 +635,7 @@ class TestUnlinking:
         built = Built()
         interaction = FakeInteraction(user=administrator())
 
-        await fire(built.sub("unlink"), interaction)
+        await press(built.sub("unlink"), interaction)
 
         assert interaction.followup.messages, "it answered without deferring first"
 
@@ -656,7 +643,7 @@ class TestUnlinking:
         built = Built()
         interaction = FakeInteraction(user=administrator())
 
-        await fire(built.sub("unlink"), interaction)
+        await press(built.sub("unlink"), interaction)
 
         assert interaction.said == "acme/widget was not mirroring a board, and still is not."
 
@@ -668,7 +655,7 @@ class TestUnlinking:
         )
         interaction = FakeInteraction(user=administrator())
 
-        await fire(built.sub("unlink"), interaction)
+        await press(built.sub("unlink"), interaction)
 
         assert "stopped mirroring board #9" in interaction.said
         assert "authorisation" not in interaction.said, "nothing was forgotten, so nobody is named"
@@ -686,7 +673,7 @@ class TestUnlinking:
         )
         interaction = FakeInteraction(user=administrator())
 
-        await fire(built.sub("unlink"), interaction)
+        await press(built.sub("unlink"), interaction)
 
         assert "<@42>'s GitHub authorisation was forgotten" in interaction.said
         assert "not revoking it" in interaction.said
@@ -700,7 +687,7 @@ class TestUnlinking:
         )
         interaction = FakeInteraction(user=administrator())
 
-        await fire(built.sub("unlink"), interaction)
+        await press(built.sub("unlink"), interaction)
 
         assert interaction.mark == REFUSED
         assert interaction.said == "This server has no repository yet. Run /register first."
@@ -714,21 +701,21 @@ class TestTheTierRidesWithTheLink:
     async def test_linking_carries_the_tier_that_links(self) -> None:
         built = Built(boards=StubBoards(error=BoardNotAuthorisedError("none")))
 
-        await fire(built.sub("link"), FakeInteraction(user=administrator()), "3")
+        await press(built.sub("link"), FakeInteraction(user=administrator()), "3")
 
         assert built.verification.tiers == [REGISTER_ROLES]
 
     async def test_a_board_that_will_not_open_carries_it_too(self) -> None:
         built = Built(boards=StubBoards(error=BoardUnreadableError("acme has no board numbered 3")))
 
-        await fire(built.sub("link"), FakeInteraction(user=administrator()), "3")
+        await press(built.sub("link"), FakeInteraction(user=administrator()), "3")
 
         assert built.verification.tiers == [REGISTER_ROLES]
 
     async def test_authorising_carries_the_tier_that_authorises(self) -> None:
         built = Built()
 
-        await fire(built.sub("authorise"), FakeInteraction(user=project_manager()))
+        await press(built.sub("authorise"), FakeInteraction(user=project_manager()))
 
         assert built.verification.tiers == [BOARD_ROLES]
 
@@ -741,7 +728,7 @@ class TestAuthorisingWithoutLinking:
         built = Built()
         interaction = FakeInteraction(user=project_manager())
 
-        await fire(built.sub("authorise"), interaction)
+        await press(built.sub("authorise"), interaction)
 
         assert built.verification.purposes == [VerificationPurpose.BOARD]
         assert built.verification.boards == [None]
@@ -751,7 +738,7 @@ class TestAuthorisingWithoutLinking:
         built = Built()
         interaction = FakeInteraction(user=project_manager())
 
-        await fire(built.sub("authorise"), interaction)
+        await press(built.sub("authorise"), interaction)
 
         assert interaction.mark == OWED
         assert URL in interaction.said
@@ -763,7 +750,7 @@ class TestAuthorisingWithoutLinking:
         built = Built(can=False)
         interaction = FakeInteraction(user=project_manager())
 
-        await fire(built.sub("authorise"), interaction)
+        await press(built.sub("authorise"), interaction)
 
         assert interaction.said == NOT_CONFIGURED
         assert built.verification.issued_for == []
@@ -774,7 +761,7 @@ class TestWithdrawing:
         built = Built()
         interaction = FakeInteraction(user=developer())
 
-        await fire(built.sub("withdraw"), interaction)
+        await press(built.sub("withdraw"), interaction)
 
         assert built.authorisations.forgotten == [(GUILD, interaction.user.id)]
 
@@ -784,7 +771,7 @@ class TestWithdrawing:
         built = Built()
         interaction = FakeInteraction(user=developer())
 
-        await fire(built.sub("withdraw"), interaction)
+        await press(built.sub("withdraw"), interaction)
 
         assert "not the same as revoking" in interaction.said
         assert "Authorized OAuth Apps" in interaction.said
@@ -795,14 +782,14 @@ class TestWithdrawing:
         built = Built(held=False)
         interaction = FakeInteraction(user=developer())
 
-        await fire(built.sub("withdraw"), interaction)
+        await press(built.sub("withdraw"), interaction)
 
         assert interaction.said == NOTHING_TO_WITHDRAW
 
     async def test_withdrawing_asks_github_nothing(self) -> None:
         built = Built()
 
-        await fire(built.sub("withdraw"), FakeInteraction(user=developer()))
+        await press(built.sub("withdraw"), FakeInteraction(user=developer()))
 
         assert built.verification.issued_for == []
 
@@ -812,7 +799,7 @@ class TestShowing:
         built = Built()
         interaction = FakeInteraction(user=project_manager())
 
-        await fire(built.sub("show"), interaction)
+        await press(built.sub("show"), interaction)
 
         assert built.boards.asked == [(GUILD, interaction.user.id)]
 
@@ -820,7 +807,7 @@ class TestShowing:
         built = Built()
         interaction = FakeInteraction(user=project_manager())
 
-        await fire(built.sub("show"), interaction)
+        await press(built.sub("show"), interaction)
 
         assert interaction.mark == SUCCEEDED
         assert "acme/widget mirrors acme's board #3, Roadmap" in interaction.said
@@ -832,7 +819,7 @@ class TestShowing:
         )
         interaction = FakeInteraction(user=project_manager())
 
-        await fire(built.sub("show"), interaction)
+        await press(built.sub("show"), interaction)
 
         assert interaction.mark == SUCCEEDED
         assert "mirrors no board. /board link chooses one." in interaction.said
@@ -843,7 +830,7 @@ class TestShowing:
         built = Built(boards=StubBoards(standing_is=standing(title=None, shared=True)))
         interaction = FakeInteraction(user=project_manager())
 
-        await fire(built.sub("show"), interaction)
+        await press(built.sub("show"), interaction)
 
         assert interaction.mark == OWED
         assert "and so does another server, so neither is being read" in interaction.said
@@ -856,7 +843,7 @@ class TestShowing:
         )
         interaction = FakeInteraction(user=project_manager())
 
-        await fire(built.sub("show"), interaction)
+        await press(built.sub("show"), interaction)
 
         assert interaction.mark == OWED
         assert "nobody's authorisation stands behind it" in interaction.said
@@ -877,7 +864,7 @@ class TestShowing:
         )
         interaction = FakeInteraction(user=project_manager())
 
-        await fire(built.sub("show"), interaction)
+        await press(built.sub("show"), interaction)
 
         assert (
             "Linking it again with /board link board:3 owner:acme (or /board link board:3 alone, "
@@ -895,7 +882,7 @@ class TestShowing:
         )
         interaction = FakeInteraction(user=project_manager())
 
-        await fire(built.sub("show"), interaction)
+        await press(built.sub("show"), interaction)
 
         assert "Linking it again with /board link fixes that" in interaction.said
 
@@ -903,7 +890,7 @@ class TestShowing:
         built = Built(boards=StubBoards(standing_is=standing(title=None, held=False)))
         interaction = FakeInteraction(user=project_manager())
 
-        await fire(built.sub("show"), interaction)
+        await press(built.sub("show"), interaction)
 
         assert interaction.mark == OWED
         assert "linked by <@42>, whose authorisation is gone" in interaction.said
@@ -912,7 +899,7 @@ class TestShowing:
         built = Built(boards=StubBoards(standing_is=standing(title=None)))
         interaction = FakeInteraction(user=project_manager())
 
-        await fire(built.sub("show"), interaction)
+        await press(built.sub("show"), interaction)
 
         assert interaction.mark == OWED
         assert "does not open with their authorisation" in interaction.said
@@ -921,7 +908,7 @@ class TestShowing:
         built = Built(boards=StubBoards(standing_is=standing(yours="octocat")))
         interaction = FakeInteraction(user=project_manager())
 
-        await fire(built.sub("show"), interaction)
+        await press(built.sub("show"), interaction)
 
         assert "You have authorised as octocat" in interaction.said
 
@@ -929,7 +916,7 @@ class TestShowing:
         built = Built()
         interaction = FakeInteraction(user=project_manager())
 
-        await fire(built.sub("show"), interaction)
+        await press(built.sub("show"), interaction)
 
         assert "/board authorise does that" in interaction.said
 
@@ -941,7 +928,7 @@ class TestShowing:
         )
         interaction = FakeInteraction(user=project_manager())
 
-        await fire(built.sub("show"), interaction)
+        await press(built.sub("show"), interaction)
 
         assert "/register" in interaction.said
 
@@ -950,7 +937,7 @@ class TestShowing:
         built = Built(boards=StubBoards(error=GitHubUnavailableError("Could not reach GitHub")))
         interaction = FakeInteraction(user=project_manager())
 
-        await fire(built.sub("show"), interaction)
+        await press(built.sub("show"), interaction)
 
         assert interaction.mark == REFUSED
         assert interaction.said == "GitHub could not be reached. Could not reach GitHub"
@@ -964,7 +951,7 @@ class TestShowing:
         )
         interaction = FakeInteraction(user=project_manager())
 
-        await fire(built.sub("show"), interaction)
+        await press(built.sub("show"), interaction)
 
         assert interaction.mark == OWED
         assert interaction.said == "GitHub's rate limit is spent. Try again in about 2 minutes."
@@ -975,7 +962,7 @@ class TestShowing:
         built = Built(boards=StubBoards(error=GitHubUnavailableError("Could not reach GitHub")))
 
         with caplog.at_level(logging.WARNING, logger="shannon.commands.board"):
-            await fire(built.sub("show"), FakeInteraction(user=project_manager()))
+            await press(built.sub("show"), FakeInteraction(user=project_manager()))
 
         assert [record.getMessage() for record in caplog.records] == [
             "/board show could not finish: Could not reach GitHub"
@@ -996,14 +983,14 @@ class TestThePicker:
         assert options["owner"].autocomplete is False
         suggest = built.sub("link")._params["board"].autocomplete
         assert suggest is not None
-        found = await suggest(cast(discord.Interaction, FakeInteraction()), "")
+        found = await typed_into(suggest, FakeInteraction(), "")
         assert [choice.value for choice in found] == ["1", "2"]
 
     async def test_it_offers_the_owners_boards_and_nothing_else(self) -> None:
         """No "None - stop mirroring" entry any more: unlinking is its own half."""
         suggest = _suggesting(StubBoards(listed=self.boards(2)))
 
-        found = await suggest(cast(discord.Interaction, FakeInteraction()), "")
+        found = await typed_into(suggest, FakeInteraction(), "")
 
         assert [choice.name for choice in found] == ["#1 Board 1", "#2 Board 2"]
 
@@ -1013,7 +1000,7 @@ class TestThePicker:
         stub = StubBoards(listed=self.boards(1))
         interaction = FakeInteraction(user=project_manager())
 
-        await _suggesting(stub)(cast(discord.Interaction, interaction), "")
+        await typed_into(_suggesting(stub), interaction, "")
 
         assert stub.chosen_by == [(GUILD, "", interaction.user.id)]
 
@@ -1021,7 +1008,7 @@ class TestThePicker:
         """Discord sends a longer list back as an error rather than truncating it."""
         suggest = _suggesting(StubBoards(listed=self.boards(40)))
 
-        found = await suggest(cast(discord.Interaction, FakeInteraction()), "")
+        found = await typed_into(suggest, FakeInteraction(), "")
 
         assert len(found) == MOST_CHOICES
 
@@ -1035,7 +1022,7 @@ class TestThePicker:
             )
         )
 
-        found = await suggest(cast(discord.Interaction, FakeInteraction()), "road")
+        found = await typed_into(suggest, FakeInteraction(), "road")
 
         assert [choice.value for choice in found] == ["1"]
 
@@ -1043,14 +1030,14 @@ class TestThePicker:
         """An owner past twenty-five boards can only reach the rest by typing."""
         suggest = _suggesting(StubBoards(listed=self.boards(40)))
 
-        found = await suggest(cast(discord.Interaction, FakeInteraction()), "37")
+        found = await typed_into(suggest, FakeInteraction(), "37")
 
         assert [choice.value for choice in found] == ["37"]
 
     async def test_it_reads_the_owner_typed_into_the_other_field(self) -> None:
         stub = StubBoards(listed=self.boards(1))
 
-        await _suggesting(stub)(cast(discord.Interaction, FakeInteraction(owner="acme")), "")
+        await typed_into(_suggesting(stub), FakeInteraction(owner="acme"), "")
 
         assert [owner for _, owner, _ in stub.chosen_by] == ["acme"]
 
@@ -1059,21 +1046,21 @@ class TestThePicker:
         it is empty."""
         stub = StubBoards(listed=self.boards(1))
 
-        await _suggesting(stub)(cast(discord.Interaction, FakeInteraction()), "")
+        await typed_into(_suggesting(stub), FakeInteraction(), "")
 
         assert [owner for _, owner, _ in stub.chosen_by] == [""]
 
     async def test_it_says_nothing_outside_a_server(self) -> None:
         suggest = _suggesting(StubBoards(listed=self.boards(1)))
 
-        assert await suggest(cast(discord.Interaction, FakeInteraction(guild_id=None)), "") == []
+        assert await typed_into(suggest, FakeInteraction(guild_id=None), "") == []
 
     async def test_it_never_raises(self) -> None:
         """Discord shows an empty box whether the callback failed or the owner has no boards, and
         nobody can tell those apart, so raising makes an outage look like an empty account."""
         suggest = _suggesting(StubBoards(listing_error=RuntimeError("GitHub is down")))
 
-        assert await suggest(cast(discord.Interaction, FakeInteraction()), "3") == []
+        assert await typed_into(suggest, FakeInteraction(), "3") == []
 
 
 class TestThePickersLabels:
