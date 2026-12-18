@@ -117,12 +117,12 @@ async def test_an_old_delivery_does_not_put_the_repositorys_old_name_back(
 ) -> None:
     """The one field the rebuild bypass was still believing.
 
-    `_resolve` turns a stale delivery away, which is what keeps the name safe in the ordinary
-    case, so the test that pins that never reaches `_write`. This path does reach it, on purpose,
-    because a thread that has gone has to be rebuilt however old the delivery is, and the rename
-    was being followed above the guard that refuses the rest of the payload. A repository renamed
-    or transferred on GitHub had its stored name and URL rolled back to whatever it was called
-    before, and nothing rewrites that row until the next current delivery.
+    `ItemRecorder._resolve` turns a stale delivery away, which is what keeps the name safe in the
+    ordinary case, so the test that pins that never reaches `_write`. This path does reach it, on
+    purpose, because a thread that has gone has to be rebuilt however old the delivery is, and the
+    rename was being followed above the guard that refuses the rest of the payload. A repository
+    renamed or transferred on GitHub had its stored name and URL rolled back to whatever it was
+    called before, and nothing rewrites that row until the next current delivery.
     """
     threads = FakeThreadGateway()
     container = build_stack(db_engine, threads=threads)

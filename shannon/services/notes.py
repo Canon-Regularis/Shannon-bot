@@ -242,8 +242,9 @@ class ItemNoteMirror:
             )
         except ThreadNotFoundError as error:
             # Only the item's own sync can open a replacement; it has the channel and the
-            # metadata. Letting go of the dead id lets a late item event do it too: `_resolve`
-            # turns a stale delivery away, but only for an item that still has a thread.
+            # metadata. Letting go of the dead id lets a late item event do it too:
+            # `ItemRecorder._resolve` turns a stale delivery away, but only for an item that
+            # still has a thread.
             await self._hand_back(target.tracked_item_id, snapshot.note_key)
             await self._forget_thread(target.tracked_item_id, target.thread_id)
             raise ItemNotReadyError(

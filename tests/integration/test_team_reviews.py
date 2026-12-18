@@ -119,7 +119,7 @@ def reopened_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [
         record.getMessage()
         for record in caplog.records
-        if record.name == "shannon.services.sync.items"
+        if record.name == "shannon.services.sync.recording"
         and record.getMessage().startswith("review requested again")
     ]
 
@@ -516,7 +516,7 @@ class TestAskingATeamAgain:
         await notifying.sync(asked_of("backend", now="backend", at="2026-08-10T12:00:00Z"))
         again = asked_of("backend", now="backend", at="2026-08-12T09:00:00Z")
 
-        with caplog.at_level(logging.INFO, logger="shannon.services.sync.items"):
+        with caplog.at_level(logging.INFO, logger="shannon.services.sync.recording"):
             await notifying.sync(again)
 
         assert reopened_lines(caplog) == [
@@ -534,7 +534,7 @@ class TestAskingATeamAgain:
         await notifying.sync(asked_of("backend", at="2026-08-12T09:00:00Z"))
         late = asked_of("backend", now="backend", at="2026-08-11T09:00:00Z")
 
-        with caplog.at_level(logging.INFO, logger="shannon.services.sync.items"):
+        with caplog.at_level(logging.INFO, logger="shannon.services.sync.recording"):
             await notifying.sync(late)
 
         assert reopened_lines(caplog) == [

@@ -32,7 +32,8 @@ from shannon.discord_bot.threads import Notify
 from shannon.domain.models import TrackedSnapshot
 from shannon.github.webhooks.issues import parse_issue_event
 from shannon.github.webhooks.pull_request import parse_pull_request_event
-from shannon.services.sync.items import DESCRIBED_RINGS_FOR, ItemSyncService, build_item_sync
+from shannon.services.sync.items import ItemSyncService, build_item_sync
+from shannon.services.sync.notifications import DESCRIBED_RINGS_FOR
 from shannon.services.sync.policies import IssuePolicy, PullRequestPolicy, SyncPolicy
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads

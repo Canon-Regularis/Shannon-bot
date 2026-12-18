@@ -200,7 +200,10 @@ where each step lives in the code.
    is the one path any item takes into Discord.
    - It holds a per-item lock in PostgreSQL ([one_at_a_time.py](shannon/services/sync/one_at_a_time.py)),
      so two writers of one item cannot interleave.
-   - One transaction finds the repository and channel, updates the item and works out the message.
+   - One transaction finds the repository and channel, updates the item and works out the message
+     ([recording.py](shannon/services/sync/recording.py)). Who the message names, and who of them
+     it may ring, is decided in [notifications.py](shannon/services/sync/notifications.py). The
+     service puts the steps in order, speaks to Discord, and settles the thread's lock and archive.
    - The item's high-water mark is `github_updated_at`, the newest GitHub update time already
      stored. It stops an old delivery undoing a newer one
      ([staleness.py](shannon/services/sync/staleness.py)).
@@ -540,8 +543,7 @@ Issues #205 to #226 carry the `awaiting re-write` label. The label means: ignore
 were written with an LLM and nobody has agreed them yet. They are listed so you know what may come
 later. Do not start one until it has been rewritten and agreed.
 
-- **Architecture and typing:** split large modules (#208, #210); shorten `_commands`' signature
-  (#209).
+- **Architecture and typing:** split large modules (#210).
 - **Running it:** off-site backups (#211) and restore checks (#212); recovery targets and a runbook
   (#213); a leader for board polling (#214); more than one worker (#215).
 - **Seeing what it does:** structured logs with a correlation id (#216); metrics (#217, #218);

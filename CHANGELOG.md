@@ -9234,3 +9234,37 @@ feature end to end rather than assuming a predecessor the file never recorded.
 - **What users see is unchanged.** Every reply, refusal and log line reads as before. One thing
   moved: `in_the_channel` reports Discord refusing the public `/link` note as a
   `DiscordGatewayError`, so `/link` catches that rather than discord.py's own error.
+
+## The sync service puts the steps in order, and the recorder decides
+
+- **The database half of a sync has its own module** (#208). `ItemSyncService` in
+  `services/sync/items.py` read the row, decided what a snapshot meant, wrote it and rendered the
+  block, and then spoke to Discord. The first half is now `ItemRecorder` in
+  `services/sync/recording.py`, behind a `RecordsItems` protocol. The service asks it, then speaks
+  to Discord, then settles the thread's lock.
+- **Who a block rings is decided beside the notifier.** Resolving the people a block names to
+  Discord accounts, leaving out anybody who ran `/mentions off`, and the #259 rule for names in a
+  description are one function, `who_rings`, in `services/sync/notifications.py`.
+  `DESCRIBED_RINGS_FOR` moved there with it.
+- **The thread lock stays in the service.** It is the one decision checked again against the row
+  before it is made, because a newer sync may have been through while Discord was being written to.
+- **`items.py` is 806 lines, down from 1358.** The issue asked for about 700; it was written when
+  the file was smaller, and even then its own scope could not reach that.
+- **Nothing a user or an operator sees changed.** Every log line reads as before. Six now come
+  from the `shannon.services.sync.recording` logger instead of `shannon.services.sync.items`: a
+  repository nobody registered, a channel nobody mapped, a stale delivery, a thread rebuilt from an
+  old delivery, and the two about a review asked for again. The three tests the issue named pass
+  unchanged.
+
+## The commands are handed their parts in three groups
+
+- **`_commands` in `container.py` takes 5 parameters, down from 19** (#209). It builds every slash
+  command, and it was handed each collaborator as its own argument, two of them of the same type
+  (the two sync services). They are now three groups, built in `build_container`'s call to it:
+  what the commands are built from (the database, GitHub, the tier gate and the GitHub access
+  check), what acts on items and their threads, and who is who (installations, linked accounts and
+  boards). The conversation log and whether capture is on stay plain arguments.
+- **A test holds the limit.** No function in `container.py`, methods and nested functions
+  included, may take more than 8 parameters. Every other function there already took 6 or fewer.
+- **Nothing else moved.** `build_container`, the `Container` it returns and every command it
+  installs are as they were, and each command is handed the same object as before.
