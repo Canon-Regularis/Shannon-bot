@@ -8,12 +8,9 @@ real database, and `test_asking_whether_you_are_linked.py` the two together.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import cast
 
-import discord
 import pytest
 
 from shannon.commands.linked import build_linked_command
@@ -23,6 +20,7 @@ from shannon.discord_bot.responses import REFUSED
 from shannon.discord_bot.slash import SlashCommand
 from shannon.services.linking import LinkStanding
 from tests.fakes.discord_objects import FakeGuildPermissions, FakeInteraction, FakeMember
+from tests.support.commands import press
 
 ALICE = 42
 REPO = "octo-org/widgets"
@@ -104,22 +102,14 @@ class Linking:
     can_prove_identity: bool = True
 
 
-Run = Callable[[discord.Interaction], Awaitable[None]]
-
-
 async def fire(
     service: StubLinks, *, guild_id: int | None = 1, can_link: bool = True
 ) -> FakeInteraction:
-    """Run the command as a member holding no role, with discord.py's typing answered once.
-
-    A cast rather than the `type: ignore[arg-type]` the other command tests carry: this command
-    takes no options, so mypy reads a bare call as missing them and reports `call-arg`, which that
-    ignore would leave standing beside an ignore that is never used.
-    """
+    """Run the command as a member holding no role, and hand back what it was answered with."""
     nobody = FakeMember(id=ALICE, roles=[], guild_permissions=FakeGuildPermissions())
     interaction = FakeInteraction(user=nobody, guild_id=guild_id)
     command: SlashCommand = build_linked_command(service, Linking(can_prove_identity=can_link))
-    await cast(Run, command.callback)(cast(discord.Interaction, interaction))
+    await press(command, interaction)
     return interaction
 
 

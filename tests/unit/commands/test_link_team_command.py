@@ -7,17 +7,19 @@ decides who a whole role gets pinged for, which is a decision about the server.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import discord
 import pytest
-from discord import app_commands
 
 from shannon.commands._replies import UNEXPECTED
 from shannon.commands.link_team import build_link_team_command
 from shannon.discord_bot.responses import REFUSED
+from shannon.discord_bot.slash import SlashCommand
 from shannon.services.linking import InvalidGitHubTeamError, NoTeamsHereError
 from tests.fakes.discord_objects import FakeInteraction, FakeMember
+from tests.support.commands import press
 from tests.unit.commands.conftest import (
     administrator,
     default_gate,
@@ -57,7 +59,7 @@ class StubTeamLinking:
         return github_team.strip().lstrip("@").lower()
 
 
-def command(service: StubTeamLinking) -> app_commands.Command:
+def command(service: StubTeamLinking) -> SlashCommand:
     return build_link_team_command(service, default_gate())
 
 
@@ -70,7 +72,7 @@ async def run(
     guild_id: int | None = 1,
 ) -> FakeInteraction:
     interaction = FakeInteraction(user=member, guild_id=guild_id)
-    await command(service).callback(interaction, team, role or FakeRole())
+    await press(command(service), interaction, team, role or FakeRole())
     return interaction
 
 
@@ -89,7 +91,9 @@ async def test_a_team_is_pointed_at_a_role() -> None:
 
 
 @pytest.mark.parametrize("who", [project_manager, administrator])
-async def test_project_managers_and_administrators_may_link(who) -> None:
+async def test_project_managers_and_administrators_may_link(
+    who: Callable[[], FakeMember],
+) -> None:
     service = StubTeamLinking()
 
     await run(service, who())
@@ -98,7 +102,7 @@ async def test_project_managers_and_administrators_may_link(who) -> None:
 
 
 @pytest.mark.parametrize("who", [developer, lambda: member_with("Reviewer")])
-async def test_nobody_else_may(who) -> None:
+async def test_nobody_else_may(who: Callable[[], FakeMember]) -> None:
     """Unlike /link, there is no claim-your-own case: a team is not anybody's to claim."""
     service = StubTeamLinking()
 
@@ -173,7 +177,7 @@ class TestARoleTheBotCannotActuallyPing:
             app_permissions=discord.Permissions(mention_everyone=True),
         )
 
-        await command(service).callback(interaction, "backend", FakeRole(mentionable=False))
+        await press(command(service), interaction, "backend", FakeRole(mentionable=False))
 
         assert "Nobody will be notified" not in said(interaction)
 

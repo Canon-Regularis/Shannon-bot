@@ -13,6 +13,7 @@ from discord import app_commands
 
 from shannon.commands.mentions import build_mentions_command
 from tests.fakes.discord_objects import FakeGuildPermissions, FakeInteraction, FakeMember
+from tests.support.commands import press
 
 pytestmark = pytest.mark.unit
 
@@ -22,8 +23,8 @@ class StubPreferences:
 
     def __init__(self, *, wanted: bool = True) -> None:
         self.wanted = wanted
-        self.asked: list[dict] = []
-        self.set: list[dict] = []
+        self.asked: list[dict[str, int]] = []
+        self.set: list[dict[str, int]] = []
 
     async def wants_mentions(self, *, guild_id: int, discord_user_id: int) -> bool:
         self.asked.append({"guild_id": guild_id, "discord_user_id": discord_user_id})
@@ -36,10 +37,16 @@ class StubPreferences:
         self.wanted = wanted
 
 
-async def run(service: StubPreferences, state: str | None = None, **kwargs) -> FakeInteraction:
-    interaction = FakeInteraction(**kwargs)
+async def run(
+    service: StubPreferences,
+    state: str | None = None,
+    *,
+    user: FakeMember | None = None,
+    guild_id: int | None = 1,
+) -> FakeInteraction:
+    interaction = FakeInteraction(user=user, guild_id=guild_id)
     choice = None if state is None else app_commands.Choice(name=state, value=state)
-    await build_mentions_command(service).callback(interaction, choice)
+    await press(build_mentions_command(service), interaction, choice)
     return interaction
 
 

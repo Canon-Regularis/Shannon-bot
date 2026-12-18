@@ -7,6 +7,8 @@ for a review request would teach somebody the wrong thing about their own reposi
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 
 from shannon.commands.people import (
@@ -17,6 +19,7 @@ from shannon.commands.people import (
 )
 from shannon.discord_bot.errors import DiscordGatewayError
 from shannon.discord_bot.responses import SUCCEEDED
+from shannon.discord_bot.slash import SlashCommand
 from shannon.domain.enums import ActorRole
 from shannon.domain.errors import RepositoryMismatchError
 from shannon.github.errors import GitHubNotFoundError, GitHubRefusedError
@@ -24,6 +27,7 @@ from shannon.services.locating import NotAnItemThreadError
 from shannon.services.people import PeopleOutcome
 from shannon.services.workflow import WorkflowRefusedError
 from tests.fakes.discord_objects import FakeInteraction, FakeMember
+from tests.support.commands import press
 from tests.unit.commands.conftest import (
     FakeAccess,
     administrator,
@@ -95,11 +99,11 @@ BUILDERS = {
 def run_it(
     *,
     service: StubAssignment | None = None,
-    who=None,
+    who: FakeMember | None = None,
     channel_id: int | None = THREAD,
     command_name: str = "assign",
     access: FakeAccess | None = None,
-):
+) -> tuple[SlashCommand, FakeInteraction, StubAssignment, FakeMember]:
     service = service or StubAssignment()
     command = BUILDERS[command_name](service, default_gate(), access or FakeAccess())
     interaction = FakeInteraction(user=who or developer(), channel_id=channel_id)
@@ -108,10 +112,10 @@ def run_it(
 
 class TestWhoMayRunIt:
     @pytest.mark.parametrize("who", [developer, project_manager, administrator])
-    async def test_the_tiers_that_may(self, who) -> None:
+    async def test_the_tiers_that_may(self, who: Callable[[], FakeMember]) -> None:
         command, interaction, service, member = run_it(who=who())
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert service.calls == [("assign", THREAD, WHO)]
 
@@ -121,7 +125,7 @@ class TestWhoMayRunIt:
 
         command, interaction, service, member = run_it(who=member_with("Reviewer"))
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert "You need one of these roles" in interaction.reply
         assert service.calls == []
@@ -133,7 +137,7 @@ class TestWhoMayRunIt:
             who=member_with("Reviewer"), command_name="unassign"
         )
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert service.calls == []
 
@@ -143,7 +147,7 @@ class TestWhereItHasToBeRun:
         command, interaction, service, member = run_it()
         interaction.guild_id = None
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert interaction.said == "Run this inside a server channel."
         assert service.calls == []
@@ -152,7 +156,7 @@ class TestWhereItHasToBeRun:
         """Checked after the role, so somebody who could not run it is not told how it works."""
         command, interaction, service, member = run_it(channel_id=None)
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert interaction.said == "Run this inside the item's thread."
         assert service.calls == []
@@ -160,14 +164,14 @@ class TestWhereItHasToBeRun:
     async def test_it_acts_on_the_thread_it_was_run_in(self) -> None:
         command, interaction, service, member = run_it(channel_id=55)
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert service.calls == [("assign", 55, WHO)]
 
     async def test_it_acts_on_the_member_it_was_given(self) -> None:
         command, interaction, service, _ = run_it()
 
-        await command.callback(interaction, FakeMember(id=777))
+        await press(command, interaction, FakeMember(id=777))
 
         assert service.calls == [("assign", THREAD, 777)]
 
@@ -182,7 +186,7 @@ class TestWhatItSays:
     async def test_somebody_assigned(self) -> None:
         command, interaction, _, member = run_it()
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert interaction.said == f"Put <@{WHO}> on acme/widget#7."
 
@@ -191,7 +195,7 @@ class TestWhatItSays:
             service=StubAssignment(result=outcome(added=False)), command_name="unassign"
         )
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert interaction.said == f"Took <@{WHO}> off acme/widget#7."
 
@@ -203,7 +207,7 @@ class TestWhatItSays:
             service=StubAssignment(result=outcome(proved=False))
         )
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert interaction.said.startswith(f"Put <@{WHO}> on acme/widget#7.")
         assert "run /link" in interaction.reply
@@ -213,7 +217,7 @@ class TestWhatItSays:
         once the server has been through it."""
         command, interaction, _, member = run_it()
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert interaction.said == f"Put <@{WHO}> on acme/widget#7."
 
@@ -225,7 +229,7 @@ class TestWhatItSays:
             command_name="request_review",
         )
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert interaction.said == f"Asked <@{WHO}> for a review on acme/widget#7."
 
@@ -235,7 +239,7 @@ class TestWhatItSays:
             command_name="unrequest_review",
         )
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert interaction.said == f"Withdrew the review request from <@{WHO}> on acme/widget#7."
 
@@ -244,7 +248,7 @@ class TestWhatItSays:
         list is the one they will recognise in the answer."""
         command, interaction, _, member = run_it()
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert "alice" not in interaction.reply
 
@@ -257,7 +261,7 @@ class TestEachCommandCallsItsOwnMethod:
     async def test_the_method_matches_the_command(self, name: str) -> None:
         command, interaction, service, member = run_it(command_name=name)
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert service.calls == [(name, THREAD, WHO)]
 
@@ -283,7 +287,7 @@ class TestWhatItRefuses:
     ) -> None:
         command, interaction, _, member = run_it(service=StubAssignment(error=error))
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert expected in interaction.reply
 
@@ -294,7 +298,7 @@ class TestWhatItRefuses:
             service=StubAssignment(error=GitHubRefusedError("Not a collaborator."))
         )
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert "could not be reached" not in interaction.reply
         assert "GitHub would not do that" in interaction.reply
@@ -304,7 +308,7 @@ class TestWhatItRefuses:
             service=StubAssignment(error=GitHubNotFoundError("x"))
         )
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert interaction.said == "GitHub could not find that item."
 
@@ -313,7 +317,7 @@ class TestWhatItRefuses:
             service=StubAssignment(error=DiscordGatewayError("Discord said no"))
         )
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert interaction.reply != ""
 
@@ -323,7 +327,7 @@ class TestWhatItRefuses:
         )
 
         with pytest.raises(RuntimeError, match="a bug"):
-            await command.callback(interaction, member)
+            await press(command, interaction, member)
 
 
 class TestARepeatThatChangedNothing:
@@ -339,7 +343,7 @@ class TestARepeatThatChangedNothing:
             service=StubAssignment(result=outcome(changed=False))
         )
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert interaction.mark == SUCCEEDED, "a repeat was answered as a failure"
         assert interaction.said == f"Nothing changed: <@{WHO}> is already on acme/widget#7."
@@ -350,7 +354,7 @@ class TestARepeatThatChangedNothing:
             command_name="unassign",
         )
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert interaction.said == f"Nothing changed: <@{WHO}> is not on acme/widget#7."
 
@@ -360,7 +364,7 @@ class TestARepeatThatChangedNothing:
             command_name="request_review",
         )
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert interaction.said == (
             f"Nothing changed: <@{WHO}> has already been asked for a review on acme/widget#7."
@@ -374,7 +378,7 @@ class TestARepeatThatChangedNothing:
             command_name="unrequest_review",
         )
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert interaction.said == (
             f"Nothing changed: <@{WHO}> has not been asked for a review on acme/widget#7."
@@ -401,7 +405,7 @@ class TestARepeatThatChangedNothing:
             command_name=command_name,
         )
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert not interaction.said.startswith(("<@", "<#")), interaction.said
         assert interaction.said[0].isupper(), interaction.said
@@ -412,7 +416,7 @@ class TestARepeatThatChangedNothing:
             service=StubAssignment(result=outcome(changed=False, proved=False))
         )
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert "run /link" not in interaction.reply
 
@@ -429,7 +433,7 @@ class TestWhatGitHubSays:
             command_name=command_name, who=project_manager(), access=access
         )
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert service.calls == [], f"/{command_name} wrote to GitHub after GitHub said no"
         assert "not have monalisa as a collaborator" in interaction.said
@@ -438,6 +442,6 @@ class TestWhatGitHubSays:
         access = FakeAccess(refusal="GitHub says no.")
         command, interaction, _, member = run_it(who=member_with("Reviewer"), access=access)
 
-        await command.callback(interaction, member)
+        await press(command, interaction, member)
 
         assert access.asked == [], "it asked GitHub about somebody the role already refused"
