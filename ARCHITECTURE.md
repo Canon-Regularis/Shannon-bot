@@ -156,6 +156,8 @@ filed: credentials, pages, redirects, rate limits and status codes. The typed ca
 [github/client.py](shannon/github/client.py) and the boards in
 [github/projects.py](shannon/github/projects.py) share one transport, and no service is handed it.
 `projects.py` stays one module: it is one board client and the parsing only that client does.
+`client.py` stays one module too (#210): with the transport gone, it is one adapter whose methods
+are each a path, a mapping and a policy for 404, and the role protocols sit beside it on purpose.
 
 Tests replace the real classes with stand-ins: hand-written fake classes in
 [tests/fakes/](tests/fakes/), not mocks. `IMPLEMENTATIONS` in
@@ -281,6 +283,11 @@ is no gateway and no reminder sender, and with `SHANNON_POLL_BOARDS` off there i
 | Board poller ([services/projects.py](shannon/services/projects.py), [services/card_fates.py](shannon/services/card_fates.py)) | Reads every linked project board and syncs card moves. Follows a mirrored draft card that is archived, restored or deleted. A board whose GitHub or Discord call fails is logged, and the boards after it are still read | Every 2 s. A board too big for one page is read every 60 s. A board whose own read hits GitHub's rate limit is held until the limit is over. The others keep 2 s. A rate limit on moving a card is the App's, so it holds every board | Logged, shown in `/health`, not restarted |
 | Transcript flusher ([services/transcripts/flush.py](shannon/services/transcripts/flush.py)) | Publishes logged Discord conversations to GitHub as one comment per batch | Checks every 5 s | Logged, shown in `/health`, not restarted |
 | Reminder sender ([services/reminders/send.py](shannon/services/reminders/send.py)) | Sends `/remind` reminders when they fall due | Checks every 5 s | Logged, shown in `/health`, not restarted |
+
+The board poller is two modules because it had one seam, following a card off the board, which is
+[card_fates.py](shannon/services/card_fates.py) (#198). The rest of
+[services/projects.py](shannon/services/projects.py) stays one module by decision (#210): it is
+one pass over one board, and every half of that pass acts on the same read of it.
 
 Only the gateway and the worker stop the process when they die
 ([runtime/supervision.py](shannon/runtime/supervision.py)). Docker restarts a container when it
@@ -464,6 +471,12 @@ the spec asks ([requirements.md](requirements.md#required-behaviour)). The spec 
 Project fields; no source says why labels were chosen. `/status` and `/priority` replaced eight
 `/set_*` commands, which were eight entries to scroll past in the command picker. There are two
 commands, not one, because a priority is not a status (#158).
+[services/workflow.py](shannon/services/workflow.py) carries out that order and stays one module
+by decision (#210). A status change is one sequence: every refusal before the first write, the
+labels on GitHub, then the row, the thread and, for a move into or out of Done, its lock under the
+item's hold. The board's card moves last, because the board mirrors the labels rather than
+recording them. `/priority` and `/label` are shorter runs of it. Cutting the board steps out would
+spread one ordering across modules.
 
 **One bot, several servers.** The bot is invited to servers rather than built into one. So its
 commands are registered globally, and every table that holds a server's choices is keyed by server
@@ -539,11 +552,10 @@ Each of these is somebody's plan. Ask on the issue before you start one.
 
 ### Drafts waiting for a rewrite
 
-Issues #205 to #226 carry the `awaiting re-write` label. The label means: ignore them for now. They
+Issues #211 to #226 carry the `awaiting re-write` label. The label means: ignore them for now. They
 were written with an LLM and nobody has agreed them yet. They are listed so you know what may come
 later. Do not start one until it has been rewritten and agreed.
 
-- **Architecture and typing:** split large modules (#210).
 - **Running it:** off-site backups (#211) and restore checks (#212); recovery targets and a runbook
   (#213); a leader for board polling (#214); more than one worker (#215).
 - **Seeing what it does:** structured logs with a correlation id (#216); metrics (#217, #218);
