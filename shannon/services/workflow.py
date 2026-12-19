@@ -5,6 +5,20 @@ only order that can be recovered from. The labels are the record; the stored sta
 metadata block are a mirror of them, so a run that dies half way leaves the item correct on
 GitHub and stale here, and the next event or the next command corrects it. The other order
 leaves Discord claiming something GitHub never agreed to.
+
+**Kept whole, and that is a decision rather than a backlog item.** Issue #210 asked for this file
+to be split where a seam already exists in the prose, or for the reason it stays one to be written
+down. The
+prose names one job and no seam inside it. A status change is one ordered sequence. Every
+refusal, the board's included, comes before the first write. It writes the labels on GitHub;
+under the item's hold it writes the row, redraws the thread and, for a move into or out of Done,
+sets the lock, putting the row back if the redraw fails; and it moves the card last, once the hold
+is let go. The priority and label commands are shorter runs of the same sequence. The board steps
+sit at both ends of it and work from the row the rest uses: the board's refusal measures the move
+from the row's status, and the card move is handed the status read under the hold and writes the
+column it landed in back to the row. The label step reads the board's columns too. Cutting the
+board out would spread one ordering across modules. The protocols stay here because this is where
+they are consumed. About half the file is prose, most of it recording bugs fixed here.
 """
 
 from __future__ import annotations
