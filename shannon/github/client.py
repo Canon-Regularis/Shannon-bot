@@ -7,6 +7,13 @@ would drag storage in behind HTTP.
 
 How a request reaches GitHub - credentials, pages, redirects, and how an answer is filed - is
 `transport.py`, issue #271. What is here is what each endpoint means.
+
+**Kept whole, and that is a decision rather than a backlog item.** Issue #210 asked for this file
+to be split where a seam already exists in the prose, or for the reason it stays one to be written
+down. Its
+seam was the transport, which is cut, above. What is left is one adapter whose methods are each a
+path, a mapping and a policy for 404, sharing `_repository`, `_get` and `LIST_PAGE_SIZE`, and the
+role protocols, which sit beside it on purpose for the reason given above.
 """
 
 from __future__ import annotations

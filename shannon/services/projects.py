@@ -77,6 +77,16 @@ Things deliberately not done, so they are not re-litigated:
   cannot be ETagged, so every poll would spend budget where a 304 spends none.
 - **Waking the poller from a command.** It would couple the command table to this instance to save
   two seconds, once.
+
+Kept whole
+----------
+Issue #210 asked for this file to be split where a seam already exists in the prose, or for the
+reason it stays one to be written down. The one seam the prose names, following a card off the
+board, is already cut: it is `CardFates`, above. What is left is one pass over one board. The
+draft half, the hand-over of a converted card and the tracked half all act on one listing, and
+the last two on the stored columns read beside it - see `_poll` for the `/status` that a later
+second read once undid. How often a board is read lives in per-board memory the pass writes as it
+goes (`_read_again_at`, `_expensive`), so it cannot leave without the pass either.
 """
 
 from __future__ import annotations

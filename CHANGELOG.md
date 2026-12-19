@@ -9268,3 +9268,23 @@ feature end to end rather than assuming a predecessor the file never recorded.
   included, may take more than 8 parameters. Every other function there already took 6 or fewer.
 - **Nothing else moved.** `build_container`, the `Container` it returns and every command it
   installs are as they were, and each command is handed the same object as before.
+
+## The large modules stay whole
+
+- **The four modules #210 named were looked at for a seam, and none is split** (#210). The
+  issue's rule was to split only where the prose already names a seam, and otherwise to write down
+  why it stays one. Each file's docstring now says, and so does ARCHITECTURE.md.
+- **`discord_bot/formatting.py`** was already decided under #269. The seam #210 named, panels
+  apart from their layout, was already cut, and the time markup has gone to `timestamps.py`. Its
+  renderers share one private vocabulary and one set of escaping rules.
+- **`services/workflow.py`** names one job and no seam. A status change is one ordered sequence:
+  every refusal before the first write, the labels on GitHub, then the row, the thread and, for a
+  move into or out of Done, its lock under the item's hold, and the board's card last. The board
+  steps work from the same row as the rest, so cutting them out would spread that order across
+  modules.
+- **`services/projects.py`** had one seam, following a card off the board (#198), and it has been
+  `card_fates.py` since #273. What is left is one pass over one board, every half of which acts on
+  the same listing.
+- **`github/client.py`** had one seam, how a request reaches GitHub, and it has been
+  `transport.py` since #271. What is left is one adapter and the narrow handles over it.
+- **No code moved**, and no test changed.
