@@ -159,10 +159,16 @@ The script does these steps in order:
 
 **It cannot roll the database back.** A rollback restores the image and nothing else. The
 migration stays applied. The script does not run `alembic downgrade`, because a downgrade can drop
-a column and the data in it. The old code then runs against a newer schema. That is fine for an
-additive migration. It is not fine for a migration that removed or renamed something the old code
-reads. The script prints this warning when it rolls back, because that is when somebody needs to
-read it.
+a column and the data in it.
+
+**After a deploy that added a migration, the rollback cannot start the old image.** Compose runs
+the old image's `migrate` again, the old image has no file for the newer revision, and
+`alembic upgrade head` stops with `Can't locate revision identified by`. The app container is then
+left created but not running, so the bot is down and the script exits 2.
+[docs/recovery.md](../docs/recovery.md#d-a-deploy-failed) has the way forward, and the way back
+with a schema downgrade. So a rollback that does succeed followed a deploy that added no
+migration, and the old code runs on the schema it had. The warning the script prints then, that
+old code runs against a newer schema, does not apply.
 
 **It cannot watch a second box.** The workflow checks one `SHANNON_HEALTH_URL`. It does not
 monitor a second deployment, so nobody is told when that one falls behind `main`.

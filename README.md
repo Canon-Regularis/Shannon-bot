@@ -645,6 +645,12 @@ What the deploy script does:
 - It reports what it did in the ssh session it was run from.
 - It cannot roll the database back. The migration has been applied, and the script does not run
   `alembic downgrade`. `scripts/README.md` says so plainly.
+- After a deploy that added a migration, its rollback cannot start the old image at all, and the
+  bot is left down. [docs/recovery.md](docs/recovery.md#d-a-deploy-failed) says what to do.
+
+When something is lost, broken or leaked, [docs/recovery.md](docs/recovery.md) is the runbook. It
+has the recovery targets, what each table holds and how to get it back, and the steps for each
+kind of incident.
 
 **A person decides when to deploy, not the script.** A pull loop would restart a live bot on a
 green merge with nobody watching, for example on a Friday evening. The cost is that the server

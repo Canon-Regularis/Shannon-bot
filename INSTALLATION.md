@@ -168,7 +168,9 @@ API documentation pages.
    letters and digits in both, for example `openssl rand -hex 32` for the password: the compose
    file puts them into the database URL as they are, so an `@` or `%` breaks the connection.
    Postgres reads those two only once, when it creates its volume, so choose them before the first
-   start. Changing them later means removing the database volume.
+   start. Changing the password later also takes an `ALTER ROLE` in the database
+   ([docs/recovery.md](docs/recovery.md#e-a-credential-leaked)). Changing the user means removing
+   the database volume.
 4. Log in to the registry and start the stack:
 
    ```bash
@@ -284,6 +286,9 @@ A change to `.env` reaches the bot only when its container is recreated: run
 | `/register` refuses with a link | The App is not installed on that repository. Follow the link to install it. |
 | Every event, and every commit line, arrives twice | A per-repository webhook is still set up next to the App's. Delete the per-repository one. |
 | Something merged does not seem to work | On a server, `/health` reports the commit running, and the fix may simply not be deployed yet. On a laptop, rebuild with `docker compose up -d --build`. |
+
+For anything worse, such as a lost server, a broken database, a leaked secret or a deploy that
+could not roll back, follow [docs/recovery.md](docs/recovery.md).
 
 ## Keeping it up to date
 
