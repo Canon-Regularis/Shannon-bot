@@ -448,8 +448,9 @@ So:
 
 - It is encrypted at rest with a key held in the environment, never in the database. A stolen copy
   of the table is worth nothing on its own.
-- The key is a comma-separated list, newest first. Rotating it is one deploy, and nobody has to
-  authorise again.
+- The key is a comma-separated list, newest first. A new key goes in front without anybody
+  authorising again. Nothing re-encrypts stored rows, so taking an old key out makes the people
+  whose rows it wrote authorise again ([docs/recovery.md](docs/recovery.md)).
 - A row that will not decrypt counts as absent. The person authorises again to replace it.
 
 **No shared credential is left.** `SHANNON_GITHUB_PROJECT_TOKEN` is gone, and so is the object that

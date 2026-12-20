@@ -887,7 +887,11 @@ accepts. So boards cannot go through the App above. Register the OAuth App with:
 - It is the only encryption in this schema. A board authorisation is the one thing stored here
   that *acts as* somebody, rather than describing them.
 - It is a comma-separated list, newest first. The cipher writes with the first key and reads with
-  any of them, so a key rotation does not make everybody authorise again.
+  any of them, so putting a new key in front makes nobody authorise again.
+- Nothing re-encrypts a stored authorisation. Each stays under the key it was written with until
+  its owner authorises again. So taking an old key out makes every authorisation it wrote
+  unreadable, and those people must run `/board authorise` again. Keep old keys, unless one leaked:
+  [docs/recovery.md](docs/recovery.md#e-a-credential-leaked) has both cases.
 - Unset or unreadable means boards are off, and the bot says so once. The process still starts.
 - Generate a key with:
 
