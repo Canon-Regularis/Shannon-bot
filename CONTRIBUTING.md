@@ -197,7 +197,11 @@ they do. The rest follow the convention the code already uses.
   - the model in `shannon/db/models.py`;
   - a row in the README's [Data model](README.md#data-model);
   - the `TABLES` tuple in `tests/integration/conftest.py`;
-  - the set of table names in `tests/integration/test_migrations.py`.
+  - the set of table names in `tests/integration/test_migrations.py`;
+  - a row in [docs/recovery.md](docs/recovery.md) section 4, saying what it holds and how to get it
+    back, and for each enum column a `NOT IN` check in section 9.
+- **A new enum column or enum value.** Add or extend that column's `NOT IN` check in
+  [docs/recovery.md](docs/recovery.md) section 9, in the enum's order.
 - **A slash command.**
   - It must fit what Discord accepts: names, description lengths, choice counts and option counts.
     `tests/unit/test_the_commands_discord_will_accept.py` checks this against the real wiring.

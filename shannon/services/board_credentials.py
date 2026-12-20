@@ -228,8 +228,10 @@ def _cipher(keys: str) -> MultiFernet | None:
     """The cipher for a comma-separated key list, or None where there is nothing usable.
 
     `MultiFernet` rather than `Fernet`, for one reason worth four extra lines: it encrypts with the
-    first key and decrypts with any of them. So rotating a key is "put the new one in front, deploy,
-    take the old one out next time" instead of "every person who authorised a board does it again".
+    first key and decrypts with any of them. So a new key goes in front without anybody
+    authorising again. Nothing here re-encrypts a stored row (there is no `rotate`), so taking the
+    old key out later makes every row still under it read as absent, and each owner authorises
+    again. Keep old keys unless one leaked.
 
     None rather than a raise. This is built at startup beside everything else, and a malformed key
     must not be the reason a bot stops answering webhooks - see the module docstring.

@@ -645,6 +645,12 @@ What the deploy script does:
 - It reports what it did in the ssh session it was run from.
 - It cannot roll the database back. The migration has been applied, and the script does not run
   `alembic downgrade`. `scripts/README.md` says so plainly.
+- After a deploy that added a migration, its rollback cannot start the old image at all, and the
+  bot is left down. [docs/recovery.md](docs/recovery.md#d-a-deploy-failed) says what to do.
+
+When something is lost, broken or leaked, [docs/recovery.md](docs/recovery.md) is the runbook. It
+has the recovery targets, what each table holds and how to get it back, and the steps for each
+kind of incident.
 
 **A person decides when to deploy, not the script.** A pull loop would restart a live bot on a
 green merge with nobody watching, for example on a Friday evening. The cost is that the server
@@ -887,7 +893,11 @@ accepts. So boards cannot go through the App above. Register the OAuth App with:
 - It is the only encryption in this schema. A board authorisation is the one thing stored here
   that *acts as* somebody, rather than describing them.
 - It is a comma-separated list, newest first. The cipher writes with the first key and reads with
-  any of them, so a key rotation does not make everybody authorise again.
+  any of them, so putting a new key in front makes nobody authorise again.
+- Nothing re-encrypts a stored authorisation. Each stays under the key it was written with until
+  its owner authorises again. So taking an old key out makes every authorisation it wrote
+  unreadable, and those people must run `/board authorise` again. Keep old keys, unless one leaked:
+  [docs/recovery.md](docs/recovery.md#e-a-credential-leaked) has both cases.
 - Unset or unreadable means boards are off, and the bot says so once. The process still starts.
 - Generate a key with:
 

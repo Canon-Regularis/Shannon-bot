@@ -97,8 +97,8 @@ class TestTheCipherItself:
         assert cipher.encrypt(b"gho_abc") != cipher.encrypt(b"gho_abc")
 
     def test_the_first_key_is_the_one_that_writes(self) -> None:
-        """Newest first, which is what makes a rotation one deploy rather than everybody
-        authorising again."""
+        """Newest first, which is what lets a new key go in front without anybody authorising
+        again. Taking the old key out is another matter: nothing re-encrypts stored rows."""
         rotated = _cipher(f"{OTHER_BOARD_KEY},{BOARD_KEY}")
         newest = _cipher(OTHER_BOARD_KEY)
         assert rotated is not None

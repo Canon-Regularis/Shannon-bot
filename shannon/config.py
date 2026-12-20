@@ -53,8 +53,10 @@ class Settings(BaseSettings):
     # the database - which is what makes a stolen copy of the table worth nothing on its own.
     #
     # A comma-separated list, newest first. The cipher encrypts with the first key and decrypts with
-    # any of them, so rotating is "put the new key in front, deploy, drop the old one next deploy"
-    # rather than every person who linked a board doing it again.
+    # any of them, so putting a new key in front makes nobody authorise again. Nothing re-encrypts
+    # a stored authorisation: each stays under the key it was written with until its owner
+    # authorises again. So taking an old key out makes every authorisation it wrote unreadable, and
+    # those people must authorise again. Keep old keys unless one leaked (docs/recovery.md).
     #
     # Unset or unreadable means boards are off and said so, loudly, once. Deliberately not a
     # validator that refuses to start: a lock added over a working system must not become the reason

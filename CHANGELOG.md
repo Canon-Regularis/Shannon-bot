@@ -9288,3 +9288,34 @@ feature end to end rather than assuming a predecessor the file never recorded.
 - **`github/client.py`** had one seam, how a request reaches GitHub, and it has been
   `transport.py` since #271. What is left is one adapter and the narrow handles over it.
 - **No code moved**, and no test changed.
+
+## Recovery targets and the runbook
+
+- **`docs/recovery.md` is the runbook for when the bot is broken, gone or compromised** (#213). It
+  is written for a second operator who did not write the code, and covers a lost server, a corrupt
+  database, accidental deletion, a failed deploy, a leaked credential and a GitHub or Discord
+  outage. Each step says whether a script does it or a person does.
+- **The targets are an RPO of 24 hours and an RTO of 4 hours.** They hold once off-site backups
+  (#211) exist. Until then a lost disk loses everything only the database knows, and the runbook
+  says so and gives the rebuild without a dump.
+- **Every table has a row saying what it holds and how to get it back,** and every check on an
+  enum column lists the values the code knows. A test fails when a table has no row, or when an
+  enum column's check is missing or lists other values than the code.
+- **The restore steps were tried, not just written.** A `pg_dump -Fc` loads into a fresh database
+  under a different user and keeps its sequences, including after the database is dropped and
+  created again. The runbook empties the database first, because `pg_restore --clean` drops only
+  what is in the dump, and keeps the bot stopped meanwhile, so nothing acts on the old data.
+- **A rollback after a deploy that added a migration leaves the bot down.** Found writing the
+  runbook and reproduced in a scratch stack: compose runs the old image's `migrate` again, it cannot
+  find the newer revision, and the app container is left created but not running. README and
+  `scripts/README.md` said the old code would run against the newer schema. They now say what
+  happens, and the runbook gives the way forward and the way back.
+- **Taking an old board key out does make people authorise again.** README, `.env.example`,
+  `requirements.md`, `config.py` and `board_credentials.py` said a rotation never needs it.
+  Nothing re-encrypts a stored authorisation, so one written under a key that is taken out reads as
+  absent. They now say to keep old keys unless one leaked.
+- **Smaller corrections found on the way.** INSTALLATION.md said changing the Postgres password
+  means removing the database volume; an `ALTER ROLE` does it, and only changing the user needs
+  that. The `psql` line in `compose.prod.yaml` expanded `$POSTGRES_USER` in the host shell, where it
+  is not set; it now expands inside the container. CONTRIBUTING.md's checklist names the runbook
+  for a new table and a new enum value, since the new test fails without them.
