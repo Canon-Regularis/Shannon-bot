@@ -242,6 +242,63 @@ if [ "$RUNNING_BEFORE" = "$TARGET_COMMIT" ] && [ "$HEALTH_OK" = "true" ] && [ "$
   exit 0
 fi
 
+# Whether the target can start on this database at all. It cannot when the database is past it:
+# going back across a migration, by --rollback or by naming an older commit, or deploying main
+# after a commit that added a migration was reverted. Its migrate step would stop with "Can't
+# locate revision". Asked here, before the registry and the checkout, because this is the last
+# point at which the answer costs nothing: the clone has not moved and .env is untouched. And
+# because after the checkout this script runs again from the target's own copy, which, for an
+# older commit, is a copy that never asks.
+#
+# When the database cannot be read (db stopped), the running build stands in for it: it runs on
+# this database, so the database is at least at that build's newest revision. migrate would start
+# db and find out anyway, but only after the checkout.
+say "Checking the database's revision"
+has_commit "$TARGET_COMMIT" ||
+  die "the clone does not have $TARGET_COMMIT, so it cannot be deployed. Nothing has been changed."
+DB_REVISION="$(db_revision)"
+REVISION_FROM="the database is at"
+if [ -z "$DB_REVISION" ] && [[ $RUNNING_BEFORE =~ ^[0-9a-f]{40}$ ]] &&
+  has_commit "$RUNNING_BEFORE"; then
+  DB_REVISION="$(newest_revision "$RUNNING_BEFORE")"
+  REVISION_FROM="the database cannot be read, and the running build is at"
+fi
+if [ -z "$DB_REVISION" ]; then
+  info "cannot read the database's revision; carrying on"
+elif has_revision "$TARGET_COMMIT" "$DB_REVISION"; then
+  info "$REVISION_FROM $DB_REVISION, which the target has"
+elif [ -z "${SHANNON_DEPLOY_REEXEC:-}" ]; then
+  die "$REVISION_FROM revision $DB_REVISION, which $TARGET_COMMIT does not have.
+    Its migrate step would stop with \"Can't locate revision\". Going back across a migration
+    needs a schema downgrade first: docs/recovery.md, \"The database is ahead of the code\".
+    Nothing has been changed."
+else
+  # This copy was handed the run after the checkout, by a copy of this script from before this
+  # check existed: any run started while the clone is on such a commit, the first deploy after the
+  # box updates among them. That copy checked out the target without asking, so the clone has
+  # moved, while .env and the running build have not. Saying "nothing has been changed" here would
+  # be false, so this says what to put back: the commit .env names; while .env is still on a
+  # moving tag such as edge, the one /health reported; with /health down too, the one the clone
+  # was on before that copy's checkout, which git's reflog keeps as HEAD@{1}.
+  back="<the commit before $TARGET_COMMIT in 'git -C $STACK_DIR reflog'>"
+  previous="$(git rev-parse --verify -q 'HEAD@{1}^{commit}' 2>/dev/null || true)"
+  if [[ $CURRENT_TAG =~ ^sha-[0-9a-f]{40}$ ]]; then
+    back="${CURRENT_TAG#sha-}"
+  elif [[ $RUNNING_BEFORE =~ ^[0-9a-f]{40}$ ]]; then
+    back="$RUNNING_BEFORE"
+  elif [ -n "$previous" ] && [ "$previous" != "$TARGET_COMMIT" ]; then
+    back="$previous"
+  fi
+  die "$REVISION_FROM revision $DB_REVISION, which $TARGET_COMMIT does not have.
+    Its migrate step would stop with \"Can't locate revision\". Going back across a migration
+    needs a schema downgrade first: docs/recovery.md, \"The database is ahead of the code\".
+
+    The copy of deploy.sh that started this run is older than this check, so it has already
+    moved the clone to $TARGET_COMMIT. .env and the running build have not changed. Put the
+    stack files back:
+        git -C $STACK_DIR checkout --detach $back"
+fi
+
 # The check that turns the most common failure into a sentence instead of a mystery. No image for
 # this commit means CI has not finished, or CI was red and never published. Neither is a reason to
 # touch a running bot.

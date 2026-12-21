@@ -3,7 +3,8 @@
 Every image runs `alembic upgrade head` before app starts. Against a database at a revision the
 image has no file for, that stops with "Can't locate revision", and compose leaves app created but
 never started. So rolling back across a migration did not put the old build back: it left no
-build running at all. The script now asks first.
+build running at all. The script now asks first, whether its own rollback is the one going back or
+a person ran `--rollback` or named an older commit.
 
 These run the real script against `tests/support/deploy_stack.py`, a fake box whose `docker` and
 `curl` model the database's revision and what migrate does with it. Skipped on Windows, where
@@ -85,3 +86,82 @@ def test_a_deploy_that_passes_its_check_is_done(box: Box) -> None:
     assert f"Deployed {new}" in result.stdout
     assert box.up() == new
     assert box.database() == "0002"
+
+
+class TestGoingBackByHandAcrossAMigration:
+    """The database is at 0002, which only the newer build has."""
+
+    @pytest.fixture
+    def newer(self, box: Box) -> Box:
+        old, new = box.commits.old, box.commits.migrating
+        box.running(new, database="0002", healthy=[old, new])
+        (box.stack / ".deploy-previous-tag").write_text(f"sha-{old}\n")
+        return box
+
+    @pytest.mark.parametrize("how", ["name", "rollback"])
+    def test_changes_nothing(self, newer: Box, how: str) -> None:
+        old, new = newer.commits.old, newer.commits.migrating
+        args = [old] if how == "name" else ["--rollback"]
+
+        result = newer.run(*args)
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"the database is at revision 0002, which {old} does not have" in result.stderr
+        assert "Nothing has been changed." in result.stderr
+        assert newer.head() == new
+        assert newer.tag() == f"sha-{new}"
+        assert newer.up() == new
+        assert (newer.stack / ".deploy-previous-tag").read_text() == f"sha-{old}\n"
+        # Only the one question: what revision the database is at.
+        assert [call.split()[3] for call in newer.calls()] == ["exec"]
+
+    def test_changes_nothing_while_the_database_cannot_be_read(self, newer: Box) -> None:
+        """The running build stands in for the database: it runs on it, so it is at least there."""
+        old, new = newer.commits.old, newer.commits.migrating
+        newer.unreadable_database()
+
+        result = newer.run(old)
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert (
+            f"the database cannot be read, and the running build is at revision 0002, which {old}"
+            " does not have" in result.stderr
+        )
+        assert newer.head() == new
+        assert newer.tag() == f"sha-{new}"
+
+    @pytest.mark.parametrize(
+        ("pinned", "answering"),
+        [(True, False), (False, True), (False, False)],
+        ids=["from-env", "from-health", "from-reflog"],
+    )
+    def test_says_what_to_put_back_when_an_older_copy_already_moved_the_clone(
+        self, newer: Box, pinned: bool, answering: bool
+    ) -> None:
+        """A run started while the clone is on a commit from before the check.
+
+        That copy checks out the target without asking and hands over, so the check runs in the
+        target's copy with the clone already moved. It must not claim nothing has changed, and it
+        names the commit to go back to from `.env`, else `/health`, else where the clone was.
+        """
+        old, new = newer.commits.old, newer.commits.migrating
+        if not pinned:
+            newer.unpin()
+        if not answering:
+            newer.stop_app()
+        if pinned or answering:
+            # The clone was elsewhere, so the reflog names a third commit, and only the source
+            # under test names the running one.
+            newer.checkout(newer.commits.plain)
+        newer.checkout(old)
+
+        result = newer.run(old, env={"SHANNON_DEPLOY_REEXEC": "1"})
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"the database is at revision 0002, which {old} does not have" in result.stderr
+        assert "Nothing has been changed." not in result.stderr
+        assert f"already\n    moved the clone to {old}" in result.stderr
+        assert f"git -C {newer.stack} checkout --detach {new}\x1b" in result.stderr
+        assert newer.tag() == (f"sha-{new}" if pinned else "")
+        assert newer.up() == (new if answering else "")
+        assert newer.database() == "0002"
