@@ -109,6 +109,58 @@ HEALTH_URL="${SHANNON_HEALTH_URL:-https://${HOSTNAME_VALUE}/health}"
 CURRENT_TAG="$(sed -n "s/^SHANNON_IMAGE_TAG=//p" "$ENV_FILE" | tail -n 1)"
 [ -n "$CURRENT_TAG" ] || CURRENT_TAG="edge"
 
+# The two settings psql needs, read the same way every other value here is read. Sourcing .env
+# would have been shorter and is wrong: it holds `SHANNON_ROLE_PROJECT_MANAGER=Project Manager`
+# and a dozen lines like it, so `. ./.env` under `set -e` runs `Manager` as a command and kills
+# the deploy before it starts. Nothing in this file needs .env as an environment; compose reads
+# it directly.
+PG_USER="$(sed -n "s/^POSTGRES_USER=//p" "$ENV_FILE" | tail -n 1)"
+PG_DB="$(sed -n "s/^POSTGRES_DB=//p" "$ENV_FILE" | tail -n 1)"
+[ -n "$PG_USER" ] || PG_USER="shannon"
+[ -n "$PG_DB" ] || PG_DB="shannon"
+
+# ---------------------------------------------------------------------------------------------
+# Which builds can start on this database.
+#
+# Every image runs `alembic upgrade head` in its migrate step before app starts, and alembic stops
+# with "Can't locate revision" when the database is at a revision the image has no file for. So a
+# build can start on this database only if its commit carries the migration the database is at.
+# Asked of the commit through git rather than of the image, because the clone has every commit
+# this box has run and reading a tree costs nothing.
+
+# The database's alembic revision, or nothing if it cannot be read (no database yet, or db down).
+# Anything that does not look like a revision is treated as unreadable rather than matched.
+db_revision() {
+  local rev
+  rev="$(compose exec -T db psql -qtAX -U "$PG_USER" -d "$PG_DB" \
+    -c "SELECT version_num FROM alembic_version;" 2>/dev/null | tr -d "[:space:]")" || return 0
+  if [[ $rev =~ ^[0-9A-Za-z_]+$ ]]; then
+    printf "%s" "$rev"
+  fi
+}
+
+# Whether the clone has commit $1 at all. Asked separately, because "not in the clone" and "does
+# not carry the migration" need different words and, in a rollback, a different answer.
+has_commit() {
+  git cat-file -e "${1}^{commit}" 2>/dev/null
+}
+
+# Whether commit $1 carries the migration for revision $2. A revision's file is named after it
+# (0039_....py holds revision "0039"). The listing is read whole rather than piped into `grep -q`,
+# which under pipefail can fail a match: grep exits at the first hit and git dies of SIGPIPE.
+has_revision() {
+  local files
+  files="$(git ls-tree --name-only "$1" migrations/versions/ 2>/dev/null)" || return 1
+  printf "%s\n" "$files" | grep "^migrations/versions/${2}_" >/dev/null
+}
+
+# The newest revision commit $1 carries, or nothing. Never fails, so that an assignment from it
+# cannot end the script under set -e.
+newest_revision() {
+  { git ls-tree --name-only "$1" migrations/versions/ 2>/dev/null || true; } |
+    sed -n "s#^migrations/versions/\([0-9A-Za-z]*\)_.*\.py\$#\1#p" | sort | tail -n 1
+}
+
 # ---------------------------------------------------------------------------------------------
 # What /health says right now.
 #
@@ -278,16 +330,6 @@ SHANNON_IMAGE_TAG="$TARGET_TAG" compose pull app migrate ||
 # mirroring that silently does not happen. Waiting up to two minutes for the batch in hand to
 # drain is how that bill is avoided, and there is no other way to avoid it.
 
-# The two settings psql needs, read the same way every other value here is read. Sourcing .env
-# would have been shorter and is wrong: it holds `SHANNON_ROLE_PROJECT_MANAGER=Project Manager`
-# and a dozen lines like it, so `. ./.env` under `set -e` runs `Manager` as a command and kills
-# the deploy before it starts. Nothing in this file needs .env as an environment; compose reads
-# it directly.
-PG_USER="$(sed -n "s/^POSTGRES_USER=//p" "$ENV_FILE" | tail -n 1)"
-PG_DB="$(sed -n "s/^POSTGRES_DB=//p" "$ENV_FILE" | tail -n 1)"
-[ -n "$PG_USER" ] || PG_USER="shannon"
-[ -n "$PG_DB" ] || PG_DB="shannon"
-
 leased_now() {
   compose exec -T db psql -qtAX -U "$PG_USER" -d "$PG_DB" \
     -c "SELECT count(*) FROM webhook_events WHERE status = 'PROCESSING' AND locked_until > now();" \
@@ -450,6 +492,39 @@ EOF
   exit 2
 fi
 
+# The old build can only come back if it can start on this database. If the deploy applied a
+# migration the old commit has no file for, the old image's migrate step stops with "Can't locate
+# revision", compose leaves app created and never started, and the bot is down with nothing
+# running at all: worse than the build that just failed its check, which is at least up. So that
+# rollback is not attempted. migrate succeeded a moment ago, so if the database cannot be read its
+# revision is the target's newest.
+ROLLBACK_REVISION="$(db_revision)"
+[ -n "$ROLLBACK_REVISION" ] || ROLLBACK_REVISION="$(newest_revision "$TARGET_COMMIT")"
+if ! has_commit "$RUNNING_BEFORE"; then
+  cat <<EOF
+
+    NOT ROLLING BACK: $RUNNING_BEFORE is not in the clone, so whether it can start on this
+    database cannot be checked, and a build that cannot start would leave no app running at all.
+
+    $TARGET_COMMIT has been left running, and .env and the clone stay on it. Read $LOG. Fetch
+    the old commit and run './scripts/deploy.sh $RUNNING_BEFORE', or fix forward.
+EOF
+  exit 2
+fi
+if [ -n "$ROLLBACK_REVISION" ] && ! has_revision "$RUNNING_BEFORE" "$ROLLBACK_REVISION"; then
+  cat <<EOF
+
+    NOT ROLLING BACK: the database is at revision $ROLLBACK_REVISION, which $RUNNING_BEFORE
+    does not have. Its migrate step would stop with "Can't locate revision", and compose would
+    leave no app running at all.
+
+    $TARGET_COMMIT has been left running, and .env and the clone stay on it, so the logs above
+    are the live ones. Read $LOG. Then either fix it in a new commit and deploy that, or go back
+    by hand with a schema downgrade: docs/recovery.md, "The database is ahead of the code".
+EOF
+  exit 2
+fi
+
 say "Rolling back to $ROLLBACK_TAG"
 write_tag "$ROLLBACK_TAG"
 SHANNON_IMAGE_TAG="$ROLLBACK_TAG" compose up -d || true
@@ -459,11 +534,9 @@ if verify "$RUNNING_BEFORE" "$ROLLBACK_TIMEOUT_SECONDS"; then
 
     Rolled back to $ROLLBACK_TAG and it is answering healthy.
 
-    THE DATABASE WAS NOT ROLLED BACK. The migration for $TARGET_COMMIT has been applied and
-    alembic downgrade was NOT run, because a downgrade can drop a column and the data in it. The
-    old code is now running against a newer schema. That is fine for an additive migration, which
-    is nearly all of them, and is not fine for one that removed or renamed something the old code
-    reads. If the bot misbehaves from here, that is the first place to look.
+    The database is at revision ${ROLLBACK_REVISION:-unknown}, which $RUNNING_BEFORE has, so the
+    old build runs on a schema it knows. Nothing was downgraded. Read $LOG for why
+    $TARGET_COMMIT failed.
 EOF
   exit 1
 fi
