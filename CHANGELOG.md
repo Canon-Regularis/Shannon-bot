@@ -9319,3 +9319,33 @@ feature end to end rather than assuming a predecessor the file never recorded.
   that. The `psql` line in `compose.prod.yaml` expanded `$POSTGRES_USER` in the host shell, where it
   is not set; it now expands inside the container. CONTRIBUTING.md's checklist names the runbook
   for a new table and a new enum value, since the new test fails without them.
+
+## A rollback never strands the bot
+
+- **`deploy.sh` no longer rolls back past a migration the old build does not have** (#322). Every
+  image runs `alembic upgrade head` before `app` starts, and an old image has no file for a newer
+  revision, so its migrate step stopped with `Can't locate revision` and compose left no app
+  running at all. Before rolling back, the script now reads the database's revision and asks git
+  whether the old commit has its migration file. If not, it prints `NOT ROLLING BACK` and leaves
+  the new build running, which is still the only build that can start on that database.
+- **A rollback by hand across a migration now stops before it changes anything.** `--rollback`
+  and `deploy.sh <an older commit>` used to move the clone, rewrite `.deploy-previous-tag` and pin
+  the tag before their migrate step failed. The same check now runs before the registry check and
+  the checkout, and says `Nothing has been changed`. It runs there because after the checkout the
+  script runs again from the target's own copy, and an older copy never asks. When the clone is
+  on a commit from before this check, such as on the first deploy after a box updates, the older
+  copy has already checked out the target, so the message then says the clone has moved and gives
+  the `git checkout` that puts it back.
+- **When the database cannot be read, the running build stands in for it.** It runs on that
+  database, so the database is at least at its newest revision. A commit the clone does not have is
+  said in its own words: the early check stops on it, and the rollback does not try it, since
+  whether it could start cannot be checked.
+- **The rollback message says which revision the old build runs on.** It used to say "old code is
+  now running against a newer schema", which could not happen.
+- **`deploy.sh` has tests now.** `tests/unit/test_a_rollback_never_strands_the_bot.py` runs the
+  real script against a fake box: a git clone with an `origin`, and stand-ins for `docker`, `curl`,
+  `jq`, `id`, `flock` and `sleep` that model the database's revision and what migrate does with
+  it. With either check removed, the tests that cover it fail, and the first one reproduces the
+  stranded bot. They are skipped on Windows.
+- **The runbook, README and `scripts/README.md` describe the new behaviour.** Going back across a
+  migration is one procedure, under *The database is ahead of the code*.
