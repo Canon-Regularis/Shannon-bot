@@ -128,7 +128,11 @@ The script does these steps in order:
 
 1. Reads `/health`. It records the commit that is running and whether it is healthy.
 2. Resolves the target commit. It stops if that commit is already running and healthy, unless
-   `--force`.
+   `--force`. It also stops, having changed nothing, if the database is at a revision the target
+   has no migration file for: going back across a migration needs a schema downgrade first. When
+   the clone is on a commit from before this check, such as on the first deploy after the box
+   updates, the box's older copy of the script has already moved the clone by then, and the
+   message gives the `git checkout` that puts it back.
 3. Asks the registry whether the image `sha-<commit>` exists. **This check prevents the most
    common failure.** No image means one of three things: CI has not finished, CI was red and
    published nothing, or the GHCR token has expired. Before this check, all three looked like "the
@@ -152,8 +156,10 @@ The script does these steps in order:
    that Caddy and the certificate are checked too. It then requests `/oauth/github/callback`. If
    that answers 404 (Caddy's catch-all), the deploy still counts as done, with a warning that every
    one-time link is broken. It does not roll back.
-10. On failure, it saves the app logs to `/var/log/shannon-failed-<commit>.log`, prints the last
-    forty lines, puts the previous image back and checks that the previous image is healthy.
+10. On failure, it saves the app logs to `/var/log/shannon-failed-<commit>.log` and prints the
+    last forty lines. If the previous build has the database's revision, it puts the previous
+    image back and checks that it is healthy. If not, it prints `NOT ROLLING BACK` and leaves the
+    new build running, because the old image could not start.
 
 ## What it cannot do
 
@@ -161,14 +167,14 @@ The script does these steps in order:
 migration stays applied. The script does not run `alembic downgrade`, because a downgrade can drop
 a column and the data in it.
 
-**After a deploy that added a migration, the rollback cannot start the old image.** Compose runs
-the old image's `migrate` again, the old image has no file for the newer revision, and
-`alembic upgrade head` stops with `Can't locate revision identified by`. The app container is then
-left created but not running, so the bot is down and the script exits 2.
-[docs/recovery.md](../docs/recovery.md#d-a-deploy-failed) has the way forward, and the way back
-with a schema downgrade. So a rollback that does succeed followed a deploy that added no
-migration, and the old code runs on the schema it had. The warning the script prints then, that
-old code runs against a newer schema, does not apply.
+**It will not roll back past a migration the old build does not have.** Every image runs
+`alembic upgrade head` before `app` starts, and an old image has no file for a newer revision, so
+its migrate step would stop with `Can't locate revision identified by`. Compose would then leave
+the app container created but not running, with no build up at all. So when the failed deploy
+applied such a migration, the script prints `NOT ROLLING BACK`, leaves the new build running and
+exits 2. A rollback it does make is to a build that has the database's revision, and its message
+names that revision. To go back across a migration anyway, see
+[docs/recovery.md](../docs/recovery.md#the-database-is-ahead-of-the-code).
 
 **It cannot watch a second box.** The workflow checks one `SHANNON_HEALTH_URL`. It does not
 monitor a second deployment, so nobody is told when that one falls behind `main`.

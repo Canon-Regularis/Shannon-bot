@@ -333,8 +333,9 @@ because they are keyed by the server and nothing deletes them on removal.
 
 `deploy.sh` decides a deploy failed when `/health` does not report the new commit, healthy, within
 3 minutes. It then rolls back by itself **[auto]**, if `/health` reported a commit before it
-started. Run it inside `tmux` or `screen` on the server: it has no way to finish or undo a run that
-a dropped SSH session or Ctrl-C stops halfway.
+started and that commit has the migration the database is at. Otherwise it leaves the new build
+running and exits 2. Run it inside `tmux` or `screen` on the server: it has no way to finish or
+undo a run that a dropped SSH session or Ctrl-C stops halfway.
 
 **Before going back across commits,** read the [CHANGELOG](../CHANGELOG.md) entries between the
 two commits. Some changes are one-way. The known one: once Discord has seen a message in the newer
@@ -346,7 +347,8 @@ What to do depends on how it ended:
 | How it ended | Go to |
 | --- | --- |
 | Exit 1, `Nothing has been changed`, or another stop before *Migrating* | Nothing to undo. Fix what the message says. If it stopped after fetching (a failed pull, deliveries still leased), the clone may have moved: put the stack files back, below. |
-| Exit 1, `alembic upgrade head failed`, and the output above it says `Can't locate revision identified by` | [The database is ahead of the code](#the-database-is-ahead-of-the-code). Leave the clone where it is. |
+| Exit 1, `... revision ..., which ... does not have` | [The database is ahead of the code](#the-database-is-ahead-of-the-code). Nothing has been changed, and the clone has not moved, unless the message says the clone has already moved: then run the `git checkout` it gives first. |
+| Exit 1, `alembic upgrade head failed`, and the output above it says `Can't locate revision identified by` | Nothing checked the revision first: the check could not read the database or the running build, or neither the copy of `deploy.sh` that started the run nor the target's has the check (both from before #322). The migrate step found out instead, after the checkout. Put the stack files back, below, then go to [the database is ahead of the code](#the-database-is-ahead-of-the-code). |
 | Exit 1, `alembic upgrade head failed`, any other error | [A migration failed during the deploy](#a-migration-failed-during-the-deploy). |
 | Exit 1, `Rolled back to ... answering healthy` | [Exit 1, rolled back and healthy](#exit-1-rolled-back-and-healthy). |
 | Exit 2 | [Exit 2, could not roll back](#exit-2-could-not-roll-back). |
@@ -362,8 +364,8 @@ anything, and use them in the steps below.
   script's output.
 - **`.env` names the build that should run now.** `sed -n 's/^SHANNON_IMAGE_TAG=sha-//p' .env`
   prints its commit: the old build after a rollback, or the running build after a failed migrate
-  step. After `NOT ROLLING BACK` it is the commit that failed, because there was no old build. If
-  it prints nothing, `.env` is on a moving tag such as `edge`, which happens on the first
+  step. After `NOT ROLLING BACK` it is the commit that failed: there was no old build, the old
+  build is not in the clone, or the old build cannot start on this database. If it prints nothing, `.env` is on a moving tag such as `edge`, which happens on the first
   `deploy.sh` run on a box. Take the running commit from the `version` field of
   `curl -s https://<host>/health` instead.
 - **`.deploy-previous-tag` names the build that was running when the deploy started,** so
@@ -372,9 +374,8 @@ anything, and use them in the steps below.
   `git -C /opt/shannon checkout --detach <the commit .env names>`, then
   `docker compose -f compose.prod.yaml up -d --force-recreate caddy`, because the deploy may
   already have recreated Caddy from the other commit's `Caddyfile`. Never run the checkout with an
-  empty commit: git then stays where it is and says nothing. Not while you go back with the steps
-  under [the database is ahead of the code](#the-database-is-ahead-of-the-code), and not after
-  `NOT ROLLING BACK`, when `.env` names the commit that failed.
+  empty commit: git then stays where it is and says nothing. Not after `NOT ROLLING BACK`, when
+  `.env` names the commit that failed.
 
 #### Exit 1, rolled back and healthy
 
@@ -382,24 +383,27 @@ The old build is running.
 
 1. **[manual]** Read the log for why the new build failed.
 2. **[manual]** Put the stack files back, as above.
-3. The schema needs nothing. A rollback reaches healthy only when the failed deploy added no
-   migration, so the old build runs on the schema it always had. The script's warning that "the
-   old code is now running against a newer schema" does not apply.
+3. The schema needs nothing. The script rolls back only when the old build has the database's
+   revision, and its message names that revision.
 
 #### Exit 2, could not roll back
 
-Four causes are known:
+Five causes are known:
 
 - **Nothing was running when the deploy started:** a rebuild, a restore, or a bot that was already
   down. The script prints `NOT ROLLING BACK`, leaves the new build as it is, and saves the logs.
   Read the log and `docker compose -f compose.prod.yaml logs app`, fix the cause (often `.env` or
   DNS), and run `deploy.sh` again. If the cause is a broken `Caddyfile`, fix it in a new commit, or
   deploy a known-good commit by name: there is nothing to put back.
-- **The deploy added a migration.** The rollback recreates the one-shot `migrate` service with the
-  old image. The old image does not have the new migration file, so its `alembic upgrade head`
-  stops with `Can't locate revision identified by '<revision>'`. Compose then leaves `app` created
-  but **not running**, so **the bot is down**, not running old code. Tested in a scratch copy for
-  issue #213.
+- **The deploy applied a migration the old build does not have.** The script prints
+  `NOT ROLLING BACK: the database is at revision <revision>, which <old commit> does not have`. It
+  leaves the new build running, with `.env` and the clone on it, because the old image could not
+  start: its migrate step would stop with `Can't locate revision`, and compose would leave no app
+  running at all.
+- **The old build is not in the clone,** so whether it can start on this database cannot be
+  checked. The script prints `NOT ROLLING BACK: <old commit> is not in the clone` and leaves the
+  new build running, with `.env` and the clone on it. This happens when the old build's commit is
+  on no branch any more, for example a deployed branch that was since deleted.
 - **Discord was down during the deploy** ([scenario F](#f-github-or-discord-outage)). `healthy`
   includes the Discord connection, so both the new build and the rollback fail the check, though
   nothing is wrong with either.
@@ -408,33 +412,18 @@ Four causes are known:
   clean, but `caddy` keeps restarting or `/health` does not answer from outside. Put the stack
   files back, as above: that recreates Caddy from the old `Caddyfile`.
 
-1. **[manual]** Look at what is running: `docker compose -f compose.prod.yaml ps -a`. `/health`
-   does not answer while `app` is not running, so take the commits from the clone and `.env`, as
-   above: the commit that failed is `git -C /opt/shannon rev-parse HEAD`, and the old commit is
-   the one `.env` names (after `NOT ROLLING BACK` there is none). If `migrate` shows `Exited (1)`,
-   read why:
-   `docker compose -f compose.prod.yaml logs migrate`.
-2. **[manual]** If that log says `Can't locate revision identified by` and `app` is not running,
-   the script's own advice (fix what the logs say, then `docker compose up -d`) does not help: the
-   old image can never start on this database. Two ways out:
-   - **Forward:** `./scripts/deploy.sh <the commit that failed>` brings back the build whose
-     migration is applied. It failed its check once, so expect it to fail again unless the cause
-     was passing, such as Discord. Then fix forward with a new commit.
-   - **Back, with no code change:**
-     1. Take the copy in [scenario B](#b-the-database-is-corrupt-or-a-table-cannot-be-read)
-        step 2.
-     2. Find the newest revision the old build has: the four digits after `migrations/versions/`
-        in the output of
-        `git ls-tree --name-only <the old commit> migrations/versions/ | sort | tail -1`.
-     3. Downgrade the schema to it with the **newer** build's image,
-        `sha-<the commit that failed>` (*Schema downgrades*, under scenario B).
-     4. Look for values the old code does not know. The newer build may have written some, and a
-        downgrade does not remove them. Run the enum checks in
-        [section 9](#9-after-any-recovery), but compare against the old commit's values in
-        `git show <the old commit>:shannon/domain/enums.py`. Fix or delete the rows that turn up,
-        or the old build fails every read of that table while `/health` says healthy.
-     5. `./scripts/deploy.sh <the old commit>`, then work through
-        [section 9](#9-after-any-recovery).
+1. **[manual]** Look at what is running: `docker compose -f compose.prod.yaml ps -a` and
+   `curl -s https://<host>/health`. The commit that failed is `git -C /opt/shannon rev-parse HEAD`.
+   The old commit is the one `.env` names, or, after `NOT ROLLING BACK`, the one its message names
+   (none when nothing was running).
+2. **[manual]** After `NOT ROLLING BACK: the database is at revision ...` or
+   `NOT ROLLING BACK: ... is not in the clone`, the build that failed keeps running. Either:
+   - **Forward:** fix it in a new commit and deploy that. If the cause was passing, such as
+     Discord, the running build turns healthy by itself and nothing more is needed.
+   - **Back:** follow [the database is ahead of the code](#the-database-is-ahead-of-the-code), with
+     the old commit as the target. If the old commit is not in the clone, fetch it first
+     (`git -C /opt/shannon fetch origin <old commit>`) and run `./scripts/deploy.sh <old commit>`:
+     it stops before changing anything if the database is past that commit.
 3. **[manual]** If Discord is down, wait for it to come back. The build `.env` names is the one
    that runs, and `curl -s https://<host>/health` then shows it healthy. Nothing was wrong with the
    new build, so once Discord is back, `./scripts/deploy.sh <the commit that failed>` deploys it
@@ -443,26 +432,52 @@ Four causes are known:
 
 #### The database is ahead of the code
 
-Every migrate step stops with `Can't locate revision identified by` when the database has a
-revision the code being deployed does not have. Three runs do that:
-`./scripts/deploy.sh --rollback` across a migration, `./scripts/deploy.sh <an older commit>`, and
-a deploy of main after a commit that added a migration was reverted. The migrate step runs before
-anything is replaced, so the script puts the tag back and exits 1, and the newer build keeps
-running, if it was. Nothing was rolled back, and running `--rollback` again does nothing. To stay
-on the running build, put the stack files back now, to the commit `.env` names, and fix forward.
-To go back anyway, **without** putting the stack files back first:
+A build can start only on a database whose revision it has a migration file for: every image runs
+`alembic upgrade head` before `app` starts, and that stops with `Can't locate revision` otherwise.
+Going back across a migration hits this: `./scripts/deploy.sh --rollback`,
+`./scripts/deploy.sh <an older commit>`, or a deploy of main after a commit that added a migration
+was reverted. `deploy.sh` checks before it changes anything, and stops with
+`the database is at revision <revision>, which <commit> does not have` and
+`Nothing has been changed`. The clone, `.env` and `.deploy-previous-tag` stay as they were, and the
+running build keeps running. The check runs in the copy of `deploy.sh` the clone is on, before the
+checkout, and again in the target's copy after it. So a run started while the clone is on a commit
+from before #322, such as the first deploy after the box updates, is checked only after the
+checkout, and only if the target has the check. The message then says the clone has already
+moved, and gives the `git checkout` that puts it back. If neither copy has the check, nothing
+stops the run before the migrate step (the routing table above). With the database stopped it
+checks against the running build's newest revision instead. Only when neither can be read does the check carry on, and then the
+migrate step stops with `Can't locate revision` after the checkout (the routing table above). Its
+own rollback checks the same way (exit 2, above).
 
-1. **[manual]** Note both commits. The target is `git -C /opt/shannon rev-parse HEAD`, because the
-   failed run left the clone there. The running one is the one `.env` names, or the `version`
-   from `/health` if `.env` names no commit.
+To stay on the running build, do nothing more, and fix forward. To go back anyway:
+
+1. **[manual]** Note both commits. When the run was itself going back (`--rollback`, an older
+   commit, a stop at the revision check), the target is in the `target` line near the top of the
+   script's output. After a failed migrate step, `.deploy-previous-tag` no longer names it: the
+   script has already rewritten that file to the build that was running. After
+   `NOT ROLLING BACK`, the target is the old commit that message names, which is also the
+   `running` line; the `target` line is the build that failed. The running one is the
+   one `.env` names, or the `version` from `/health` if `.env` names no commit.
 2. **[manual]** Stop the bot, so the newer code is not running while its schema is taken away:
    `docker compose -f compose.prod.yaml stop app`. Note the time; webhooks get 502 from here
-   until step 4, and need replaying ([section 8](#8-replaying-missed-deliveries)).
-3. **[manual]** Follow steps 1 to 4 of the **Back** route above, with the target as "the old
-   commit". "The newer build's image" is `sha-<the running commit>` from step 1.
-4. **[auto]** `./scripts/deploy.sh <the target>`. It checks the clone out at that commit itself.
-   Nothing is running now, so if the old build fails its check the script will not roll back
-   (exit 2, first cause above). Then work through [section 9](#9-after-any-recovery).
+   until step 7, and need replaying ([section 8](#8-replaying-missed-deliveries)).
+3. **[manual]** Take the copy in [scenario B](#b-the-database-is-corrupt-or-a-table-cannot-be-read)
+   step 2.
+4. **[manual]** Find the newest revision the target has: the four digits after
+   `migrations/versions/` in the output of
+   `git ls-tree --name-only <the target> migrations/versions/ | sort | tail -1`.
+5. **[manual]** Downgrade the schema to it with the **running** build's image,
+   `sha-<the running commit>`, because only it has the newer migration files (*Schema downgrades*,
+   under scenario B).
+6. **[manual]** Look for values the target's code does not know. The newer build may have written
+   some, and a downgrade does not remove them. Run the enum checks in
+   [section 9](#9-after-any-recovery), but compare against the target's values in
+   `git show <the target>:shannon/domain/enums.py`. Fix or delete the rows that turn up, or the
+   old build fails every read of that table while `/health` says healthy.
+7. **[auto]** `./scripts/deploy.sh <the target>`. Its check now passes, and it checks the clone
+   out at that commit itself. Nothing is running, so if the old build fails its check the script
+   will not roll back (exit 2, first cause above). Then work through
+   [section 9](#9-after-any-recovery).
 
 #### A migration failed during the deploy
 
@@ -516,7 +531,10 @@ old commit instead.
      check below. To go back later, name the old commit.
    - **A failed-deploy log from this run exists:** the new build failed its check, and the script
      stopped during its rollback. If step 2 found no old build, change nothing: it is exit 2's
-     first cause. Otherwise finish the rollback by hand: put the old tag in `.env` with
+     first cause. If the database's revision from step 3 is not one the old commit has
+     (`git ls-tree --name-only <the old commit> migrations/versions/`), change nothing either: the
+     old build cannot start on it, so leave the new one running and go on as after exit 2's
+     second cause. Otherwise finish the rollback by hand: put the old tag in `.env` with
      `sed -i 's/^SHANNON_IMAGE_TAG=.*/SHANNON_IMAGE_TAG=sha-<the old commit>/' .env`, run
      `docker compose -f compose.prod.yaml up -d`, and watch `/health` for 2 minutes. If the old
      commit answers healthy, go to
@@ -549,7 +567,7 @@ old commit instead.
      Discord is down, change nothing: once it is back, the new build turns healthy by itself, and
      the first case applies ([scenario F](#f-github-or-discord-outage)). Otherwise the new build
      failed. Go back by name: `./scripts/deploy.sh <the old commit>`. If it stops with
-     `Can't locate revision`, go to
+     `the database is at revision ...`, go to
      [the database is ahead of the code](#the-database-is-ahead-of-the-code). With no old build,
      read `docker compose -f compose.prod.yaml logs app`, fix the cause, and deploy again.
 
@@ -619,7 +637,8 @@ unhealthy (`bot: false`) for the whole outage, and the hourly check opens an iss
   ghcr.io first. To switch to an image already on the server, edit `SHANNON_IMAGE_TAG` in `.env`
   by hand and run `docker compose -f compose.prod.yaml up -d`. `docker images` lists what is on the
   server. **Only switch to an image at or after the database's revision.** An older image's
-  `migrate` fails and the bot is left down, as in [scenario D](#d-a-deploy-failed). Compare them
+  `migrate` fails and the bot is left down: `deploy.sh` checks for this, and a hand edit does not
+  ([the database is ahead of the code](#the-database-is-ahead-of-the-code)). Compare them
   without GitHub: the database's revision comes from the first command in
   [section 6](#6-restoring-a-dump) step 5, and an image tagged `sha-<commit>` has the revision
   `git ls-tree --name-only <commit> migrations/versions/ | sort | tail -1` shows, with no
@@ -664,8 +683,10 @@ the dump, so a table a newer migration created would stay behind and stop the ne
    ```
 
    The second command prints `migrations/versions/` and a file name whose four digits are the
-   newest revision in that build. It must be **the same or newer** than the dump's. If it is older, the build cannot start on this database (see
-   [scenario D](#d-a-deploy-failed), exit 2): deploy a newer commit.
+   newest revision in that build. It must be **the same or newer** than the dump's. If it is
+   older, the build cannot start on this database, and step 8's `deploy.sh` stops with
+   `the database is at revision ..., which ... does not have`, changing nothing. Deploy a newer
+   commit; do not downgrade a dump you have just restored.
 6. **[manual]** Find out how old the dump is, which is how much was lost:
 
    ```sql
@@ -854,10 +875,12 @@ UNION ALL SELECT 'reminders', count(*) FROM reminders;
 
 The surprises above in one place, so they are not learned during an incident.
 
-- **`deploy.sh`'s automatic rollback after a deploy that added a migration leaves the bot down,**
-  and so does switching `SHANNON_IMAGE_TAG` by hand to an image older than the database. See
-  [scenario D](#d-a-deploy-failed). A rollback started with `deploy.sh --rollback` stops at its
-  migrate step instead, and the newer build keeps running.
+- **`deploy.sh` will not go back past a migration the old build does not have.** Its own
+  rollback prints `NOT ROLLING BACK` and leaves the new build running, and `--rollback` or an older
+  commit stops before changing anything. Going back needs a schema downgrade first
+  ([the database is ahead of the code](#the-database-is-ahead-of-the-code)). Switching
+  `SHANNON_IMAGE_TAG` by hand to an image older than the database has no such check, and leaves
+  the bot down.
 - **A dropped SSH session stops `deploy.sh` halfway,** and nothing is rolled back. Run it inside
   `tmux` or `screen`, and see [scenario D](#the-deploy-was-interrupted) if it happens.
 - **A failed deploy on a bot that was down does not roll back.** It exits 2 and leaves the new
