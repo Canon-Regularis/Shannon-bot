@@ -975,7 +975,7 @@ for a fixed time, so no other worker takes them.
 | --- | --- | --- |
 | `SHANNON_WORKER_POLL_SECONDS` | `2.0` | How often an empty queue is checked |
 | `SHANNON_WORKER_BATCH_SIZE` | `10` | How many deliveries one lease claims |
-| `SHANNON_WORKER_MAX_ATTEMPTS` | `16` | Roughly two hours of backoff before a delivery is dropped |
+| `SHANNON_WORKER_MAX_ATTEMPTS` | `16` | Roughly two hours of backoff before a delivery is dropped. A transcript GitHub cannot take while it is down is held for the same window, and at least 30 minutes |
 | `SHANNON_WORKER_MAX_BACKOFF_SECONDS` | `900.0` | Cap on the doubling delay between attempts |
 | `SHANNON_WORKER_LEASE_SECONDS` | `900.0` | How long a leased delivery is held |
 | `SHANNON_WORKER_DELIVERY_TIMEOUT_SECONDS` | `60.0` | Deadline on one delivery |

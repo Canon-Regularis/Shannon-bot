@@ -695,10 +695,12 @@ unhealthy (`bot: false`) for the whole outage, and the hourly check opens an iss
 - Deliveries already queued that need to read GitHub retry for up to 2 hours **[auto]**. Slash
   commands that write to GitHub fail. The access check falls back to the Discord role alone.
 - The board poller logs that it cannot read the board and carries on **[auto]**.
-- **Captured conversations are dropped after about 25 minutes.** A transcript that GitHub refuses 6
-  times, 5 minutes apart, is given up, its waiting messages are deleted, and the thread says so.
-  Nothing prevents it. Tell the people in logged threads that messages from the outage may not
-  reach GitHub.
+- Captured conversations wait **[auto]**. A transcript GitHub cannot take while it is down or rate
+  limiting is retried every 5 minutes, for as long as a delivery is (at least 30 minutes): about
+  **2 hours** from its oldest waiting message, or from when the bot last started if that is later.
+  **After that it is dropped:** its waiting messages are deleted, and the thread says so. If the
+  outage will run longer, raise `SHANNON_WORKER_MAX_ATTEMPTS` as for a Discord outage (step 2
+  above). That gives deliveries and transcripts longer together.
 - **You cannot deploy or roll back with `deploy.sh`**, because it fetches from GitHub and checks
   ghcr.io first. To switch to an image already on the server, edit `SHANNON_IMAGE_TAG` in `.env`
   by hand and run `docker compose -f compose.prod.yaml up -d`. `docker images` lists what is on the
@@ -956,7 +958,9 @@ The surprises above in one place, so they are not learned during an incident.
   rolls back, and says Discord went down when the old build waits on it too. If Discord's API goes
   down, neither build can log in, and it exits 2.
 - **GitHub never resends a failed delivery,** and it keeps only 3 days of them for *Redeliver*.
-- **Captured conversations are dropped after about 25 minutes of GitHub refusing them.**
+- **Captured conversations are dropped after about 2 hours of GitHub being down,** the same window
+  as deliveries. A transcript GitHub answers and turns down is dropped after 6 refusals, about 25
+  minutes.
 - **Reminders that come due in a Discord outage longer than about 2 hours are dropped.**
 - **Dropping an old board key makes every authorisation it wrote unreadable.** Nothing re-encrypts
   stored rows. Keep old keys unless they leaked.
