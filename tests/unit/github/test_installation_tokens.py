@@ -979,8 +979,10 @@ class TestWhenThereIsNothingToMintAgainst:
             return httpx.Response(status)
 
         async with minting(handler) as tokens:
-            with pytest.raises(GitHubUnavailableError, match=str(status)):
+            with pytest.raises(GitHubUnavailableError, match=str(status)) as caught:
                 await tokens.token_for("octocat")
+
+        assert caught.value.status == status
 
     async def test_a_rate_limited_mint_says_when_to_come_back(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:

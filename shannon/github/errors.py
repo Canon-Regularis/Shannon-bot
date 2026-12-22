@@ -44,4 +44,14 @@ class GitHubRefusedError(GitHubError):
 
 
 class GitHubUnavailableError(GitHubError):
-    """GitHub returned a server error or the request never completed."""
+    """GitHub returned a server error or the request never completed.
+
+    Also the catch-all for an answer this bot has no better name for: a 400, a 410, a redirect it
+    will not follow. `status` is the HTTP status where GitHub answered, and None where no usable
+    answer came back at all. A caller that must tell GitHub being down from GitHub turning one
+    request down reads it (#324): only a 5xx, or None, is the first.
+    """
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status

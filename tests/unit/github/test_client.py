@@ -245,8 +245,21 @@ async def test_a_forbidden_whose_message_is_not_text_is_still_a_refusal() -> Non
 
 async def test_server_error_raises_unavailable() -> None:
     async with client_with(responds(502, {"message": "Bad gateway"})) as client:
-        with pytest.raises(GitHubUnavailableError):
+        with pytest.raises(GitHubUnavailableError) as caught:
             await client.get_repository("owner", "repo")
+
+    assert caught.value.status == 502
+
+
+@pytest.mark.parametrize("status", [400, 409, 410, 413])
+async def test_an_answer_with_no_better_name_says_which_it_was(status: int) -> None:
+    """Issue #324. Still the catch-all, but with the status on it, so a caller that waits out
+    GitHub being down can tell this - GitHub answering and turning the request down - apart."""
+    async with client_with(responds(status, {"message": "no"})) as client:
+        with pytest.raises(GitHubUnavailableError, match=str(status)) as caught:
+            await client.add_comment("owner", "repo", 7, "hello")
+
+    assert caught.value.status == status
 
 
 async def test_network_failure_raises_unavailable() -> None:
@@ -254,8 +267,10 @@ async def test_network_failure_raises_unavailable() -> None:
         raise httpx.ConnectError("connection refused", request=request)
 
     async with client_with(handler) as client:
-        with pytest.raises(GitHubUnavailableError, match="Could not reach GitHub"):
+        with pytest.raises(GitHubUnavailableError, match="Could not reach GitHub") as caught:
             await client.get_repository("owner", "repo")
+
+    assert caught.value.status is None, "no answer came back, so there is no status to give"
 
 
 async def test_non_json_body_raises_unavailable() -> None:
@@ -1581,13 +1596,17 @@ class TestAWriteToARepositoryThatMoved:
             return httpx.Response(301, headers={"Location": "https://example.invalid/labels"})
 
         async with client_with(handler) as client:
-            with pytest.raises(GitHubUnavailableError, match=r"example\.invalid"):
+            with pytest.raises(GitHubUnavailableError, match=r"example\.invalid") as caught:
                 await client.add_label("acme", "widgets", 7, "IN_REVIEW")
+
+        assert caught.value.status == 301
 
     async def test_a_redirect_that_says_nothing_about_where_is_refused(self) -> None:
         async with client_with(responds(301)) as client:
-            with pytest.raises(GitHubUnavailableError, match="without saying where"):
+            with pytest.raises(GitHubUnavailableError, match="without saying where") as caught:
                 await client.add_label("acme", "widgets", 7, "IN_REVIEW")
+
+        assert caught.value.status == 301
 
     async def test_a_chain_that_never_resolves_stops_and_says_so(self) -> None:
         """Loud and retryable, which is what the write path answered before it followed any."""
