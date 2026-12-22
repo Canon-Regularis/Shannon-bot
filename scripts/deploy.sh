@@ -7,6 +7,15 @@
 #     ssh root@<host> /opt/shannon/scripts/deploy.sh <commit>    # deploy a named commit
 #     ssh root@<host> /opt/shannon/scripts/deploy.sh --rollback  # back to the previous image
 #
+# Options: --force (deploy even what is already running and healthy, or with deliveries still
+# leased), --no-wait (do not wait for leased deliveries), --without-discord (deploy even though
+# the running build is not connected to Discord's gateway; its API must still answer).
+#
+# Exit codes: 0 deployed and healthy. 1 stopped before changing anything, or rolled back. 2 needs a
+# person: no rollback was possible, or it failed too. 3 deployed, but the new build waits on
+# Discord, and no build was connected when the deploy started (Discord was down and
+# --without-discord was given, or nothing healthy was running), so nothing was rolled back.
+#
 # Nothing here is new work. It is the runbook in scripts/README.md, in the order it gives it,
 # with the three checks a person does by eye done by the machine instead: that an image for this
 # commit exists at all, that nothing is mid-delivery when the container is replaced, and that what
@@ -47,6 +56,12 @@ QUIET_WAIT_SECONDS="${SHANNON_QUIET_WAIT_SECONDS:-120}"
 VERIFY_TIMEOUT_SECONDS="${SHANNON_VERIFY_TIMEOUT_SECONDS:-180}"
 # A rollback is a known-good image against a warm database, so it gets less rope.
 ROLLBACK_TIMEOUT_SECONDS="${SHANNON_ROLLBACK_TIMEOUT_SECONDS:-120}"
+# How many reads in a row, five seconds apart, a build must answer with only Discord missing
+# before that is taken as waiting on Discord rather than as a fault (verify, below).
+STEADY_READS=6
+# Discord's "Get Gateway", which needs no token: the cheapest proof the box can reach the API a
+# new process logs in through.
+DISCORD_API_URL="https://discord.com/api/v10/gateway"
 
 say()  { printf "\n\033[1m==> %s\033[0m\n" "$*"; }
 info() { printf "    %s\n" "$*"; }
@@ -61,12 +76,14 @@ TARGET_REF="${REMOTE}/main"
 DO_ROLLBACK=0
 FORCE=0
 SKIP_QUIET=0
+WITHOUT_DISCORD=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --rollback) DO_ROLLBACK=1 ;;
     --force)    FORCE=1 ;;
     --no-wait)  SKIP_QUIET=1 ;;
+    --without-discord) WITHOUT_DISCORD=1 ;;
     # The header block at the top of this file, found rather than counted. It read `2,28p` until
     # a commit added two lines to that block, at which point --help quietly began stopping
     # mid-sentence: the text moved and the number did not. Reading until the comments stop cannot
@@ -184,19 +201,124 @@ read_health() {
   if [ "$code" = "200" ] || [ "$code" = "503" ]; then
     HEALTH_VERSION="$(jq -r ".version // \"unknown\"" <"$body" 2>/dev/null || echo unknown)"
     HEALTH_OK="$(jq -r ".healthy // false" <"$body" 2>/dev/null || echo false)"
+    HEALTH_DATABASE="$(jq -r ".database // false" <"$body" 2>/dev/null || echo false)"
+    HEALTH_WORKER="$(jq -r ".worker // false" <"$body" 2>/dev/null || echo false)"
+    HEALTH_BOT="$(jq -r ".bot // false" <"$body" 2>/dev/null || echo false)"
     HEALTH_BODY="$(cat "$body")"
   else
     HEALTH_VERSION="unreachable"
     HEALTH_OK="false"
+    HEALTH_DATABASE="false"
+    HEALTH_WORKER="false"
+    HEALTH_BOT="false"
     HEALTH_BODY=""
   fi
   rm -f "$body"
+}
+
+# Whether the last read says the process works and only Discord is missing: it reaches its
+# database and runs its worker, but has no gateway connection. A process that logged in and then
+# lost the gateway reconnects for ever and answers like this for as long as Discord is down. A
+# build at fault mostly does not: a bad token or missing intents end the bot's task, and the
+# process stops itself (#183). Mostly, because between starting and stopping it answers like this
+# too, which is why verify asks for it several reads in a row.
+discord_only() {
+  [ "$HEALTH_DATABASE" = "true" ] && [ "$HEALTH_WORKER" = "true" ] && [ "$HEALTH_BOT" = "false" ]
+}
+
+# The commit to check the clone back out at, when a copy of this script from before a check has
+# already moved it: the commit .env names; while .env is still on a moving tag such as edge, the
+# one /health reported; with /health down too, the one the clone was on before that copy's
+# checkout, which git's reflog keeps as HEAD@{1}.
+put_back_commit() {
+  local here previous
+  here="$(git rev-parse HEAD)"
+  previous="$(git rev-parse --verify -q 'HEAD@{1}^{commit}' 2>/dev/null || true)"
+  if [[ $CURRENT_TAG =~ ^sha-[0-9a-f]{40}$ ]]; then
+    printf "%s" "${CURRENT_TAG#sha-}"
+  elif [[ $RUNNING_BEFORE =~ ^[0-9a-f]{40}$ ]]; then
+    printf "%s" "$RUNNING_BEFORE"
+  elif [ -n "$previous" ] && [ "$previous" != "$here" ]; then
+    printf "%s" "$previous"
+  else
+    printf "%s" "<the commit before $here in 'git -C $STACK_DIR reflog'>"
+  fi
 }
 
 say "Reading $HEALTH_URL"
 read_health
 RUNNING_BEFORE="$HEALTH_VERSION"
 info "http $HEALTH_CODE  healthy=$HEALTH_OK  version=$RUNNING_BEFORE  tag in .env=$CURRENT_TAG"
+
+# Discord, asked before anything changes, by the copy that starts the run. Its answer is one of
+# connected (the running build has its gateway), down (it reaches its database and runs its
+# worker, but has no gateway) or unknown (nothing answered, or more than Discord is wrong). It
+# hands the answer to the copy it re-runs after the checkout, in SHANNON_DEPLOY_DISCORD_AT_START:
+# an environment variable, since an older copy rejects options it does not know. Asking again
+# there could catch the running build between two gateway sessions and change the answer halfway
+# through a run.
+#
+# A re-run copy without that answer was started by a copy from before #323, which asked nothing,
+# so it asks itself, with the clone already moved but nothing else changed.
+case "${SHANNON_DEPLOY_REEXEC:+${SHANNON_DEPLOY_DISCORD_AT_START:-}}" in
+connected | down | unknown)
+  DISCORD_AT_START="$SHANNON_DEPLOY_DISCORD_AT_START"
+  ;;
+*)
+  DISCORD_AT_START=unknown
+  if [ "$HEALTH_BOT" = "true" ]; then
+    DISCORD_AT_START=connected
+  elif discord_only; then
+    DISCORD_AT_START=down
+  fi
+
+  UNCHANGED="Nothing has been changed."
+  ANYWAY="or pass --without-discord to deploy anyway."
+  if [ -n "${SHANNON_DEPLOY_REEXEC:-}" ]; then
+    # The older copy takes no --without-discord, so the flag works only from the copy now in the
+    # clone, before the clone is put back.
+    here="$(git rev-parse HEAD)"
+    UNCHANGED="The older copy of this script that started the run did not check this, and has
+      already moved the clone to $here; .env and the running build have not changed. Until you
+      deploy, put the stack files back:
+          git -C $STACK_DIR checkout --detach $(put_back_commit)"
+    ANYWAY="or, to deploy anyway, run './scripts/deploy.sh $here --without-discord' now, before
+      putting anything back: the copy now in the clone takes the flag, the older one does not."
+  fi
+
+  # First whether a build started now could log in at all. discord.py retries the gateway for
+  # ever, but not its login: a new process that cannot reach Discord's API stops at once and
+  # restarts in a loop, and so would the old image a rollback starts, which leaves no bot at all.
+  # No flag overrides this, since no build could start. Skipped where .env has no bot token: such
+  # a deployment never logs in.
+  if grep -Eq "^SHANNON_DISCORD_TOKEN=[^[:space:]]" "$ENV_FILE"; then
+    DISCORD_API_CODE="$(curl -sS -o /dev/null -w "%{http_code}" --max-time 10 "$DISCORD_API_URL" \
+      2>/dev/null)" || true
+    if [ "$DISCORD_API_CODE" != "200" ]; then
+      die "Discord's API does not answer from this box: $DISCORD_API_URL gave
+      http ${DISCORD_API_CODE:-000}. A build started now could not log in: it would stop and
+      restart in a loop, and so would the old one a rollback starts. Check
+      https://discordstatus.com and the box's network, and deploy once it answers.
+      $UNCHANGED"
+    fi
+  fi
+
+  # Then whether the running build is connected. While Discord's gateway is down no build can
+  # pass the check below, so a deploy started now is one nobody can confirm. With
+  # --without-discord it goes ahead, and a new build that then waits on Discord the same way is
+  # kept (exit 3).
+  if [ "$DISCORD_AT_START" = "down" ]; then
+    if [ "$WITHOUT_DISCORD" -eq 1 ]; then
+      info "Discord is not connected; --without-discord given, carrying on"
+    else
+      die "the running build reaches its database and runs its worker, but is not connected to
+      Discord. A deploy now could not be confirmed: the new build would wait on Discord too.
+      Check https://discordstatus.com and deploy once Discord is back, $ANYWAY
+      $UNCHANGED"
+    fi
+  fi
+  ;;
+esac
 
 # Where to go back to, worked out from what is ACTUALLY running rather than from what .env says.
 # The two differ in the case that matters most: on a box still on the moving edge tag, .env says
@@ -241,6 +363,15 @@ if [ "$RUNNING_BEFORE" = "$TARGET_COMMIT" ] && [ "$HEALTH_OK" = "true" ] && [ "$
   say "Already running $TARGET_COMMIT and healthy. Nothing to do."
   exit 0
 fi
+# The same while Discord is down: deploying it again changes nothing, and would write it over the
+# tag --rollback goes back to.
+if [ "$RUNNING_BEFORE" = "$TARGET_COMMIT" ] && [ "$DISCORD_AT_START" = "down" ] &&
+  [ "$FORCE" -eq 0 ]; then
+  die "$TARGET_COMMIT is already running, and only waiting on Discord: it connects by itself
+    once Discord is back. A deploy of the same image would not even restart it; to restart it
+    anyway, run 'docker compose -f $COMPOSE_FILE up -d --force-recreate app'. Nothing has been
+    changed."
+fi
 
 # Whether the target can start on this database at all. It cannot when the database is past it:
 # going back across a migration, by --rollback or by naming an older commit, or deploying main
@@ -277,18 +408,8 @@ else
   # check existed: any run started while the clone is on such a commit, the first deploy after the
   # box updates among them. That copy checked out the target without asking, so the clone has
   # moved, while .env and the running build have not. Saying "nothing has been changed" here would
-  # be false, so this says what to put back: the commit .env names; while .env is still on a
-  # moving tag such as edge, the one /health reported; with /health down too, the one the clone
-  # was on before that copy's checkout, which git's reflog keeps as HEAD@{1}.
-  back="<the commit before $TARGET_COMMIT in 'git -C $STACK_DIR reflog'>"
-  previous="$(git rev-parse --verify -q 'HEAD@{1}^{commit}' 2>/dev/null || true)"
-  if [[ $CURRENT_TAG =~ ^sha-[0-9a-f]{40}$ ]]; then
-    back="${CURRENT_TAG#sha-}"
-  elif [[ $RUNNING_BEFORE =~ ^[0-9a-f]{40}$ ]]; then
-    back="$RUNNING_BEFORE"
-  elif [ -n "$previous" ] && [ "$previous" != "$TARGET_COMMIT" ]; then
-    back="$previous"
-  fi
+  # be false, so this says what to put back.
+  back="$(put_back_commit)"
   die "$REVISION_FROM revision $DB_REVISION, which $TARGET_COMMIT does not have.
     Its migrate step would stop with \"Can't locate revision\". Going back across a migration
     needs a schema downgrade first: docs/recovery.md, \"The database is ahead of the code\".
@@ -297,6 +418,22 @@ else
     moved the clone to $TARGET_COMMIT. .env and the running build have not changed. Put the
     stack files back:
         git -C $STACK_DIR checkout --detach $back"
+fi
+
+# The copy that checks the new build is the target's own. One from before #323 counts Discord in
+# that check and has no exit 3: while Discord is down it fails a build that is only waiting and
+# rolls back to one that waits the same way. It is not refused, since the same answer at the start
+# also comes from a running build that is itself at fault while Discord is fine, and going back to
+# an older commit is then the way out.
+if [ "$DISCORD_AT_START" = "down" ] && [ -z "${SHANNON_DEPLOY_REEXEC:-}" ]; then
+  case "$(git show "$TARGET_COMMIT:scripts/deploy.sh" 2>/dev/null)" in
+  *SHANNON_DEPLOY_DISCORD_AT_START*) ;;
+  *)
+    info "$TARGET_COMMIT's deploy.sh is from before Discord outages were told apart from a"
+    info "failed build, and it is the copy that checks the new build. If Discord is down, it will"
+    info "fail it, roll back to the build running now, and exit 2; nothing is lost by that."
+    ;;
+  esac
 fi
 
 # The check that turns the most common failure into a sentence instead of a mystery. No image for
@@ -369,6 +506,7 @@ if [ -z "${SHANNON_DEPLOY_REEXEC:-}" ]; then
   [ "$FORCE" -eq 1 ] && args+=("--force")
   [ "$SKIP_QUIET" -eq 1 ] && args+=("--no-wait")
   export SHANNON_DEPLOY_REEXEC=1
+  export SHANNON_DEPLOY_DISCORD_AT_START="$DISCORD_AT_START"
   exec "$self" "${args[@]}"
 fi
 
@@ -432,7 +570,11 @@ write_tag() {
   mv "$tmp" "$ENV_FILE"
 }
 
-printf "%s\n" "$ROLLBACK_TAG" >.deploy-previous-tag
+# Not over the tag --rollback goes back to with the build being deployed itself, as a --force
+# redeploy of the running commit would: that would leave --rollback nowhere else to go.
+if [ "$ROLLBACK_TAG" != "$TARGET_TAG" ]; then
+  printf "%s\n" "$ROLLBACK_TAG" >.deploy-previous-tag
+fi
 write_tag "$TARGET_TAG"
 
 # The migration runs as its own step rather than as a dependency of `up`, so a migration that
@@ -475,17 +617,29 @@ compose up -d --force-recreate caddy ||
 # after this succeeds. `/health` was forwarded by every config this proxy has ever run, so it
 # cannot tell a working routing table from one missing everything else.
 
+# Returns 0 for the commit answering healthy. Returns 3 when, at the deadline, it has answered
+# with only Discord missing (discord_only above) for the last STEADY_READS reads in a row: in a
+# row, because a build that stops itself at login answers that way for a moment on every restart.
+# Anything else is 1. What a 3 means is the caller's to decide.
 verify() {
-  local want="$1" timeout="$2" deadline
+  local want="$1" timeout="$2" deadline steady=0
   deadline=$(($(date +%s) + timeout))
   while [ "$(date +%s)" -lt "$deadline" ]; do
     read_health
     if [ "$HEALTH_VERSION" = "$want" ] && [ "$HEALTH_OK" = "true" ]; then
       return 0
     fi
+    if [ "$HEALTH_VERSION" = "$want" ] && discord_only; then
+      steady=$((steady + 1))
+    else
+      steady=0
+    fi
     printf "    http %s  healthy=%-5s version=%s\n" "$HEALTH_CODE" "$HEALTH_OK" "$HEALTH_VERSION"
     sleep 5
   done
+  if [ "$steady" -ge "$STEADY_READS" ]; then
+    return 3
+  fi
   return 1
 }
 
@@ -509,7 +663,14 @@ proxy_reaches() {
 }
 
 say "Verifying"
-if verify "$TARGET_COMMIT" "$VERIFY_TIMEOUT_SECONDS"; then
+VERIFIED=0
+verify "$TARGET_COMMIT" "$VERIFY_TIMEOUT_SECONDS" || VERIFIED=$?
+# Waiting on Discord counts as deployed unless the running build was connected at the start. If it
+# was, a new one that never connects is taken to be at fault: a gateway outage starting within
+# these few minutes is rarer than a build that cannot connect, and a rollback leaves a build
+# running either way. If no build was seen connected, nothing says the new one is at fault.
+if [ "$VERIFIED" -eq 0 ] ||
+  { [ "$VERIFIED" -eq 3 ] && [ "$DISCORD_AT_START" != "connected" ]; }; then
   if proxy_reaches /oauth/github/callback; then
     say "Deployed $TARGET_COMMIT"
   else
@@ -521,6 +682,33 @@ if verify "$TARGET_COMMIT" "$VERIFY_TIMEOUT_SECONDS"; then
     info "    docker compose -f $COMPOSE_FILE up -d --force-recreate caddy"
   fi
   info "$HEALTH_BODY"
+  if [ "$VERIFIED" -eq 3 ]; then
+    # Not rolled back: the old build was waiting on Discord just the same, and a rollback swaps a
+    # working build for another one for nothing.
+    if [ "$DISCORD_AT_START" = "down" ]; then
+      BEFORE="as the build before it was not when this deploy started"
+    else
+      BEFORE="and no build was seen connected when this deploy started, so nothing says it is at
+    fault"
+    fi
+    if [[ $RUNNING_BEFORE =~ ^[0-9a-f]{40}$ ]]; then
+      BACK="Go back with './scripts/deploy.sh --rollback --without-discord': without the flag
+    the script refuses while the running build is not connected."
+    else
+      BACK="No build answered before it, so there is none to go back to: fix it in a new
+    commit, or deploy a known-good one by name, with --without-discord."
+    fi
+    cat <<EOF
+
+    $TARGET_COMMIT is running, but it is not connected to Discord yet, $BEFORE. It has reached
+    its database and run its worker steadily, without stopping, so it is waiting on Discord.
+    Nothing was rolled back.
+
+    It connects by itself once Discord's gateway is back: check https://discordstatus.com. If
+    Discord is fine and it still does not connect, it is at fault. $BACK
+EOF
+    exit 3
+  fi
   exit 0
 fi
 
@@ -528,6 +716,10 @@ fi
 # It did not come up. Put the previous image back.
 
 say "FAILED to verify $TARGET_COMMIT"
+if [ "$VERIFIED" -eq 3 ]; then
+  info "it reaches its database and runs its worker, but never connected to Discord, though the"
+  info "running build was connected when this deploy started; taken to be the build's fault"
+fi
 LOG="/var/log/shannon-failed-${TARGET_COMMIT}.log"
 compose logs --no-color --tail=200 app >"$LOG" 2>&1 || true
 info "app logs saved to $LOG; last lines:"
@@ -586,7 +778,48 @@ say "Rolling back to $ROLLBACK_TAG"
 write_tag "$ROLLBACK_TAG"
 SHANNON_IMAGE_TAG="$ROLLBACK_TAG" compose up -d || true
 
-if verify "$RUNNING_BEFORE" "$ROLLBACK_TIMEOUT_SECONDS"; then
+ROLLED_BACK=0
+verify "$RUNNING_BEFORE" "$ROLLBACK_TIMEOUT_SECONDS" || ROLLED_BACK=$?
+if [ "$ROLLED_BACK" -eq 3 ]; then
+  if [ "$VERIFIED" -eq 3 ]; then
+    # Both waited on Discord, steadily, after the old one had been connected at the start.
+    cat <<EOF
+
+    Rolled back to $ROLLBACK_TAG, which is not connected to Discord either: Discord or the
+    network went down during this deploy, so $TARGET_COMMIT may not be at fault. Both connect by
+    themselves once Discord is back: check https://discordstatus.com. When $ROLLBACK_TAG answers
+    healthy, deploy $TARGET_COMMIT again.
+
+    The database is at revision ${ROLLBACK_REVISION:-unknown}, which $RUNNING_BEFORE has.
+EOF
+  elif [ "$DISCORD_AT_START" != "connected" ]; then
+    # It was not seen connected at the start either, so this says nothing new about Discord: the
+    # old build may be the one that cannot connect.
+    cat <<EOF
+
+    Rolled back to $ROLLBACK_TAG. It reaches its database and runs its worker, but it is not
+    connected to Discord, as it was not when this deploy started. If
+    https://discordstatus.com shows Discord down, it connects by itself once Discord is back. If
+    Discord is up, $ROLLBACK_TAG cannot connect either: fix forward, or deploy a known-good commit
+    by name, with --without-discord.
+
+    The database is at revision ${ROLLBACK_REVISION:-unknown}, which $RUNNING_BEFORE has. Read
+    $LOG for why $TARGET_COMMIT failed.
+EOF
+  else
+    cat <<EOF
+
+    Rolled back to $ROLLBACK_TAG. It reaches its database and runs its worker, but it is not
+    connected to Discord either, so Discord or the network is down as well. It connects by itself
+    once Discord is back: check https://discordstatus.com.
+
+    The database is at revision ${ROLLBACK_REVISION:-unknown}, which $RUNNING_BEFORE has. Read
+    $LOG for why $TARGET_COMMIT failed.
+EOF
+  fi
+  exit 1
+fi
+if [ "$ROLLED_BACK" -eq 0 ]; then
   cat <<EOF
 
     Rolled back to $ROLLBACK_TAG and it is answering healthy.
