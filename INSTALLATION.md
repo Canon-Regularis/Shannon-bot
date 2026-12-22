@@ -301,7 +301,9 @@ ssh root@<host> /opt/shannon/scripts/deploy.sh --rollback   # the previous build
 ```
 
 It refuses a commit CI never built an image for, and puts the previous image back if the new one
-never reports healthy. [scripts/README.md](scripts/README.md) has the whole procedure.
+never reports healthy, unless the new one applied a migration the previous build does not have.
+Then it leaves the new one running, because the previous image could not start.
+[scripts/README.md](scripts/README.md) has the whole procedure.
 
 To add the bot to another Discord server, invite it there (step 6), install the App on that
 server's repository, and run step 7 in the new server. One running bot serves every server it is

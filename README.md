@@ -645,8 +645,11 @@ What the deploy script does:
 - It reports what it did in the ssh session it was run from.
 - It cannot roll the database back. The migration has been applied, and the script does not run
   `alembic downgrade`. `scripts/README.md` says so plainly.
-- After a deploy that added a migration, its rollback cannot start the old image at all, and the
-  bot is left down. [docs/recovery.md](docs/recovery.md#d-a-deploy-failed) says what to do.
+- It will not roll back past a migration the old build does not have, because the old image
+  could not start. It leaves the new build running instead, and a hand-run `--rollback` across a
+  migration stops before changing anything.
+  [docs/recovery.md](docs/recovery.md#the-database-is-ahead-of-the-code) says how to go back
+  anyway.
 
 When something is lost, broken or leaked, [docs/recovery.md](docs/recovery.md) is the runbook. It
 has the recovery targets, what each table holds and how to get it back, and the steps for each
