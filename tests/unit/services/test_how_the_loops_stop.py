@@ -281,6 +281,7 @@ def a_flusher(passes: Passes, monkeypatch: pytest.MonkeyPatch) -> TranscriptFlus
         FakeThreadGateway(),
         quiet_gap=NEVER,
         tick=NEVER,
+        held_through_outage=NEVER,
     )
     monkeypatch.setattr(flusher, "flush_once", passes)
     return flusher

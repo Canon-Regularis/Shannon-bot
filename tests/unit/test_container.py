@@ -14,6 +14,7 @@ from shannon.config import Settings
 from shannon.container import Container, build_container
 from shannon.discord_bot.permissions import MemberTiers
 from shannon.github.transport import GitHubTransport
+from shannon.services.delivery.worker import WorkerSettings
 from shannon.services.sync.shutting import KeepsThreadsShut
 from shannon.services.tier_grants import GitHubTierGrants
 from shannon.services.verification import OAuthClient
@@ -523,6 +524,21 @@ class TestTheReminderSender:
         )
 
         assert container.reminders._tick == timedelta(seconds=7.5)
+
+
+class TestTheTranscriptFlusher:
+    """Issue #324. A transcript GitHub cannot take while it is down is held for as long as a
+    delivery is, so the two windows come from the one setting and stretch together."""
+
+    @pytest.mark.parametrize("attempts", [16, 24])
+    def test_it_holds_through_an_outage_as_long_as_the_queue(self, attempts: int) -> None:
+        settings = Settings(github_webhook_secret=SecretStr("x"), worker_max_attempts=attempts)
+
+        container = container_with(DisposableEngine(), FakeGitHubClient(), settings)
+
+        window = WorkerSettings.from_settings(settings).total_backoff()
+        assert container.flusher._held_through_outage == window
+        assert container.worker._settings.total_backoff() == window
 
 
 class TestWhatTurningOffCardWritesTurnsOff:

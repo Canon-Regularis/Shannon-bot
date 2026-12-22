@@ -425,7 +425,7 @@ def _app_refusal(response: httpx.Response, *, asking: str, do: str, refused: str
             f"GitHub is rate limiting {asking}", retry_after=retry_after(response)
         )
     if status >= 500:
-        return GitHubUnavailableError(f"GitHub could not {do} ({status})")
+        return GitHubUnavailableError(f"GitHub could not {do} ({status})", status=status)
     return GitHubAuthError(
         f"GitHub refused {refused} ({status}). Check the GitHub App's id and private key."
     )

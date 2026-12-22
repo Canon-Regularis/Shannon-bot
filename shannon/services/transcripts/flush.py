@@ -21,6 +21,7 @@ from shannon.db.stores.user_links import UserLinkStore
 from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.threads import PostsToThread
 from shannon.domain.errors import ShannonError
+from shannon.github.errors import GitHubRateLimitError, GitHubUnavailableError
 from shannon.services.locating import locate_item
 from shannon.services.stopping import StopSignal
 from shannon.services.transcripts.lines import Tagged, TranscriptLine
@@ -51,8 +52,15 @@ BODY_BUDGET = 40000
 # Also the retry cadence after a failure, because a failed flush keeps its claim.
 FLUSH_RETRY_AFTER = timedelta(minutes=5)
 
-# How many failures in a row before a batch is given up on. At the cadence above that is at least
-# 25 minutes of GitHub refusing the same body, which is past an outage and into the batch itself.
+# How many failures in a row before a batch is given up on, counting only those that point at the
+# batch: GitHub answering and not taking this body. At the cadence above that is at least 25
+# minutes of the same answer, which is the batch and not a passing fault.
+#
+# GitHub being down or rate limiting says nothing about the body, so it is not counted here
+# (#324). Such a batch is held for as long as the delivery queue holds a delivery, the flusher's
+# `held_through_outage`, measured from the oldest message waiting or from when this process
+# started, whichever is later. Never for less than these attempts take at the cadence above, so a
+# short queue window cannot drop an outage within minutes.
 MOST_ATTEMPTS = 6
 
 GAVE_UP = (
@@ -108,6 +116,7 @@ class TranscriptFlusher:
         *,
         quiet_gap: timedelta,
         tick: timedelta,
+        held_through_outage: timedelta,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._sessionmaker = sessionmaker
@@ -115,7 +124,12 @@ class TranscriptFlusher:
         self._threads = threads
         self._quiet_gap = quiet_gap
         self._tick = tick
+        self._held_through_outage = max(held_through_outage, MOST_ATTEMPTS * FLUSH_RETRY_AFTER)
         self._now = now
+        # Where the outage window starts for anything that waited out this process being down: a
+        # restart gives it the whole window again. A delivery's attempts are counted, not timed,
+        # so downtime does not use them up either.
+        self._up_since = now()
         self._stop = StopSignal()
 
     def stop(self) -> None:
@@ -311,12 +325,17 @@ class TranscriptFlusher:
 
         The claim is kept, so the retry waits out `FLUSH_RETRY_AFTER` rather than the next tick.
 
+        GitHub being down or rate limiting is not counted (#324). The batch is held through it
+        for as long as a delivery would be, from the oldest message waiting or this process
+        starting, whichever is later, and only then given up on, with the same notice.
+
         `dropped` is the number of lines this pass read, not `batch.count`. That counts everything
         waiting, and what was said after the claim was taken is kept for the next batch.
         """
+        outage = _is_outage(error)
         async with self._sessionmaker() as session, session.begin():
             failures = await ConversationStore(session).note_failure(
-                batch.conversation_id, flush_id=claim.flush_id
+                batch.conversation_id, flush_id=claim.flush_id, counted=not outage
             )
         if failures is None:
             # The claim is no longer this pass's (#268): taken over while it waited on GitHub,
@@ -329,14 +348,26 @@ class TranscriptFlusher:
                 error.message,
             )
             return
-        logger.warning(
-            "could not publish the transcript for conversation %s (%s of %s): %s",
-            batch.conversation_id,
-            failures,
-            MOST_ATTEMPTS,
-            error.message,
-        )
-        if failures < MOST_ATTEMPTS:
+        held_since = max(batch.oldest, self._up_since)
+        held_too_long = outage and self._now() - held_since >= self._held_through_outage
+        if outage:
+            logger.warning(
+                "could not publish the transcript for conversation %s (GitHub unavailable; "
+                "held since %s, given up after %s): %s",
+                batch.conversation_id,
+                held_since.isoformat(),
+                self._held_through_outage,
+                error.message,
+            )
+        else:
+            logger.warning(
+                "could not publish the transcript for conversation %s (%s of %s): %s",
+                batch.conversation_id,
+                failures,
+                MOST_ATTEMPTS,
+                error.message,
+            )
+        if failures < MOST_ATTEMPTS and not held_too_long:
             return
 
         # The people whose words were captured are the only ones who will see that they were
@@ -353,3 +384,17 @@ class TranscriptFlusher:
                 batch.discord_thread_id,
                 exc_info=True,
             )
+
+
+def _is_outage(error: ShannonError) -> bool:
+    """Whether a failure is GitHub's rather than the batch's: a 5xx, no answer, or a rate limit.
+
+    Everything else points at the batch or the repository and counts towards `MOST_ATTEMPTS`: a
+    refusal, a 404, a token GitHub will not take, and any other answer the transport has no name
+    for, such as a 410 from a repository whose issues were turned off.
+    """
+    if isinstance(error, GitHubRateLimitError):
+        return True
+    return isinstance(error, GitHubUnavailableError) and (
+        error.status is None or error.status >= 500
+    )

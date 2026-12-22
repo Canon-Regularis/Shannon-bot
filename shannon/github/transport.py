@@ -432,7 +432,7 @@ def _raise_for_status(response: httpx.Response, path: str) -> None:
     # already asked. Under the catch-all all of those read as "GitHub could not be reached".
     if status == 422:
         raise GitHubRefusedError(_refusal(response, path))
-    raise GitHubUnavailableError(f"GitHub returned {status} for {path}")
+    raise GitHubUnavailableError(f"GitHub returned {status} for {path}", status=status)
 
 
 def _refusal(response: httpx.Response, path: str) -> str:
@@ -467,12 +467,16 @@ def _redirect_target(response: httpx.Response, path: str) -> str:
     """
     location = response.headers.get("location")
     if not location:
-        raise GitHubUnavailableError(f"GitHub redirected {path} without saying where")
+        raise GitHubUnavailableError(
+            f"GitHub redirected {path} without saying where", status=response.status_code
+        )
 
     target = response.url.join(location)
     here = response.url
     if (target.scheme, target.host, target.port) != (here.scheme, here.host, here.port):
-        raise GitHubUnavailableError(f"GitHub redirected {path} to another host, {target.host}")
+        raise GitHubUnavailableError(
+            f"GitHub redirected {path} to another host, {target.host}", status=response.status_code
+        )
     return str(target)
 
 
