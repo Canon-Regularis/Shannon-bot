@@ -283,23 +283,30 @@ class ConversationStore:
             .values(flush_id=None, flush_started_at=None, flush_through_id=None, failed_flushes=0)
         )
 
-    async def note_failure(self, conversation_id: int, *, flush_id: str) -> int | None:
+    async def note_failure(
+        self, conversation_id: int, *, flush_id: str, counted: bool = True
+    ) -> int | None:
         """Count a flush that did not land, answering how many in a row that now is.
 
         The claim is left standing: releasing it would retry the same batch on the next tick, a
         write a second at GitHub during an outage. Held, the batch is retried once the claim
         reads as abandoned.
 
+        `counted=False` is for a failure that says nothing about the batch, GitHub being down or
+        rate limiting (#324): the count is answered as it stands rather than added to, so an
+        outage does not use up the attempts meant for a body GitHub will not take.
+
         None when the claim is no longer `flush_id` (#268): the batch belongs to whoever took it
         over, and a failure counted against their claim could give it up from under them.
         """
+        step = 1 if counted else 0
         failures: int | None = await self._session.scalar(
             update(LoggedConversation)
             .where(
                 LoggedConversation.id == conversation_id,
                 LoggedConversation.flush_id == flush_id,
             )
-            .values(failed_flushes=LoggedConversation.failed_flushes + 1)
+            .values(failed_flushes=LoggedConversation.failed_flushes + step)
             .returning(LoggedConversation.failed_flushes)
         )
         return failures

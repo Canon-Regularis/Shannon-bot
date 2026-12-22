@@ -1122,15 +1122,18 @@ def build_container(
         columns=board_columns,
     )
 
+    # One for the worker and the flusher both: a transcript GitHub cannot take while it is down is
+    # held for as long as a delivery is (#324), so raising SHANNON_WORKER_MAX_ATTEMPTS through an
+    # outage stretches the two together.
+    worker_settings = WorkerSettings.from_settings(settings)
+
     return Container(
         settings=settings,
         engine=engine,
         sessionmaker=sessionmaker,
         github=github,
         queue=queue,
-        worker=DeliveryWorker(
-            queue, event_router, WorkerSettings.from_settings(settings), verification
-        ),
+        worker=DeliveryWorker(queue, event_router, worker_settings, verification),
         poller=ProjectPoller(
             sessionmaker,
             boards,
@@ -1152,6 +1155,7 @@ def build_container(
             threads,
             quiet_gap=timedelta(seconds=settings.conversation_quiet_seconds),
             tick=timedelta(seconds=settings.conversation_flush_tick_seconds),
+            held_through_outage=worker_settings.total_backoff(),
         ),
         # Through the gateway the bot holds, which shuts an item's thread again after a reminder
         # goes off in one that had been shut.
