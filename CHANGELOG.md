@@ -9385,3 +9385,33 @@ feature end to end rather than assuming a predecessor the file never recorded.
 - **The runbook, README, INSTALLATION and `scripts/README.md` describe the new behaviour,** with
   an *Exit 3* section and a Discord API cause under *Exit 2* in scenario D, and scenario F's advice
   updated.
+
+## A GitHub outage keeps captured conversations
+
+- **A transcript GitHub cannot take while it is down is held, not dropped after 25 minutes**
+  (#324). The flusher counted every failed publish towards its 6 attempts, 5 minutes apart, so a
+  GitHub outage of 25 minutes deleted what was said in logged threads, where the delivery queue
+  rides out about 2 hours of the same outage and loses nothing.
+- **Only a failure that points at the batch counts now.** A 5xx, a timeout, no connection or a rate
+  limit says nothing about the body, so it is not counted. A refusal, a 404, a token GitHub will
+  not take or any other error still counts, and the batch is still dropped after 6 of them.
+- **`GitHubUnavailableError` says which status GitHub answered with,** or None where no answer
+  came back. It is also the transport's catch-all, so without it a 410 from a repository whose
+  issues were turned off, or a redirect the bot will not follow, would read as GitHub being down.
+- **A batch held through an outage is given up on once its oldest waiting message is as old as a
+  delivery's window,** `SHANNON_WORKER_MAX_ATTEMPTS` worth of backoff, about 2 hours by default,
+  and never under 30 minutes, so a low setting cannot drop an outage within minutes. Its messages
+  are deleted and the thread says so, as before. Both windows come from the one setting, so
+  raising it through a long outage gives deliveries and transcripts longer together.
+- **What waited out the bot being down gets the whole window again.** The window runs from the
+  oldest message or from when the process started, whichever is later. Measured from the message
+  alone, a batch left waiting through more than 2 hours of downtime would be dropped on the first
+  502 after the restart, where the old count gave it 6 tries. A delivery's attempts are counted,
+  not timed, so downtime does not use them up either.
+- **The runbook and the README say so.**
+- **For whoever deploys it.** Nothing. No setting and no migration.
+- **Tests.** The transcript tests hold a batch through a 5xx, no answer or a rate limit well past 6
+  passes, give it up at the first pass after the window from its oldest message, hold it at least 30
+  minutes under a zero window and a full window after a restart, and still count a refusal, a 410 or
+  a redirect, also between outage passes. The client tests pin the status each catch-all error
+  carries. The container test pins the flusher's window to the queue's, at two settings.
