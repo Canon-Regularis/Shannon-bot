@@ -27,6 +27,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 DEPLOY_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "deploy.sh"
+# scripts/deploy.sh as #322 left it (b13c4ed), before #323 told a Discord outage apart from a
+# failed build: what a box gets when it deploys a commit from before then.
+DEPLOY_SCRIPT_BEFORE_323 = Path(__file__).resolve().with_name("deploy_before_323.sh")
 
 # One stand-in for `docker`, covering the calls deploy.sh makes: manifest inspect, and compose
 # exec (psql), pull, run migrate, up, logs.
@@ -98,6 +101,12 @@ if verb == "up":
     if "caddy" in rest:
         sys.exit(0)
     commit = image_commit()
+    if (state / "discord_drops").exists():
+        (state / "discord_drops").rename(state / "discord_down")
+    (state / "database_away").unlink(missing_ok=True)
+    if (state / "discord_returns").exists():
+        (state / "discord_returns").unlink()
+        (state / "discord_down").unlink(missing_ok=True)
     if migrate(commit):
         (state / "running").write_text(commit)
         sys.exit(0)
@@ -117,19 +126,49 @@ from pathlib import Path
 state = Path(os.environ["STUB_STATE"])
 args = sys.argv[1:]
 url = args[-1]
+
+
+def listed(name, commit):
+    path = state / name
+    return path.exists() and commit in path.read_text().split()
+
+
+if "discord.com" in url:
+    if (state / "discord_api_down").exists():
+        print("000", end="")
+        sys.exit(6)
+    print("200", end="")
+    sys.exit(0)
 if "/health" not in url:
     print("400", end="")
     sys.exit(0)
 running = (state / "running").read_text().strip() if (state / "running").exists() else ""
+# A build that stops itself at login and restarts: up for one read, gone the next.
+if running and listed("crash_looping", running):
+    down = state / "down_next"
+    up = not down.exists()
+    if up:
+        down.touch()
+    else:
+        down.unlink()
+        running = ""
 if not running:
     print("000", end="")
     sys.exit(7)
-healthy = running in (state / "healthy").read_text().split()
-Path(args[args.index("-o") + 1]).write_text(json.dumps({"version": running, "healthy": healthy}))
+# A commit not marked healthy is a build at fault: its worker is down. Discord being down is
+# separate, and takes the gateway from every build alike.
+works = running in (state / "healthy").read_text().split()
+# A build that never connects though Discord is up is at fault in its own gateway code.
+bot = not (state / "discord_down").exists() and not listed("never_connects", running)
+# A database that does not answer the build that is up, until a deploy brings a build up.
+database = not (state / "database_away").exists()
+healthy = database and works and bot
+body = {"version": running, "healthy": healthy, "database": database, "worker": works, "bot": bot}
+Path(args[args.index("-o") + 1]).write_text(json.dumps(body))
 print("200" if healthy else "503", end="")
 """
 
-# Just enough of jq for `.version // "unknown"` and `.healthy // false`.
+# Just enough of jq for `.<key> // <default>`, which is every expression deploy.sh uses.
 _JQ = """
 import json, sys
 
@@ -147,6 +186,19 @@ else:
 _ID = """
 import sys
 print(0 if "-u" in sys.argv else "uid=0(root)")
+"""
+
+# `date +%s`, the only way deploy.sh reads the clock, from a counter that moves one second each
+# time it is read. Together with the `sleep` that returns at once, every wait the script makes is
+# a fixed number of steps.
+_CLOCK = """
+import os
+from pathlib import Path
+
+clock = Path(os.environ["STUB_STATE"]) / "clock"
+now = int(clock.read_text()) + 1 if clock.exists() else 1_000_000
+clock.write_text(str(now))
+print(now)
 """
 
 _NOTHING = """
@@ -210,10 +262,10 @@ class Box:
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             "STUB_STATE": str(self.state),
             "SHANNON_STACK_DIR": str(self.stack),
-            # Two seconds, not one: verify() works out its deadline and then reads the clock again,
-            # and with one second a tick in between would skip the only look at /health.
-            "SHANNON_VERIFY_TIMEOUT_SECONDS": "2",
-            "SHANNON_ROLLBACK_TIMEOUT_SECONDS": "2",
+            # Seconds on the stand-in clock, which moves one each time it is read: a wait is a
+            # fixed number of looks at /health, however slow the machine running this is.
+            "SHANNON_VERIFY_TIMEOUT_SECONDS": "12",
+            "SHANNON_ROLLBACK_TIMEOUT_SECONDS": "12",
             # The script copies itself to mktemp before it re-runs, and never removes the copy.
             "TMPDIR": str(self.state),
             "SHANNON_QUIET_WAIT_SECONDS": "1",
@@ -249,6 +301,44 @@ class Box:
         ]
         (self.stack / ".env").write_text("\n".join([*lines, f"SHANNON_IMAGE_TAG={tag}"]) + "\n")
 
+    def discord_down(self) -> None:
+        """Take Discord's gateway away: every build that is up reports `bot: false`."""
+        (self.state / "discord_down").touch()
+
+    def discord_api_down(self) -> None:
+        """Discord's API stops answering this box, so no new process can log in."""
+        (self.state / "discord_api_down").touch()
+
+    def database_away_from_the_running_build(self) -> None:
+        """The build that is up answers `database: false` until a deploy brings one up."""
+        (self.state / "database_away").touch()
+
+    def never_connects(self, commit: str) -> None:
+        """`commit` reaches its database and runs its worker, but never connects to Discord."""
+        (self.state / "never_connects").write_text(commit)
+
+    def crash_looping(self, commit: str) -> None:
+        """`commit` stops itself at login and restarts, answering only every other read."""
+        (self.state / "crash_looping").write_text(commit)
+
+    def discord_drops_during_deploy(self) -> None:
+        """Discord goes down as the new build comes up, after the deploy has started."""
+        (self.state / "discord_drops").touch()
+
+    def discord_comes_back_on_deploy(self) -> None:
+        """Discord's gateway, down so far, is back by the time the new build comes up."""
+        (self.state / "discord_returns").touch()
+
+    def an_older_script(self) -> str:
+        """A commit in the clone only: A, with the deploy.sh from before #323."""
+        tree = self.stack.parent / "older"
+        _git(self.stack, "worktree", "add", "--quiet", "--detach", str(tree), self.commits.old)
+        (tree / "scripts" / "deploy.sh").write_bytes(DEPLOY_SCRIPT_BEFORE_323.read_bytes())
+        _git(tree, "commit", "--quiet", "-am", "an older deploy.sh")
+        commit = _git(tree, "rev-parse", "HEAD")
+        _git(self.stack, "worktree", "remove", "--force", str(tree))
+        return commit
+
     def stop_app(self) -> None:
         """Stop app and nothing else: `/health` stops answering, db keeps running."""
         (self.state / "running").write_text("")
@@ -257,6 +347,12 @@ class Box:
         """Take `SHANNON_IMAGE_TAG` out of `.env`, as on a box deploy.sh has never run on."""
         lines = (self.stack / ".env").read_text().splitlines()
         kept = [line for line in lines if not line.startswith("SHANNON_IMAGE_TAG=")]
+        (self.stack / ".env").write_text("\n".join(kept) + "\n")
+
+    def without_a_bot(self) -> None:
+        """Take `SHANNON_DISCORD_TOKEN` out of `.env`: a deployment that never logs in."""
+        lines = (self.stack / ".env").read_text().splitlines()
+        kept = [line for line in lines if not line.startswith("SHANNON_DISCORD_TOKEN=")]
         (self.stack / ".env").write_text("\n".join(kept) + "\n")
 
     def tag(self) -> str:
@@ -336,6 +432,7 @@ def build_box(root: Path) -> Box:
     subprocess.run(["git", "clone", "--quiet", str(origin), str(stack)], check=True)
     (stack / ".env").write_text(
         "SHANNON_HOSTNAME=bot.invalid\nPOSTGRES_USER=shannon\nPOSTGRES_DB=shannon\n"
+        "SHANNON_DISCORD_TOKEN=not-a-real-token\n"
     )
 
     _stand_in(bin_dir, "docker", _DOCKER)
@@ -344,6 +441,7 @@ def build_box(root: Path) -> Box:
     _stand_in(bin_dir, "id", _ID)
     _stand_in(bin_dir, "flock", _NOTHING)
     _stand_in(bin_dir, "sleep", _NOTHING)
+    _stand_in(bin_dir, "date", _CLOCK)
 
     box = Box(stack=stack, state=state, bin=bin_dir, commits=Commits(old, migrating, plain))
     box.running(old, database="0001", healthy=[old])
