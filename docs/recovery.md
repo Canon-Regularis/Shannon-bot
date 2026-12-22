@@ -150,12 +150,17 @@ docker compose -f compose.prod.yaml logs --tail=200 app
 Exit 0 means deployed and healthy. Exit 1 means one of three things: it stopped early and its
 message says why; its migrate step failed, which puts the `.env` tag back but leaves the clone
 checked out at the target commit ([scenario D](#d-a-deploy-failed)); or the new build failed and it
-rolled back. Exit 2 means it failed and could not roll back. No exit code at all means the SSH
-session dropped or someone pressed Ctrl-C, and nothing was rolled back: run it inside `tmux`. It
-rolls back only when `/health` reported a commit before it started: run while the bot is down, as
-every rebuild and restore below does, a failed deploy exits 2 without trying. It needs `git fetch`
-from GitHub and `docker manifest inspect` against ghcr.io before it changes anything, so it cannot
-run while either is down ([scenario F](#f-github-or-discord-outage)).
+rolled back. Exit 2 means it failed and could not roll back. Exit 3 means the new build is running
+and waiting on Discord, and no build was connected when the deploy started: it was started with
+`--without-discord` while Discord was down, or nothing healthy was running
+([scenario D](#exit-3-deployed-and-waiting-on-discord)). No exit code at all
+means the SSH session dropped or someone pressed Ctrl-C, and nothing was rolled back: run it
+inside `tmux`. It rolls back only when `/health` reported a commit before it started: run while
+the bot is down, as every rebuild and restore below does, a failed deploy exits 2 without trying.
+It needs `git fetch` from GitHub and `docker manifest inspect` against ghcr.io before it changes
+anything, so it cannot run while either is down. It also stops while Discord's API does not
+answer the box, and while the running build is not connected to Discord unless given
+`--without-discord` ([scenario F](#f-github-or-discord-outage)).
 
 **Settings:** a change to `.env` reaches the bot only when its container is recreated:
 `docker compose -f compose.prod.yaml up -d`. `docker compose restart` keeps the old values.
@@ -334,8 +339,12 @@ because they are keyed by the server and nothing deletes them on removal.
 `deploy.sh` decides a deploy failed when `/health` does not report the new commit, healthy, within
 3 minutes. It then rolls back by itself **[auto]**, if `/health` reported a commit before it
 started and that commit has the migration the database is at. Otherwise it leaves the new build
-running and exits 2. Run it inside `tmux` or `screen` on the server: it has no way to finish or
-undo a run that a dropped SSH session or Ctrl-C stops halfway.
+running and exits 2. It refuses to start while Discord's API does not answer the box, and while
+the running build is not connected to Discord unless given `--without-discord`
+([scenario F](#f-github-or-discord-outage)). With that flag, a new build that then waits on Discord
+the same way is kept, and the script exits 3, as it does when nothing healthy was running at the
+start. Run it inside `tmux` or `screen` on the server: it
+has no way to finish or undo a run that a dropped SSH session or Ctrl-C stops halfway.
 
 **Before going back across commits,** read the [CHANGELOG](../CHANGELOG.md) entries between the
 two commits. Some changes are one-way. The known one: once Discord has seen a message in the newer
@@ -347,11 +356,18 @@ What to do depends on how it ended:
 | How it ended | Go to |
 | --- | --- |
 | Exit 1, `Nothing has been changed`, or another stop before *Migrating* | Nothing to undo. Fix what the message says. If it stopped after fetching (a failed pull, deliveries still leased), the clone may have moved: put the stack files back, below. |
+| Exit 1, `Discord's API does not answer from this box` | Discord's API, or the box's route to it, is down ([scenario F](#f-github-or-discord-outage)). Deploy once it answers. No flag gets past this, because no build could log in. If the message says `Nothing has been changed`, there is nothing to undo; if it says an older copy has already moved the clone, run the `git checkout` it gives. |
+| Exit 1, `... but is not connected to Discord`, `Nothing has been changed` | Nothing to undo: Discord is down ([scenario F](#f-github-or-discord-outage)). Deploy once it is back, or pass `--without-discord`. |
+| Exit 1, `... is not connected to Discord`, `The older copy of this script that started the run did not check this` | The copy of `deploy.sh` that started the run is from before #323 and asked nothing about Discord, so the target's copy asked after the checkout, and refused. Only the clone has moved. To deploy anyway, run the `./scripts/deploy.sh <commit> --without-discord` the message gives, now: the copy now in the clone takes the flag, and the older one does not. Otherwise run the `git checkout` the message gives before any other `docker compose` command, and deploy once Discord is back. |
+| Exit 1, `... is already running, and only waiting on Discord` | Nothing to undo. The commit asked for is the one running, and it connects by itself once Discord is back ([scenario F](#f-github-or-discord-outage)). A deploy of the same image would not restart it; `docker compose -f compose.prod.yaml up -d --force-recreate app` does. |
 | Exit 1, `... revision ..., which ... does not have` | [The database is ahead of the code](#the-database-is-ahead-of-the-code). Nothing has been changed, and the clone has not moved, unless the message says the clone has already moved: then run the `git checkout` it gives first. |
 | Exit 1, `alembic upgrade head failed`, and the output above it says `Can't locate revision identified by` | Nothing checked the revision first: the check could not read the database or the running build, or neither the copy of `deploy.sh` that started the run nor the target's has the check (both from before #322). The migrate step found out instead, after the checkout. Put the stack files back, below, then go to [the database is ahead of the code](#the-database-is-ahead-of-the-code). |
 | Exit 1, `alembic upgrade head failed`, any other error | [A migration failed during the deploy](#a-migration-failed-during-the-deploy). |
 | Exit 1, `Rolled back to ... answering healthy` | [Exit 1, rolled back and healthy](#exit-1-rolled-back-and-healthy). |
+| Exit 1, `Rolled back to ...`, `not connected to Discord, as it was not when this deploy started` | [Exit 1, rolled back and healthy](#exit-1-rolled-back-and-healthy), for the stack files. The new build failed and the old one is back, but the old one was not connected at the start either. If [Discord's status page](https://discordstatus.com) shows it down, the old build connects by itself once it is back ([scenario F](#f-github-or-discord-outage)). If Discord is up, the old build cannot connect either: fix forward, or deploy a known-good commit by name with `--without-discord`. |
+| Exit 1, `Rolled back to ...`, `not connected to Discord either` | [Exit 1, rolled back and healthy](#exit-1-rolled-back-and-healthy). The old build waits on Discord too, and connects by itself once Discord is back ([scenario F](#f-github-or-discord-outage)). If the message says Discord went down during this deploy, the new build may not be at fault: deploy it again once the old one answers healthy. |
 | Exit 2 | [Exit 2, could not roll back](#exit-2-could-not-roll-back). |
+| Exit 3 | [Exit 3, deployed and waiting on Discord](#exit-3-deployed-and-waiting-on-discord). |
 | No exit code: the session dropped, or someone pressed Ctrl-C | [The deploy was interrupted](#the-deploy-was-interrupted). |
 
 **What a deploy that got as far as *Migrating* leaves behind.** Read these before changing
@@ -388,7 +404,7 @@ The old build is running.
 
 #### Exit 2, could not roll back
 
-Five causes are known:
+Six causes are known:
 
 - **Nothing was running when the deploy started:** a rebuild, a restore, or a bot that was already
   down. The script prints `NOT ROLLING BACK`, leaves the new build as it is, and saves the logs.
@@ -404,9 +420,19 @@ Five causes are known:
   checked. The script prints `NOT ROLLING BACK: <old commit> is not in the clone` and leaves the
   new build running, with `.env` and the clone on it. This happens when the old build's commit is
   on no branch any more, for example a deployed branch that was since deleted.
-- **Discord was down during the deploy** ([scenario F](#f-github-or-discord-outage)). `healthy`
-  includes the Discord connection, so both the new build and the rollback fail the check, though
-  nothing is wrong with either.
+- **Discord's API went down during the deploy,** after the check at the start, or the box lost its
+  route to it. A build started then cannot log in: it stops and restarts in a loop, and so does the
+  old one the rollback starts. `docker compose -f compose.prod.yaml logs app` shows the login
+  failing. Change nothing: once the API answers, the build `.env` names logs in by itself
+  ([scenario F](#f-github-or-discord-outage)). Then deploy the commit that failed again, by name,
+  as below.
+- **Discord's gateway was down, and the target's `deploy.sh` is from before #323.** The script
+  warned `deploy.sh is from before Discord outages were told apart` before the checkout. That
+  target's copy counts Discord in its check, so it failed the new build, rolled back to the old
+  one, which waits on Discord the same way, and printed `ROLLBACK ALSO FAILED`. `/health` shows
+  only `bot` false, and the logs show no error. Change nothing: the build `.env` names connects by
+  itself once Discord is back ([scenario F](#f-github-or-discord-outage)). Then deploy the commit
+  that failed again, by name, as below.
 - **The new commit's `Caddyfile` is broken.** The deploy recreated Caddy from it, and the rollback
   keeps it, so the old build fails the public check too. Signs: `app` is running and its logs are
   clean, but `caddy` keeps restarting or `/health` does not answer from outside. Put the stack
@@ -418,17 +444,47 @@ Five causes are known:
    (none when nothing was running).
 2. **[manual]** After `NOT ROLLING BACK: the database is at revision ...` or
    `NOT ROLLING BACK: ... is not in the clone`, the build that failed keeps running. Either:
-   - **Forward:** fix it in a new commit and deploy that. If the cause was passing, such as
-     Discord, the running build turns healthy by itself and nothing more is needed.
+   - **Forward:** fix it in a new commit and deploy that. If the cause was outside the build and
+     has passed, the running build turns healthy by itself and nothing more is needed.
    - **Back:** follow [the database is ahead of the code](#the-database-is-ahead-of-the-code), with
      the old commit as the target. If the old commit is not in the clone, fetch it first
      (`git -C /opt/shannon fetch origin <old commit>`) and run `./scripts/deploy.sh <old commit>`:
-     it stops before changing anything if the database is past that commit.
-3. **[manual]** If Discord is down, wait for it to come back. The build `.env` names is the one
-   that runs, and `curl -s https://<host>/health` then shows it healthy. Nothing was wrong with the
-   new build, so once Discord is back, `./scripts/deploy.sh <the commit that failed>` deploys it
-   again. Name the commit: with no argument the script deploys whatever the head of main is by
-   then.
+     it stops before changing anything if the database is past that commit. If the running build
+     answers with only `bot` false, add `--without-discord`, or the script refuses. A commit from
+     before #323 has no exit 3 (the script warns `deploy.sh is from before Discord outages were
+     told apart`): if Discord is down, its deploy fails, rolls back to the build running now, and
+     exits 2. So while Discord is down, wait for it instead.
+3. **[manual]** After `ROLLBACK ALSO FAILED` with Discord down (the two Discord causes above), the
+   clone is on the commit that failed and `.env` on the old build. Until Discord is back, put the
+   stack files back, as above, before any other `docker compose` command. Once the old build
+   answers healthy, deploy the commit that failed again, by name:
+   `./scripts/deploy.sh <the commit that failed>`. With no argument the script deploys the head of
+   `main`, which may have moved since.
+
+#### Exit 3, deployed and waiting on Discord
+
+The new build is running, with `.env` and the clone on it. It has reached its database and run its
+worker steadily, but has no connection to Discord's gateway. No build was connected when the
+deploy started: either it was started with `--without-discord` while Discord was down, or nothing
+healthy was running, as in a rebuild. Nothing was rolled back, because nothing says the new build
+is at fault. A build that stops itself
+at login, as one with a bad token does, does not answer steadily, so it is rolled back instead,
+or, with nothing running before, left in place with exit 2.
+Missing privileged intents are not caught: Discord refuses them only once its gateway answers, so
+such a build is kept, and starts stopping and restarting when Discord is back. Step 3 covers it.
+
+1. **[manual]** Check [Discord's status page](https://discordstatus.com). If Discord is down,
+   change nothing: the build connects by itself once Discord is back, and `/health` then shows
+   `"healthy": true`. [Scenario F](#f-github-or-discord-outage) says what else to do meanwhile.
+2. **[manual]** If Discord is up, check the box can reach it:
+   `curl -sI https://discord.com/api/v10/gateway` should answer `HTTP/2 200`. If it cannot, the
+   network is the problem, not the build.
+3. **[manual]** If both are fine and the build still has no connection after a few minutes, or
+   keeps restarting (`docker compose -f compose.prod.yaml ps`), the build is at fault after all.
+   Go back with `./scripts/deploy.sh --rollback --without-discord`: without the flag the script
+   refuses while the running build is not connected. If no build answered when the deploy
+   started, as in a rebuild, there is none to go back to: fix it in a new commit, or deploy a
+   known-good commit by name, with `--without-discord`.
 
 #### The database is ahead of the code
 
@@ -566,7 +622,9 @@ old commit instead.
      look at the `/health` body: if only `bot` is `false`, check Discord's status page. While
      Discord is down, change nothing: once it is back, the new build turns healthy by itself, and
      the first case applies ([scenario F](#f-github-or-discord-outage)). Otherwise the new build
-     failed. Go back by name: `./scripts/deploy.sh <the old commit>`. If it stops with
+     failed. Go back by name: `./scripts/deploy.sh <the old commit>`, adding `--without-discord`
+     if only `bot` is `false`, since without it the script refuses while the running build is not
+     connected. If it stops with
      `the database is at revision ...`, go to
      [the database is ahead of the code](#the-database-is-ahead-of-the-code). With no old build,
      read `docker compose -f compose.prod.yaml logs app`, fix the cause, and deploy again.
@@ -610,8 +668,16 @@ deliveries, so an older row cannot be checked.
 retried with growing waits, for about **2 hours** in all, then marked failed. `/health` reports
 unhealthy (`bot: false`) for the whole outage, and the hourly check opens an issue.
 
-1. **[manual]** Do not deploy. The deploy's health check needs Discord, so it fails and rolls back
-   a healthy build ([scenario D](#d-a-deploy-failed)).
+1. **[manual]** Do not deploy. `deploy.sh` refuses anyway, and says `Nothing has been changed`:
+   while the running build is not connected, and while Discord's API does not answer the box. For a
+   fix that cannot wait, `--without-discord` gets past the first, never the second, since no build
+   could log in. The deploy then exits 3 and keeps the new build, which connects by itself once
+   Discord is back. A target commit from before #323 is the exception: the script warns, and its
+   own copy of `deploy.sh` rolls back and exits 2 ([scenario D](#exit-2-could-not-roll-back)). A
+   deploy of the commit already running is refused: it is only waiting. A deploy that Discord's
+   gateway drops in the middle of is rolled back, and its message says Discord went down
+   ([scenario D](#d-a-deploy-failed)). One that Discord's API drops in the middle of cannot start
+   either build, and exits 2 ([scenario D](#exit-2-could-not-roll-back)).
 2. **[manual]** If the outage will run past 2 hours, give deliveries longer before you lose them.
    Raise `SHANNON_WORKER_MAX_ATTEMPTS` (default 16; each extra attempt adds 15 minutes) in `.env`,
    then `docker compose -f compose.prod.yaml up -d`. Do this **only while Discord's API still
@@ -885,7 +951,10 @@ The surprises above in one place, so they are not learned during an incident.
   `tmux` or `screen`, and see [scenario D](#the-deploy-was-interrupted) if it happens.
 - **A failed deploy on a bot that was down does not roll back.** It exits 2 and leaves the new
   build in place.
-- **A deploy during a Discord outage rolls back a healthy build.** The health check needs Discord.
+- **A deploy that Discord drops in the middle of rolls back a healthy build.** The script cannot
+  tell a gateway outage that starts within its few minutes from a build that cannot connect, so it
+  rolls back, and says Discord went down when the old build waits on it too. If Discord's API goes
+  down, neither build can log in, and it exits 2.
 - **GitHub never resends a failed delivery,** and it keeps only 3 days of them for *Redeliver*.
 - **Captured conversations are dropped after about 25 minutes of GitHub refusing them.**
 - **Reminders that come due in a Discord outage longer than about 2 hours are dropped.**

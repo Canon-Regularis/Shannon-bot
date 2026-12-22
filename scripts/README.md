@@ -119,6 +119,7 @@ ssh root@<host> /opt/shannon/scripts/deploy.sh --rollback   # the previous build
 | --- | --- |
 | `--force` | Redeploys a commit that is already running and healthy. If deliveries are still leased after the two-minute wait (step 6), it carries on instead of refusing. |
 | `--no-wait` | Skips the wait in step 6 altogether. |
+| `--without-discord` | Deploys even though the running build is not connected to Discord's gateway (step 1). It does not get past Discord's API not answering. |
 
 A delivery is one GitHub webhook event, stored as a row in `webhook_events`. While the worker
 handles a delivery it holds a lease on it: the row is marked `PROCESSING` and no other worker
@@ -126,9 +127,17 @@ takes it until the lease runs out.
 
 The script does these steps in order:
 
-1. Reads `/health`. It records the commit that is running and whether it is healthy.
-2. Resolves the target commit. It stops if that commit is already running and healthy, unless
-   `--force`. It also stops, having changed nothing, if the database is at a revision the target
+1. Reads `/health`. It records the commit that is running and whether it is healthy. Then it asks
+   Discord's API for the gateway address (`https://discord.com/api/v10/gateway`, no token): if that
+   does not answer, it stops, having changed nothing, because a build started now could not log in,
+   nor could the old one a rollback starts. If the running build reaches its database and runs its
+   worker but is not connected to Discord, it stops too, unless `--without-discord`: while the
+   gateway is down, no build can pass the check in step 9. Where `.env` has no bot token, it asks
+   neither. The copy of the script it re-runs after the checkout (step 4) takes this answer and
+   does not ask again. When the copy that started the run is from before this check, the re-run
+   copy asks instead, and a refusal then says the clone has already moved.
+2. Resolves the target commit. It stops if that commit is already running and healthy, or
+   already running and only waiting on Discord, unless `--force`. It also stops, having changed nothing, if the database is at a revision the target
    has no migration file for: going back across a migration needs a schema downgrade first. When
    the clone is on a commit from before this check, such as on the first deploy after the box
    updates, the box's older copy of the script has already moved the clone by then, and the
@@ -155,11 +164,18 @@ The script does these steps in order:
    the version matches the target commit **and** `healthy` is true. It uses the public URL so
    that Caddy and the certificate are checked too. It then requests `/oauth/github/callback`. If
    that answers 404 (Caddy's catch-all), the deploy still counts as done, with a warning that every
-   one-time link is broken. It does not roll back.
+   one-time link is broken. It does not roll back. If the new build answers on the target commit
+   with only `bot` false for the last 30 seconds in a row, and no build was connected at the start
+   (it was started with `--without-discord`, or nothing healthy was running), it keeps the new
+   build and exits 3. If the running build was connected at the start, a new build that never
+   connects is taken to be at fault. With `--without-discord`, step 2 also warns of a target whose
+   own copy of this script is from before this: that copy runs this step, counts Discord, and
+   rolls back while Discord is down.
 10. On failure, it saves the app logs to `/var/log/shannon-failed-<commit>.log` and prints the
     last forty lines. If the previous build has the database's revision, it puts the previous
-    image back and checks that it is healthy. If not, it prints `NOT ROLLING BACK` and leaves the
-    new build running, because the old image could not start.
+    image back and checks that it is healthy. If the old build then waits only on Discord, it says
+    so. If the previous build lacks the revision, it prints `NOT ROLLING BACK` and leaves the new
+    build running, because the old image could not start.
 
 ## What it cannot do
 
