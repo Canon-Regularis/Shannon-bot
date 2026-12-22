@@ -29,7 +29,12 @@ from shannon.db.stores.conversations import ConversationStore, PendingBatch
 from shannon.db.stores.logged_messages import LoggedMessageStore
 from shannon.db.stores.user_links import UserLinkStore
 from shannon.discord_bot.capture import CapturedMessage
-from shannon.github.errors import GitHubRateLimitError
+from shannon.domain.errors import ShannonError
+from shannon.github.errors import (
+    GitHubRateLimitError,
+    GitHubRefusedError,
+    GitHubUnavailableError,
+)
 from shannon.services.sync.items import ItemSyncService
 from shannon.services.transcripts.flush import (
     FLUSH_RETRY_AFTER,
@@ -52,6 +57,12 @@ ALICE = 77
 BOB = 222222222222222222
 AT = datetime(2026, 9, 18, 14, 0, tzinfo=UTC)
 QUIET = timedelta(seconds=60)
+# How long a batch GitHub cannot take while it is down is held, from its oldest message. The
+# container hands the flusher the delivery queue's window; any window does here.
+HELD_THROUGH_OUTAGE = timedelta(hours=2)
+# GitHub answering and not taking this body: a failure that points at the batch, so it counts.
+REFUSED = GitHubRefusedError("Validation Failed: body is too long")
+DOWN = GitHubUnavailableError("GitHub returned 503 for /comments", status=503)
 FULL_NAME = f"{payloads.OWNER}/{payloads.REPO}".lower()
 
 
@@ -85,6 +96,7 @@ def flusher(
         threads,
         quiet_gap=QUIET,
         tick=timedelta(seconds=5),
+        held_through_outage=HELD_THROUGH_OUTAGE,
         now=lambda: clock[0],
     )
 
@@ -515,13 +527,13 @@ class TestWhenSomethingDies:
         db_session: AsyncSession,
         clock: list[datetime],
     ) -> None:
-        """Issue #268. A batch failed all but once during an outage, and then everything in it was
-        deleted in Discord. Clearing that claim is the batch being over, as publishing it or
+        """Issue #268. A batch failed all but once, and then everything in it was deleted in
+        Discord. Clearing that claim is the batch being over, as publishing it or
         giving up on it is, so its failures must not be counted against the next batch, which
         would otherwise be dropped after a single refusal."""
         await say(log, logging_thread, "one")
         row = await conversation(db_session)
-        row.flush_id = "failing through an outage"
+        row.flush_id = "failing on a refusal"
         row.flush_started_at = AT
         row.flush_through_id = 10_000
         row.failed_flushes = MOST_ATTEMPTS - 1
@@ -534,8 +546,8 @@ class TestWhenSomethingDies:
         db_session.expire_all()
         assert (await conversation(db_session)).failed_flushes == 0
 
-        await say(log, logging_thread, "said after the outage", minute=10)
-        github.write_error = GitHubRateLimitError("spent", retry_after=60)
+        await say(log, logging_thread, "said after the refusals", minute=10)
+        github.write_error = REFUSED
         clock[0] = AT + timedelta(minutes=10) + QUIET
         await flusher.flush_once()
 
@@ -622,7 +634,7 @@ class TestAPassWhoseClaimWasTakenOver:
         row.failed_flushes = MOST_ATTEMPTS - 1
         await db_session.commit()
         seized_while_publishing(flusher, db_sessionmaker, monkeypatch)
-        github.write_error = GitHubRateLimitError("spent", retry_after=60)
+        github.write_error = REFUSED
         clock[0] = AT + FLUSH_RETRY_AFTER
 
         await flusher.flush_once()
@@ -646,9 +658,9 @@ class TestWhenGitHubSaysNo:
         clock: list[datetime],
     ) -> None:
         """Releasing it would have the next tick, a few seconds later, try the same batch again,
-        which during an outage is a write a second at GitHub."""
+        which is a write a second at GitHub for a body it has just said no to."""
         await say(log, logging_thread, "one")
-        github.write_error = GitHubRateLimitError("spent", retry_after=60)
+        github.write_error = REFUSED
         clock[0] = AT + QUIET
 
         await flusher.flush_once()
@@ -669,7 +681,7 @@ class TestWhenGitHubSaysNo:
         clock: list[datetime],
     ) -> None:
         await say(log, logging_thread, "one")
-        github.write_error = GitHubRateLimitError("spent", retry_after=60)
+        github.write_error = REFUSED
         clock[0] = AT + QUIET
         await flusher.flush_once()
 
@@ -694,7 +706,7 @@ class TestWhenGitHubSaysNo:
         """The people whose words were captured are the ones who need to know they were not
         published, and the thread is the only place they will see it."""
         await say(log, logging_thread, "one")
-        github.write_error = GitHubRateLimitError("spent", retry_after=60)
+        github.write_error = REFUSED
         clock[0] = AT + QUIET
 
         for _ in range(MOST_ATTEMPTS):
@@ -719,7 +731,7 @@ class TestWhenGitHubSaysNo:
         """What is said while the retries go on waits behind the claim and is published later,
         so counting it as dropped tells people words were lost that were not."""
         await say(log, logging_thread, "one", "two")
-        github.write_error = GitHubRateLimitError("spent", retry_after=60)
+        github.write_error = REFUSED
         clock[0] = AT + QUIET
         await flusher.flush_once()
         await say(log, logging_thread, "three", "four", "five", minute=1, first_id=600)
@@ -738,6 +750,306 @@ class TestWhenGitHubSaysNo:
     ) -> None:
         """The next batch may well work. Giving up on one is not giving up on the thread."""
         assert log.is_logging(logging_thread) is True
+
+
+class TestWhenGitHubIsDown:
+    """Issue #324. GitHub down or rate limiting says nothing about the batch, so it is held for as
+    long as a delivery is and not dropped after `MOST_ATTEMPTS` - 25 minutes, where the queue rides
+    out about two hours of the same outage."""
+
+    async def fail_through(
+        self, flusher: TranscriptFlusher, clock: list[datetime], until_when: datetime
+    ) -> None:
+        """A pass at every retry until `until_when`, starting at the first one after the quiet
+        gap or carrying on from where the last call left the clock."""
+        clock[0] = max(clock[0], AT + QUIET)
+        while clock[0] <= until_when:
+            await flusher.flush_once()
+            clock[0] = clock[0] + FLUSH_RETRY_AFTER
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            DOWN,
+            GitHubUnavailableError("Could not reach GitHub: timed out"),
+            GitHubRateLimitError("spent", retry_after=60),
+        ],
+        ids=["a 5xx", "no answer", "rate limited"],
+    )
+    async def test_it_is_not_counted_and_the_batch_is_kept(
+        self,
+        error: ShannonError,
+        log: ConversationLog,
+        flusher: TranscriptFlusher,
+        logging_thread: int,
+        github: FakeGitHubClient,
+        threads: FakeThreadGateway,
+        db_session: AsyncSession,
+        clock: list[datetime],
+    ) -> None:
+        """Well past `MOST_ATTEMPTS` passes, and nothing is dropped or said in the thread."""
+        await say(log, logging_thread, "one")
+        github.write_error = error
+
+        await self.fail_through(flusher, clock, AT + 3 * MOST_ATTEMPTS * FLUSH_RETRY_AFTER)
+
+        said = [what for where, what in threads.posts if where == logging_thread]
+        assert not any("could not be published to GitHub" in what for what in said)
+        db_session.expire_all()
+        row = await conversation(db_session)
+        assert row.failed_flushes == 0, "an outage was counted against the batch"
+        assert row.flush_id is not None, "the claim was let go, so the retry would not wait"
+        assert await waiting(db_session) == 1
+
+    async def test_it_is_published_once_github_comes_back(
+        self,
+        log: ConversationLog,
+        flusher: TranscriptFlusher,
+        logging_thread: int,
+        github: FakeGitHubClient,
+        db_session: AsyncSession,
+        clock: list[datetime],
+    ) -> None:
+        await say(log, logging_thread, "one")
+        github.write_error = DOWN
+        await self.fail_through(flusher, clock, AT + HELD_THROUGH_OUTAGE - FLUSH_RETRY_AFTER)
+
+        github.write_error = None
+        await flusher.flush_once()
+
+        assert len(github.comments) == 1
+        db_session.expire_all()
+        assert await waiting(db_session) == 0
+
+    async def test_it_is_given_up_on_once_held_as_long_as_a_delivery(
+        self,
+        log: ConversationLog,
+        flusher: TranscriptFlusher,
+        logging_thread: int,
+        github: FakeGitHubClient,
+        threads: FakeThreadGateway,
+        db_session: AsyncSession,
+        clock: list[datetime],
+    ) -> None:
+        """Measured from the oldest message waiting, not from the first failure nor from when the
+        flusher started: that is how long what was said has been off GitHub, and the window is the
+        queue's own. What is said during the outage waits behind the claim, and is neither what
+        the window is measured from nor dropped with the batch."""
+        await say(log, logging_thread, "one", minute=5)
+        await say(log, logging_thread, "two", minute=14, first_id=501)
+        github.write_error = DOWN
+        # The flusher started at minute 0. Quiet from minute 15, so the first claim and failure
+        # are at minute 16, and the passes fall at 16, 21 ... 121, 126. The window runs out at 120
+        # from the start, at 125 from the oldest message, at 136 from the first failure, and at
+        # 137 from the newest message, said below.
+        await self.fail_through(flusher, clock, AT + timedelta(minutes=16))
+        db_session.expire_all()
+        assert (await conversation(db_session)).flush_id is not None, "not claimed at minute 16"
+        await say(log, logging_thread, "said during the outage", minute=17, first_id=600)
+
+        oldest = AT + timedelta(minutes=5)
+        await self.fail_through(flusher, clock, oldest + HELD_THROUGH_OUTAGE - timedelta(seconds=1))
+        db_session.expire_all()
+        assert await waiting(db_session) == 3, "given up on before the window was out"
+
+        assert clock[0] == oldest + HELD_THROUGH_OUTAGE + timedelta(minutes=1)
+        await flusher.flush_once()
+
+        said = [what for where, what in threads.posts if where == logging_thread][-1]
+        assert "The 2 messages waiting to go out have been dropped" in said
+        db_session.expire_all()
+        assert await waiting(db_session) == 1, "the batch was not dropped, or took the rest along"
+
+    async def test_a_refusal_after_an_outage_is_counted_as_the_first(
+        self,
+        log: ConversationLog,
+        flusher: TranscriptFlusher,
+        logging_thread: int,
+        github: FakeGitHubClient,
+        db_session: AsyncSession,
+        clock: list[datetime],
+    ) -> None:
+        """The outage did not use up any of the attempts meant for a body GitHub will not take."""
+        await say(log, logging_thread, "one")
+        github.write_error = DOWN
+        await self.fail_through(flusher, clock, AT + 2 * MOST_ATTEMPTS * FLUSH_RETRY_AFTER)
+
+        github.write_error = REFUSED
+        await flusher.flush_once()
+
+        db_session.expire_all()
+        assert (await conversation(db_session)).failed_flushes == 1
+        assert await waiting(db_session) == 1
+
+    async def test_an_outage_does_not_save_a_batch_github_refuses(
+        self,
+        log: ConversationLog,
+        flusher: TranscriptFlusher,
+        logging_thread: int,
+        github: FakeGitHubClient,
+        db_session: AsyncSession,
+        clock: list[datetime],
+    ) -> None:
+        """Refusals still add up across outage passes in between, so a body GitHub will never
+        take is dropped after `MOST_ATTEMPTS` of them and not held for the outage window."""
+        await say(log, logging_thread, "one")
+        clock[0] = AT + QUIET
+        for attempt in range(2 * MOST_ATTEMPTS - 1):
+            github.write_error = REFUSED if attempt % 2 == 0 else DOWN
+            await flusher.flush_once()
+            clock[0] = clock[0] + FLUSH_RETRY_AFTER
+
+        db_session.expire_all()
+        assert await waiting(db_session) == 0, "the refusals stopped counting"
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            ShannonError("something else went wrong"),
+            GitHubUnavailableError("GitHub returned 410 for /comments", status=410),
+            GitHubUnavailableError("GitHub redirected /comments to another host", status=301),
+        ],
+        ids=["not GitHub's", "a 410", "a redirect"],
+    )
+    async def test_any_other_failure_still_counts(
+        self,
+        error: ShannonError,
+        log: ConversationLog,
+        flusher: TranscriptFlusher,
+        logging_thread: int,
+        github: FakeGitHubClient,
+        db_session: AsyncSession,
+        clock: list[datetime],
+    ) -> None:
+        """Only GitHub's own unavailability is held. GitHub answering with a status the transport
+        has no name for is still GitHub turning this batch down, and what the flusher cannot tell
+        apart from a fault in the batch keeps the old count."""
+        await say(log, logging_thread, "one")
+        github.write_error = error
+        clock[0] = AT + QUIET
+
+        await flusher.flush_once()
+
+        db_session.expire_all()
+        assert (await conversation(db_session)).failed_flushes == 1
+
+    async def test_a_pass_whose_claim_was_taken_over_gives_nothing_up(
+        self,
+        log: ConversationLog,
+        flusher: TranscriptFlusher,
+        logging_thread: int,
+        github: FakeGitHubClient,
+        threads: FakeThreadGateway,
+        db_session: AsyncSession,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+        clock: list[datetime],
+    ) -> None:
+        """Issue #268, through an outage. Past the window, but the claim is the new holder's, and
+        giving up here would drop its batch out from under it."""
+        await say(log, logging_thread, "one")
+        row = await conversation(db_session)
+        row.flush_id = "an earlier pass"
+        row.flush_started_at = AT
+        row.flush_through_id = 10_000
+        await db_session.commit()
+        seized_while_publishing(flusher, db_sessionmaker, monkeypatch)
+        github.write_error = DOWN
+        clock[0] = AT + HELD_THROUGH_OUTAGE + FLUSH_RETRY_AFTER
+
+        await flusher.flush_once()
+
+        said = [what for where, what in threads.posts if where == logging_thread]
+        assert not any("could not be published to GitHub" in what for what in said)
+        db_session.expire_all()
+        assert (await conversation(db_session)).flush_id == "the new holder"
+        assert await waiting(db_session) == 1, "the new holder's batch was dropped"
+
+    async def test_what_waited_out_a_restart_gets_the_whole_window_again(
+        self,
+        log: ConversationLog,
+        logging_thread: int,
+        github: FakeGitHubClient,
+        threads: FakeThreadGateway,
+        db_session: AsyncSession,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        clock: list[datetime],
+    ) -> None:
+        """The bot was down for longer than the window with messages waiting, and GitHub is down
+        when it comes back. Measured from the oldest message alone, the batch would be dropped on
+        its first try. It is held from the restart instead."""
+        await say(log, logging_thread, "one")
+        up = AT + 3 * HELD_THROUGH_OUTAGE
+        clock[0] = up
+        flusher = TranscriptFlusher(
+            db_sessionmaker,
+            TranscriptPublisher(github),
+            threads,
+            quiet_gap=QUIET,
+            tick=timedelta(seconds=5),
+            held_through_outage=HELD_THROUGH_OUTAGE,
+            now=lambda: clock[0],
+        )
+        github.write_error = DOWN
+
+        await self.fail_through(flusher, clock, up + HELD_THROUGH_OUTAGE - timedelta(seconds=1))
+        db_session.expire_all()
+        assert await waiting(db_session) == 1, "dropped before the window from the restart was out"
+
+        await flusher.flush_once()
+        said = [what for where, what in threads.posts if where == logging_thread][-1]
+        assert "could not be published to GitHub" in said
+        db_session.expire_all()
+        assert await waiting(db_session) == 0
+
+    async def test_a_short_window_still_holds_an_outage_for_half_an_hour(
+        self,
+        log: ConversationLog,
+        logging_thread: int,
+        github: FakeGitHubClient,
+        threads: FakeThreadGateway,
+        db_session: AsyncSession,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        clock: list[datetime],
+    ) -> None:
+        """A low `SHANNON_WORKER_MAX_ATTEMPTS` makes the queue's window minutes long. An outage is
+        still held for as long as `MOST_ATTEMPTS` passes take, from the oldest message."""
+        flusher = TranscriptFlusher(
+            db_sessionmaker,
+            TranscriptPublisher(github),
+            threads,
+            quiet_gap=QUIET,
+            tick=timedelta(seconds=5),
+            held_through_outage=timedelta(0),
+            now=lambda: clock[0],
+        )
+        await say(log, logging_thread, "one")
+        github.write_error = DOWN
+
+        await self.fail_through(
+            flusher, clock, AT + QUIET + (MOST_ATTEMPTS - 1) * FLUSH_RETRY_AFTER
+        )
+        db_session.expire_all()
+        assert await waiting(db_session) == 1, "dropped before a refusal would have been"
+
+        await flusher.flush_once()
+        db_session.expire_all()
+        assert await waiting(db_session) == 0, "held past the floor"
+
+    async def test_the_store_answers_the_count_as_it_stands(
+        self, log: ConversationLog, logging_thread: int, db_session: AsyncSession
+    ) -> None:
+        """Left as it is, and still nothing for a claim that is not the caller's (#268)."""
+        await say(log, logging_thread, "one")
+        row = await conversation(db_session)
+        row.flush_id = "this pass"
+        row.failed_flushes = 2
+        await db_session.commit()
+        store = ConversationStore(db_session)
+
+        assert await store.note_failure(row.id, flush_id="this pass", counted=False) == 2
+        assert await store.note_failure(row.id, flush_id="another pass", counted=False) is None
+        assert await store.note_failure(row.id, flush_id="this pass") == 3
 
 
 class TestWhenTheItemHasMovedOrGone:
@@ -1056,7 +1368,7 @@ async def test_a_thread_that_will_not_take_the_give_up_notice(
     """The batch has already been dropped by then, so a thread that refuses the line is not a
     reason to keep retrying a batch that has been given up on."""
     await say(log, logging_thread, "one")
-    github.write_error = GitHubRateLimitError("spent", retry_after=60)
+    github.write_error = REFUSED
     clock[0] = AT + QUIET
     threads.post_error = RuntimeError("Discord said no")
 
