@@ -9349,3 +9349,39 @@ feature end to end rather than assuming a predecessor the file never recorded.
   stranded bot. They are skipped on Windows.
 - **The runbook, README and `scripts/README.md` describe the new behaviour.** Going back across a
   migration is one procedure, under *The database is ahead of the code*.
+
+## A Discord outage is not the build's fault
+
+- **`deploy.sh` asks about Discord before it changes anything** (#323). `/health` counts the
+  gateway, so while Discord was down a new build failed the deploy's check, the rollback failed it
+  too, and the script reported `ROLLBACK ALSO FAILED` over two builds with nothing wrong with
+  either. It now stops with `Nothing has been changed` while the running build is not connected to
+  Discord, unless given `--without-discord`.
+- **It also stops while Discord's API does not answer the box,** and no flag gets past that.
+  discord.py retries the gateway for ever, but not its login, so a process started then stops and
+  restarts in a loop, and so would the old one a rollback starts. It asks
+  `https://discord.com/api/v10/gateway`, which needs no token, and only where `.env` has one.
+- **With `--without-discord`, a new build that waits on Discord as the old one did is kept,** and
+  the script exits 3, a new code. So is one deployed while nothing healthy was running, as in a
+  rebuild: no build was seen connected, so nothing says it is at fault. With the flag, it warns of
+  a target whose own `deploy.sh` is from before this change, since that copy checks the new build
+  and counts Discord. It does not refuse one: going back to an older commit is also the way out of
+  a build that never connects. It counts as waiting only after answering that way for 30
+  seconds in a row: a build that stops itself at login, as one with a bad token does, answers the
+  same way for a moment on every restart. Missing privileged intents show only once the gateway
+  answers, so such a build is kept, and fails when Discord is back.
+- **If Discord was fine at the start, a new build that never connects is rolled back,** as the
+  build's fault. When the old build then waits on Discord too, the message says Discord went down
+  during the deploy and the new build may not be at fault, instead of `ROLLBACK ALSO FAILED`.
+- **Only the copy that starts a run asks,** and it hands its answer to the copy it re-runs after
+  the checkout, in the environment. Asking again there could catch the running build between two
+  gateway sessions and change the answer halfway through. A re-run copy given no answer was started
+  by a copy from before this change, which asked nothing, so it asks itself, and a refusal then says
+  the clone has already moved and gives the `git checkout` that puts it back.
+- **It does not redeploy the commit already running while that build only waits on Discord,**
+  unless given `--force`. Doing so changed nothing, and wrote that commit over the tag `--rollback`
+  goes back to. With `--force` it no longer writes over that tag either.
+- **`--help` lists the options and the exit codes.**
+- **The runbook, README, INSTALLATION and `scripts/README.md` describe the new behaviour,** with
+  an *Exit 3* section and a Discord API cause under *Exit 2* in scenario D, and scenario F's advice
+  updated.
