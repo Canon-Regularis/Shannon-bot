@@ -269,6 +269,20 @@ _NOTHING = """
 exit 0
 """
 
+# util-linux flock in the one form the scripts use, `flock -n FD`, for every machine, as macOS has
+# none: the lock, or exit 1 at once. It is taken on the open file the caller passed down, so the
+# caller still holds it once this exits. A real lock, not a yes, because deploy.sh asks it whether
+# two opens are of one file.
+_FLOCK = """
+import fcntl, sys
+if len(sys.argv) != 3 or sys.argv[1] != "-n" or not sys.argv[2].isdigit():
+    sys.exit(f"flock stand-in: only 'flock -n FD', not {sys.argv[1:]}")
+try:
+    fcntl.flock(int(sys.argv[2]), fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(1)
+"""
+
 # util-linux's setsid, for a machine without one (macOS): a new session, with a fork only when the
 # caller leads its process group, which a command a script runs in the background never does.
 _SETSID = """
@@ -671,7 +685,7 @@ def build_box(root: Path) -> Box:
     _stand_in(bin_dir, "curl", _CURL)
     _stand_in(bin_dir, "jq", _JQ, shell=True)
     _stand_in(bin_dir, "id", _ID, shell=True)
-    _stand_in(bin_dir, "flock", _NOTHING, shell=True)
+    _stand_in(bin_dir, "flock", _FLOCK)
     _stand_in(bin_dir, "sleep", _NOTHING, shell=True)
     real_date = shutil.which("date")
     assert real_date is not None
