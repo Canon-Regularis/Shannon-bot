@@ -301,10 +301,14 @@ ssh root@<host> /opt/shannon/scripts/deploy.sh --rollback   # the previous build
 ```
 
 It refuses a commit CI never built an image for, and puts the previous image back if the new one
-never reports healthy, unless the new one applied a migration the previous build does not have.
-Then it leaves the new one running, because the previous image could not start. It does not start
-while Discord's API does not answer the box, nor while the running build is not connected to
-Discord unless given `--without-discord`, and then keeps a new build that waits only on Discord.
+never reports healthy, unless the new one applied a migration the previous build does not have. Then
+it leaves the new one running, because the previous image could not start. It does not start while
+Discord's API does not answer the box, nor while the running build is not connected to Discord
+unless given `--without-discord`, and then keeps a new build that waits only on Discord. It runs
+detached, so a dropped ssh session does not stop it (unless the clone is on a commit from before
+#325: such a copy runs on the terminal until its checkout, and for the whole run if the target is
+from before #325 too); a deploy stopped some
+other way is finished or undone with `/opt/shannon/.deploy-run/deploy.sh --resume` or `--abort`.
 [scripts/README.md](scripts/README.md) has the whole procedure.
 
 To add the bot to another Discord server, invite it there (step 6), install the App on that

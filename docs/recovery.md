@@ -147,20 +147,29 @@ docker compose -f compose.prod.yaml logs --tail=200 app
 ./scripts/deploy.sh --rollback    # the build that ran before the last deploy
 ```
 
-Exit 0 means deployed and healthy. Exit 1 means one of three things: it stopped early and its
-message says why; its migrate step failed, which puts the `.env` tag back but leaves the clone
-checked out at the target commit ([scenario D](#d-a-deploy-failed)); or the new build failed and it
-rolled back. Exit 2 means it failed and could not roll back. Exit 3 means the new build is running
+The codes below are those of `deploy.sh` from #325 on. A copy from before #325 in the clone runs on
+the terminal until its checkout, and stops with the session there; if the target is from before #325
+too, it carries out the whole run that way and knows neither `--resume` nor `--abort`. Exit 0 means
+deployed and healthy. Exit 1 means one of four things: it stopped early and its message says why;
+its migrate step failed, which puts `.env`, `.deploy-previous-tag` and the clone back
+([scenario D](#d-a-deploy-failed)); the new build failed and it rolled back; or `--abort` undid a
+stopped deploy. Exit 2 means it failed and could not roll back, or it was stopped before it
+finished, or `--abort` could not go back
+([the deploy was interrupted](#the-deploy-was-interrupted)). Exit 3 means the new build is running
 and waiting on Discord, and no build was connected when the deploy started: it was started with
 `--without-discord` while Discord was down, or nothing healthy was running
-([scenario D](#exit-3-deployed-and-waiting-on-discord)). No exit code at all
-means the SSH session dropped or someone pressed Ctrl-C, and nothing was rolled back: run it
-inside `tmux`. It rolls back only when `/health` reported a commit before it started: run while
-the bot is down, as every rebuild and restore below does, a failed deploy exits 2 without trying.
-It needs `git fetch` from GitHub and `docker manifest inspect` against ghcr.io before it changes
-anything, so it cannot run while either is down. It also stops while Discord's API does not
-answer the box, and while the running build is not connected to Discord unless given
-`--without-discord` ([scenario F](#f-github-or-discord-outage)).
+([scenario D](#exit-3-deployed-and-waiting-on-discord)). It runs detached, logging to
+`/var/log/shannon-deploy-<time>-<pid>.log`, so a dropped SSH session or Ctrl-C stops only the
+watching. Ctrl-C on a terminal exits 130 with `The deploy carries on`; a dropped session, or Ctrl-C
+through plain `ssh <host> <command>`, shows only ssh's own exit 255 and its disconnect message. A
+deploy stopped halfway some other way is finished or undone by one command
+([the deploy was interrupted](#the-deploy-was-interrupted)). It rolls back only when `/health`
+reported a commit before it started: run while the bot is down, as every rebuild and restore below
+does, a failed deploy exits 2 without trying. It needs `git fetch` from GitHub and
+`docker manifest inspect` against ghcr.io before it changes anything, so it cannot run while either
+is down. It also stops while Discord's API does not answer the box, and while the running build is
+not connected to Discord unless given `--without-discord`
+([scenario F](#f-github-or-discord-outage)).
 
 **Settings:** a change to `.env` reaches the bot only when its container is recreated:
 `docker compose -f compose.prod.yaml up -d`. `docker compose restart` keeps the old values.
@@ -336,15 +345,19 @@ because they are keyed by the server and nothing deletes them on removal.
 
 ### D. A deploy failed
 
-`deploy.sh` decides a deploy failed when `/health` does not report the new commit, healthy, within
-3 minutes. It then rolls back by itself **[auto]**, if `/health` reported a commit before it
-started and that commit has the migration the database is at. Otherwise it leaves the new build
-running and exits 2. It refuses to start while Discord's API does not answer the box, and while
-the running build is not connected to Discord unless given `--without-discord`
+`deploy.sh` decides a deploy failed when `/health` does not report the new commit, healthy, within 3
+minutes. It then rolls back by itself **[auto]**, if `/health` reported a commit before it started
+and that commit has the migration the database is at. Otherwise it leaves the new build running and
+exits 2. It refuses to start while Discord's API does not answer the box, and while the running
+build is not connected to Discord unless given `--without-discord`
 ([scenario F](#f-github-or-discord-outage)). With that flag, a new build that then waits on Discord
 the same way is kept, and the script exits 3, as it does when nothing healthy was running at the
-start. Run it inside `tmux` or `screen` on the server: it
-has no way to finish or undo a run that a dropped SSH session or Ctrl-C stops halfway.
+start. A dropped SSH session or Ctrl-C does not stop it (unless the clone is on a commit from before
+#325: such a copy runs on the terminal until its checkout, and for the whole run if the target is
+from before #325 too; see *Started by an older copy* in
+[the deploy was interrupted](#the-deploy-was-interrupted)), and a run stopped
+some other way is finished or undone by one command
+([the deploy was interrupted](#the-deploy-was-interrupted)).
 
 **Before going back across commits,** read the [CHANGELOG](../CHANGELOG.md) entries between the
 two commits. Some changes are one-way. The known one: once Discord has seen a message in the newer
@@ -355,29 +368,38 @@ What to do depends on how it ended:
 
 | How it ended | Go to |
 | --- | --- |
-| Exit 1, `Nothing has been changed`, or another stop before *Migrating* | Nothing to undo. Fix what the message says. If it stopped after fetching (a failed pull, deliveries still leased), the clone may have moved: put the stack files back, below. |
+| Exit 1, `.deploy.lock: Is a directory`, or `unknown option: --resume` or `--abort` | A copy of `deploy.sh` from before #325, the clone's, refused: a deploy is running, or a stopped one waits. Use `/opt/shannon/.deploy-run/deploy.sh` ([the deploy was interrupted](#the-deploy-was-interrupted)). |
+| Exit 1, `The older copy of this script that started the run has already moved the clone` | Only the clone has moved: run the `git checkout` it gives, fix what the message says, then deploy again. |
+| Exit 1, `Nothing has been changed`, or another stop before *Migrating* | Nothing to undo. Fix what the message says. A stop after the checkout (a failed pull, deliveries still leased) has checked the clone back out where it was, unless a copy from before #325 carried out the whole run, as when the clone and the target are both older commits: then put the stack files back (*To put the stack files back*, in [scenario D](#d-a-deploy-failed)). |
 | Exit 1, `Discord's API does not answer from this box` | Discord's API, or the box's route to it, is down ([scenario F](#f-github-or-discord-outage)). Deploy once it answers. No flag gets past this, because no build could log in. If the message says `Nothing has been changed`, there is nothing to undo; if it says an older copy has already moved the clone, run the `git checkout` it gives. |
 | Exit 1, `... but is not connected to Discord`, `Nothing has been changed` | Nothing to undo: Discord is down ([scenario F](#f-github-or-discord-outage)). Deploy once it is back, or pass `--without-discord`. |
-| Exit 1, `... is not connected to Discord`, `The older copy of this script that started the run did not check this` | The copy of `deploy.sh` that started the run is from before #323 and asked nothing about Discord, so the target's copy asked after the checkout, and refused. Only the clone has moved. To deploy anyway, run the `./scripts/deploy.sh <commit> --without-discord` the message gives, now: the copy now in the clone takes the flag, and the older one does not. Otherwise run the `git checkout` the message gives before any other `docker compose` command, and deploy once Discord is back. |
+| Exit 1, `... is not connected to Discord`, `The older copy of this script that started the run did not check this` | The copy of `deploy.sh` that started the run is from before #323 and asked nothing about Discord, so the target's copy asked after the checkout, and refused. Only the clone has moved. To deploy anyway, run the `./scripts/deploy.sh <commit> --without-discord` the message gives, now: the copy now in the clone takes the flag, and the older one does not. That deploy starts from the clone as it is now, so if it then stops before *Migrating* or its migrate step fails, the clone stays at the new commit: run the `git checkout` the first message gave. Otherwise run the `git checkout` the message gives before any other `docker compose` command, and deploy once Discord is back. |
 | Exit 1, `... is already running, and only waiting on Discord` | Nothing to undo. The commit asked for is the one running, and it connects by itself once Discord is back ([scenario F](#f-github-or-discord-outage)). A deploy of the same image would not restart it; `docker compose -f compose.prod.yaml up -d --force-recreate app` does. |
 | Exit 1, `... revision ..., which ... does not have` | [The database is ahead of the code](#the-database-is-ahead-of-the-code). Nothing has been changed, and the clone has not moved, unless the message says the clone has already moved: then run the `git checkout` it gives first. |
-| Exit 1, `alembic upgrade head failed`, and the output above it says `Can't locate revision identified by` | Nothing checked the revision first: the check could not read the database or the running build, or neither the copy of `deploy.sh` that started the run nor the target's has the check (both from before #322). The migrate step found out instead, after the checkout. Put the stack files back, below, then go to [the database is ahead of the code](#the-database-is-ahead-of-the-code). |
+| Exit 1, `alembic upgrade head failed`, and the output above it says `Can't locate revision identified by` | Nothing checked the revision first: the check could not read the database or the running build, or neither the copy of `deploy.sh` that started the run nor the target's has the check (both from before #322). The migrate step found out instead, after the checkout, and the script has put `.env`, the clone and `.deploy-previous-tag` back. A copy from before #325 that carried out the whole run, as when the clone and the target are both older commits, put back only `.env`: put the stack files back first (below), and `.deploy-previous-tag` now names the build still running. Go to [the database is ahead of the code](#the-database-is-ahead-of-the-code). |
 | Exit 1, `alembic upgrade head failed`, any other error | [A migration failed during the deploy](#a-migration-failed-during-the-deploy). |
 | Exit 1, `Rolled back to ... answering healthy` | [Exit 1, rolled back and healthy](#exit-1-rolled-back-and-healthy). |
 | Exit 1, `Rolled back to ...`, `not connected to Discord, as it was not when this deploy started` | [Exit 1, rolled back and healthy](#exit-1-rolled-back-and-healthy), for the stack files. The new build failed and the old one is back, but the old one was not connected at the start either. If [Discord's status page](https://discordstatus.com) shows it down, the old build connects by itself once it is back ([scenario F](#f-github-or-discord-outage)). If Discord is up, the old build cannot connect either: fix forward, or deploy a known-good commit by name with `--without-discord`. |
 | Exit 1, `Rolled back to ...`, `not connected to Discord either` | [Exit 1, rolled back and healthy](#exit-1-rolled-back-and-healthy). The old build waits on Discord too, and connects by itself once Discord is back ([scenario F](#f-github-or-discord-outage)). If the message says Discord went down during this deploy, the new build may not be at fault: deploy it again once the old one answers healthy. |
+| Exit 1, `a deploy was stopped before it finished`; exit 2, `stopped before it finished`, `NOT GOING BACK` or `GOING BACK FAILED`; exit 130, `The deploy carries on`; or ssh's own exit 255, with no message after the deploy's last line | [The deploy was interrupted](#the-deploy-was-interrupted). |
+| Exit 2, `was stopped, and left no record` | Nothing to undo: it was stopped before it began changing anything, or just after it finished. If `/health` does not report the commit, run it again. |
+| Exit 2, `was stopped before it kept a record, or just after it finished. The older copy of this script that started it had already checked the clone out` | If `/health` reports the commit the message names, it had finished: nothing to do. Otherwise only the clone has moved. Run the `git checkout` it gives before anything else, then deploy again: a deploy counts the clone as it finds it as where it started. |
+| Exit 2, `deliveries are still leased`, `Nothing has been replaced` | A resume found the queue busy again before the swap. The old build still runs. Run the `--resume` it gives again in a few minutes, or the `--abort`. |
+| Exit 2, `alembic upgrade head failed part way` | [A migration failed during the deploy](#a-migration-failed-during-the-deploy). |
 | Exit 2 | [Exit 2, could not roll back](#exit-2-could-not-roll-back). |
 | Exit 3 | [Exit 3, deployed and waiting on Discord](#exit-3-deployed-and-waiting-on-discord). |
-| No exit code: the session dropped, or someone pressed Ctrl-C | [The deploy was interrupted](#the-deploy-was-interrupted). |
 
 **What a deploy that got as far as *Migrating* leaves behind.** Read these before changing
 anything, and use them in the steps below.
 
-- **The clone stays checked out at the commit it tried to deploy.** So
-  `git -C /opt/shannon rev-parse HEAD` is that commit, and the `compose.prod.yaml` and `Caddyfile`
-  in `/opt/shannon` are its files. If the new build failed its health check, its logs are in
-  `/var/log/shannon-failed-<that commit>.log`. A failed migrate step writes no log: read the
-  script's output.
+- **The clone stays checked out at the commit it tried to deploy,** unless its migrate step
+  failed, which checks it back out where it was (not when a copy from before #325 carried out the
+  whole run). So `git -C /opt/shannon rev-parse HEAD` is that
+  commit, and the `compose.prod.yaml` and `Caddyfile` in `/opt/shannon` are its files. If the new
+  build failed its health check, its logs are in `/var/log/shannon-failed-<that commit>.log`.
+  Everything the script said is in `/var/log/shannon-deploy-latest.log`, unless a copy from
+  before #325 carried out the whole run: that one writes no log, and the newest is an earlier
+  run's. Check its time and its `target` line before using it.
 - **`.env` names the build that should run now.** `sed -n 's/^SHANNON_IMAGE_TAG=sha-//p' .env`
   prints its commit: the old build after a rollback, or the running build after a failed migrate
   step. After `NOT ROLLING BACK` it is the commit that failed: there was no old build, the old
@@ -385,7 +407,7 @@ anything, and use them in the steps below.
   `deploy.sh` run on a box. Take the running commit from the `version` field of
   `curl -s https://<host>/health` instead.
 - **`.deploy-previous-tag` names the build that was running when the deploy started,** so
-  `--rollback` cannot go back any further.
+  `--rollback` cannot go back any further. After a failed migrate step it is as it was before.
 - **To put the stack files back** once you are done:
   `git -C /opt/shannon checkout --detach <the commit .env names>`, then
   `docker compose -f compose.prod.yaml up -d --force-recreate caddy`, because the deploy may
@@ -426,13 +448,16 @@ Six causes are known:
   failing. Change nothing: once the API answers, the build `.env` names logs in by itself
   ([scenario F](#f-github-or-discord-outage)). Then deploy the commit that failed again, by name,
   as below.
-- **Discord's gateway was down, and the target's `deploy.sh` is from before #323.** The script
-  warned `deploy.sh is from before Discord outages were told apart` before the checkout. That
-  target's copy counts Discord in its check, so it failed the new build, rolled back to the old
-  one, which waits on Discord the same way, and printed `ROLLBACK ALSO FAILED`. `/health` shows
-  only `bot` false, and the logs show no error. Change nothing: the build `.env` names connects by
-  itself once Discord is back ([scenario F](#f-github-or-discord-outage)). Then deploy the commit
-  that failed again, by name, as below.
+- **Discord's gateway was down, and the deploy was carried out by a `deploy.sh` from before
+  #323:** the target is from before #323, and the clone was on a commit from before #325, whose
+  copy hands the run to the target's (it warns
+  `deploy.sh is from before Discord outages were told apart`). A copy from #325 on carries such a
+  target out itself. The target's copy counts Discord in its check, so it failed the new build,
+  rolled back to the old one, which waits on Discord the same way, and printed
+  `ROLLBACK ALSO FAILED`. `/health` shows only `bot` false, and the logs show no error. Change
+  nothing: the build `.env` names connects by itself once Discord is back
+  ([scenario F](#f-github-or-discord-outage)). Then deploy the commit that failed again, by name, as
+  below.
 - **The new commit's `Caddyfile` is broken.** The deploy recreated Caddy from it, and the rollback
   keeps it, so the old build fails the public check too. Signs: `app` is running and its logs are
   clean, but `caddy` keeps restarting or `/health` does not answer from outside. Put the stack
@@ -450,10 +475,10 @@ Six causes are known:
      the old commit as the target. If the old commit is not in the clone, fetch it first
      (`git -C /opt/shannon fetch origin <old commit>`) and run `./scripts/deploy.sh <old commit>`:
      it stops before changing anything if the database is past that commit. If the running build
-     answers with only `bot` false, add `--without-discord`, or the script refuses. A commit from
-     before #323 has no exit 3 (the script warns `deploy.sh is from before Discord outages were
-     told apart`): if Discord is down, its deploy fails, rolls back to the build running now, and
-     exits 2. So while Discord is down, wait for it instead.
+     answers with only `bot` false, add `--without-discord`, or the script refuses. If the clone
+     is on a commit from before #325 and the old commit is from before #323, that deploy has no
+     exit 3 (it warns `deploy.sh is from before Discord outages were told apart`): while Discord
+     is down it fails, rolls back to the build running now and exits 2, so wait for Discord.
 3. **[manual]** After `ROLLBACK ALSO FAILED` with Discord down (the two Discord causes above), the
    clone is on the commit that failed and `.env` on the old build. Until Discord is back, put the
    stack files back, as above, before any other `docker compose` command. Once the old build
@@ -495,10 +520,11 @@ Going back across a migration hits this: `./scripts/deploy.sh --rollback`,
 was reverted. `deploy.sh` checks before it changes anything, and stops with
 `the database is at revision <revision>, which <commit> does not have` and
 `Nothing has been changed`. The clone, `.env` and `.deploy-previous-tag` stay as they were, and the
-running build keeps running. The check runs in the copy of `deploy.sh` the clone is on, before the
-checkout, and again in the target's copy after it. So a run started while the clone is on a commit
-from before #322, such as the first deploy after the box updates, is checked only after the
-checkout, and only if the target has the check. The message then says the clone has already
+running build keeps running. The check runs in the copy of `deploy.sh` that starts the run,
+before the checkout. A copy from before #322 has none, and hands the run to the target's copy after
+the checkout. So a run started while the clone is on a commit from before #322, such as the first
+deploy after the box updates, is checked only after the checkout, and only if the target has the
+check. The message then says the clone has already
 moved, and gives the `git checkout` that puts it back. If neither copy has the check, nothing
 stops the run before the migrate step (the routing table above). With the database stopped it
 checks against the running build's newest revision instead. Only when neither can be read does the check carry on, and then the
@@ -509,8 +535,8 @@ To stay on the running build, do nothing more, and fix forward. To go back anywa
 
 1. **[manual]** Note both commits. When the run was itself going back (`--rollback`, an older
    commit, a stop at the revision check), the target is in the `target` line near the top of the
-   script's output. After a failed migrate step, `.deploy-previous-tag` no longer names it: the
-   script has already rewritten that file to the build that was running. After
+   script's output, or of `/var/log/shannon-deploy-latest.log` (if its time and `target` are this
+   run's: a copy from before #325 writes none). After
    `NOT ROLLING BACK`, the target is the old commit that message names, which is also the
    `running` line; the `target` line is the build that failed. The running one is the
    one `.env` names, or the `version` from `/health` if `.env` names no commit.
@@ -537,9 +563,15 @@ To stay on the running build, do nothing more, and fix forward. To go back anywa
 
 #### A migration failed during the deploy
 
-`deploy.sh` stops before replacing anything and puts the old tag back in `.env`. The old container
-keeps running. Put the stack files back, as above, before any other `docker compose` command. Then
-read the error above the message:
+`deploy.sh` stops before replacing anything and puts `.env`, `.deploy-previous-tag` and the clone
+back as they were. The old container keeps running. A copy from before #325 that carried out the
+whole run put back only `.env`: put the stack files back (*To put the stack files back*, above), and
+`.deploy-previous-tag` names the build still running. If it exits 2 with
+`alembic upgrade head failed part way`, the migration got as far as a revision the old build does
+not have: the old build serves on, but would stop with `Can't locate revision` if it restarted. Fix
+forward soon, or go back as in
+[the database is ahead of the code](#the-database-is-ahead-of-the-code). Then read the error above
+the message:
 
 - **A login or connection error** (`password authentication failed`, `Connect call failed`, or
   compose's `dependency failed to start` with no alembic output): the migration is not at fault.
@@ -549,92 +581,119 @@ read the error above the message:
 
 #### The deploy was interrupted
 
-The script stopped where it was. Containers it had already started keep going, but nothing it had
-not reached happens: no Caddy recreate, no check, no rollback. Do not use `--rollback` here:
-depending on where it stopped, `.deploy-previous-tag` may name the new build. Go back by naming the
-old commit instead.
+`deploy.sh` runs in the background, in a session of its own, and writes everything it says to
+`/var/log/shannon-deploy-<time>-<pid>.log` (`/var/log/shannon-deploy-latest.log` is the newest). The
+terminal only follows that log. A dropped SSH session or Ctrl-C stops the following, and the deploy
+itself goes on to its end. On a terminal (on the box, or through `ssh -t`), Ctrl-C exits 130 with
+`The deploy carries on` and the `tail` line that follows it again. A dropped session, or anything
+through plain `ssh <host> <command>` as `scripts/README.md` runs it, shows only ssh's own exit 255
+and its disconnect message. Either way, `tail -n +1 -f /var/log/shannon-deploy-latest.log` follows
+it again. A deploy started meanwhile refuses with `another deploy is already running`, and says how
+to follow the running one; or, while the running one deploys a commit from before #325, whose copy
+is then the clone's, with `.deploy.lock: Is a directory`.
 
-1. **[manual]** Make sure it really stopped. If it ran in `tmux` or `screen`, list the sessions
-   (`tmux ls`, `screen -ls`) and reattach: if it is still running, let it end and use the table
-   above. `flock -n /opt/shannon/.deploy.lock true` fails while a run still holds the lock; wait
-   until it succeeds.
-2. **[manual]** Find the two commits.
-   - **The new one:** the `target` line near the top of the script's output, or the commit you
-     asked for (`git -C /opt/shannon rev-parse origin/main` for a run with no argument). If
-     `git -C /opt/shannon rev-parse HEAD` is not that commit, the script stopped before
-     *Checking out* and nothing changed: run it again. For a `--rollback` run with no output, the
-     new one is `git -C /opt/shannon rev-parse HEAD`, never `.deploy-previous-tag`: the run
-     rewrites that file to the build it started from.
-   - **The old one,** from the first of these that gives a commit:
-     1. the `running` line near the top of the script's output;
-     2. the `version` from `/health`, if it is not the new commit: the swap had not happened,
-        though `.env` may already name the new commit;
-     3. `sed 's/^sha-//' .deploy-previous-tag`, if `ls -l .deploy-previous-tag` shows it was
-        written during this run. If the bot may have been down when the deploy started, this is
-        only what `.env` named then, which was not running.
+A deploy stopped before it finished, by `kill <pid>`, a crash or the box going down, leaves
+`/opt/shannon/.deploy-run/`, its record. If anyone saw its end, it said
+`The deploy of <commit> stopped before it finished, at: <step>` and exited 2. Every deploy now
+refuses with `a deploy was stopped before it finished`, which names the commits and the step and
+gives both of these. Neither reads `/health` or asks Discord again: they use the record.
 
-     If none gives a commit, or the output says `unreachable`, the bot was down when the deploy
-     started, and there is no old build.
-3. **[manual]** Wait up to 3 minutes, the time the script itself gives a new build, watching
-   `curl -s https://<host>/health` and `docker compose -f compose.prod.yaml ps -a`. Also note
-   whether `ls -l /var/log/shannon-failed-*` shows a log from this run, and the database's
-   revision: `SELECT version_num FROM alembic_version;`.
-4. **[manual]** Take the first case that matches:
-   - **`/health` shows the new commit and `healthy: true`:** the swap finished. If
-     `sed -n 's/^SHANNON_IMAGE_TAG=sha-//p' .env` prints the old commit, the script had begun
-     rolling back: put the new tag back with the `sed -i` in the next case, naming the new commit.
-     Then run `docker compose -f compose.prod.yaml up -d --force-recreate caddy` and do the proxy
-     check below. To go back later, name the old commit.
-   - **A failed-deploy log from this run exists:** the new build failed its check, and the script
-     stopped during its rollback. If step 2 found no old build, change nothing: it is exit 2's
-     first cause. If the database's revision from step 3 is not one the old commit has
-     (`git ls-tree --name-only <the old commit> migrations/versions/`), change nothing either: the
-     old build cannot start on it, so leave the new one running and go on as after exit 2's
-     second cause. Otherwise finish the rollback by hand: put the old tag in `.env` with
-     `sed -i 's/^SHANNON_IMAGE_TAG=.*/SHANNON_IMAGE_TAG=sha-<the old commit>/' .env`, run
-     `docker compose -f compose.prod.yaml up -d`, and watch `/health` for 2 minutes. If the old
-     commit answers healthy, go to
-     [exit 1, rolled back and healthy](#exit-1-rolled-back-and-healthy). If not, go to
-     [exit 2, could not roll back](#exit-2-could-not-roll-back).
-   - **`/health` shows the old commit:** the swap never happened. Put the old tag back in `.env`
-     with the same `sed -i`. Then compare the database's revision with the newest one the old
-     commit has, the four digits after `migrations/versions/` in
-     `git ls-tree --name-only <the old commit> migrations/versions/ | sort | tail -1`. If they are
-     the same, run the deploy again in `tmux`, naming the new commit, or give it up by putting the
-     stack files back. If the database is newer, the migration ran: run the deploy again. The old
-     build is running on a schema it does not know, and the next restart of `app` would leave the
-     bot down.
-   - **`/health` does not answer, `ps -a` shows `app` up (healthy or not), and `caddy` missing,
-     `Created`, `Exited` or `Restarting`:** it stopped while recreating Caddy. Run
-     `docker compose -f compose.prod.yaml up -d --force-recreate caddy`, wait for `/health` to
-     answer, then take these cases again from the top. If `caddy` keeps restarting
-     (`docker compose -f compose.prod.yaml logs caddy`), the new `Caddyfile` is broken: go back by
-     name, as in *Anything else* below.
-   - **`ps -a` shows no running `app` (only `Created` or `Exited` ones, or none at all), and there
-     is no failed-deploy log from this run:** it stopped during the swap, so the new build never
-     started. An `Exited` one is the old container, which the swap stopped.
-     `./scripts/deploy.sh <the new commit>` finishes the deploy. If that fails its check, it will
-     not roll back, because nothing was running: read the `/health` body and go on as in
-     *Anything else* below. An
-     `app` that shows `Restarting`, or keeps going back to `Up` for a few seconds, did start and
-     is crashing: that is *Anything else*.
-   - **Anything else,** such as the new build answering but not healthy after 3 minutes. First
-     look at the `/health` body: if only `bot` is `false`, check Discord's status page. While
-     Discord is down, change nothing: once it is back, the new build turns healthy by itself, and
-     the first case applies ([scenario F](#f-github-or-discord-outage)). Otherwise the new build
-     failed. Go back by name: `./scripts/deploy.sh <the old commit>`, adding `--without-discord`
-     if only `bot` is `false`, since without it the script refuses while the running build is not
-     connected. If it stops with
-     `the database is at revision ...`, go to
+- **[auto]** `/opt/shannon/.deploy-run/deploy.sh --resume` finishes it from that step, its own
+  rollback included, and exits as an uninterrupted deploy would (the table above). After a stopped
+  `--abort` (the message says `going back: abort`, or `while going back (abort)`), it finishes the
+  abort and exits as `--abort` does, 1, or 2 with `GOING BACK FAILED`: deploy again afterwards.
+- **[auto]** `/opt/shannon/.deploy-run/deploy.sh --abort` undoes it: the build that was running,
+  `.deploy-previous-tag` and the clone, as they were before it. `.env` goes back to the tag it had
+  if the deploy stopped before its swap step; from the swap step on it is pinned to
+  `sha-<old commit>`, the same build by commit, as a rollback does. It exits 1. It exits 2,
+  `NOT GOING BACK`, having changed nothing, when it cannot: from the migrate step on, the database
+  is at a revision the old commit does not have or the old commit is not in the clone; from the swap
+  on, nothing was running before. Then use `--resume`. If the old build comes back waiting only on
+  Discord, it exits 1 all the same and says it is not connected to Discord: it connects by itself
+  once Discord is back ([scenario F](#f-github-or-discord-outage)). It exits 2, `GOING BACK FAILED`,
+  when it put everything back but the old build did not come back: `.env` is already pinned to it,
+  and the clone and `.deploy-previous-tag` are as they were, so follow the `logs` commands it
+  prints.
+
+Notes:
+
+- **Use the copy in `.deploy-run/`, not `scripts/deploy.sh`.** The clone may be on an older commit
+  whose copy knows neither option (`unknown option: --resume`). While a deploy runs or a stopped one
+  waits, every copy from before #325 stops before changing anything, on purpose: it would act as if
+  nothing were stopped. It says `/opt/shannon/.deploy.lock: Is a directory` once the run has kept
+  its record, or before that its own `another deploy is already running in /opt/shannon`.
+- **To stop a deploy:** `kill <pid>`, with the pid it printed (also the first word of
+  `/opt/shannon/.deploy-run/lock`, or of `/opt/shannon/.deploy.lock` before the run has kept its
+  record). It stops once the command it is waiting on, such as a
+  `docker compose up`, has ended: until then `--resume` and `--abort` refuse with
+  `another deploy is already running`. After `kill -9` that command runs on alone and holds the
+  lock, and they refuse with `a command it started is still finishing`. `kill -INT` does nothing.
+- **`no longer matches the box`, or `cannot be read`:** something deployed since the stop, or the
+  record was edited. Check what is running (`curl -s https://<host>/health` and `.env`), then
+  forget the record with the command the message gives, and deploy as usual.
+- **Started by an older copy:** the first deploy after #325 reaches the box, or any deploy while the
+  clone is on an older commit, runs on the terminal as before until its checkout. If the target
+  commit is from #325 on, it then hands over and detaches. Through plain `ssh <host> <command>` a
+  dropped session seldom stops it before that, so check in this order. If
+  `/opt/shannon/.deploy-run/` exists, or `/var/log/shannon-deploy-latest.log` is from this deploy,
+  it detached and carries on: follow it with `tail -n +1 -f /var/log/shannon-deploy-latest.log`, and
+  if it stopped, finish or undo it as above. Otherwise, if `/health` reports the target, it
+  finished: nothing to do. Otherwise it stopped before the hand-over, having moved at most the
+  clone: if `git -C /opt/shannon rev-parse HEAD` is the target, put the clone back with
+  `git -C /opt/shannon checkout --detach $(git -C /opt/shannon rev-parse 'HEAD@{1}')`. Then run the
+  same command again. If the target is older too, nothing detaches and no record is kept: the whole
+  run is the old one. Run it from `tmux`, or deploy a commit from #325 on first. If such a run is
+  stopped, see
+  [a run an older copy carried out was interrupted](#a-run-an-older-copy-carried-out-was-interrupted).
+- **logind:** with `KillUserProcesses=yes` in `/etc/systemd/logind.conf`, the end of an SSH session
+  kills everything it started, a detached deploy included. Debian and Ubuntu default to `no`, and
+  never kill root's: leave it so.
+
+##### A run an older copy carried out was interrupted
+
+When the clone and the target were both on commits from before #325, the run was on the terminal
+and kept no record: `/opt/shannon/.deploy-run/` does not exist, and a dropped session stopped it
+where it was. Finish or undo it by hand. Do not use `--rollback`: `.deploy-previous-tag` may already
+name the new build.
+
+1. **[manual]** Make sure it stopped: `flock -n /opt/shannon/.deploy.lock true` fails while it still
+   holds the lock.
+2. **[manual]** Find the two commits. The new one is the commit asked for. For a `--rollback` run
+   with no output, it is what `.deploy-previous-tag` names, unless `ls -l` shows this run wrote
+   that file: then it is `git -C /opt/shannon rev-parse HEAD`, since the run rewrites that file, at
+   its pin, to the build it started from. If `git -C /opt/shannon rev-parse HEAD` is not the new
+   one, it stopped before its checkout and nothing changed: run it again. The old one is the
+   `running` line of its output; else the `version` from `/health`, if that is not the new commit;
+   else what `.deploy-previous-tag` names, if `ls -l` shows this run wrote it. If none gives a
+   commit, nothing was running before.
+3. **[manual]** Watch `curl -s https://<host>/health` and
+   `docker compose -f compose.prod.yaml ps -a` for 3 minutes, and note the database's revision:
+   `SELECT version_num FROM alembic_version;`.
+4. **[manual]** Take the first case that matches. `sed -i` below means
+   `sed -i 's/^SHANNON_IMAGE_TAG=.*/SHANNON_IMAGE_TAG=sha-<commit>/' .env`.
+   - **`/health` shows the new commit, healthy:** the swap finished. Pin `.env` to the new commit
+     with `sed -i`, run `docker compose -f compose.prod.yaml up -d --force-recreate caddy`, then
+     check that `curl -s -o /dev/null -w '%{http_code}\n' https://<host>/oauth/github/callback`
+     does not answer `404`, Caddy's catch-all.
+   - **`/var/log/shannon-failed-<new commit>.log` is from this run:** the new build failed its
+     check, and the run stopped during its rollback. Do not deploy the new commit again. If
+     nothing was running before, or the old commit does not have the database's revision, change
+     nothing: go to [exit 2, could not roll back](#exit-2-could-not-roll-back). Otherwise pin
+     `.env` to the old commit with `sed -i`, run `docker compose -f compose.prod.yaml up -d`, and
+     watch `/health` for 2 minutes, then go to
+     [exit 1, rolled back and healthy](#exit-1-rolled-back-and-healthy), or to exit 2 if it never
+     turns healthy.
+   - **`/health` shows the old commit:** the swap never happened. Pin `.env` to the old commit with
+     `sed -i`. If the database's revision is newer than the old commit's newest
+     (`git ls-tree --name-only <old commit> migrations/versions/ | sort | tail -1`), the migration
+     ran: deploy the new commit again. Otherwise deploy it again, or put the stack files back with
+     `git -C /opt/shannon checkout --detach <old commit>`.
+   - **`app` is up and `caddy` is missing or not running:** it stopped while recreating Caddy. Run
+     the `--force-recreate caddy` above, then take these cases again from step 3.
+   - **Anything else:** if the old commit has the database's revision, go back by name:
+     `./scripts/deploy.sh <old commit>`. If it does not, leave the new build running and go to
      [the database is ahead of the code](#the-database-is-ahead-of-the-code). With no old build,
      read `docker compose -f compose.prod.yaml logs app`, fix the cause, and deploy again.
-
-   **The proxy check.** The script's last check, which an interrupted run never reached, is that
-   Caddy forwards more than `/health`:
-   `curl -s -o /dev/null -w '%{http_code}\n' https://<host>/oauth/github/callback`. Any answer
-   but `404` is fine. A `404` is Caddy's catch-all: every one-time link (`/link`, `/register`,
-   `/unregister`, `/board`) is broken until the `Caddyfile` forwards `/oauth/*`. Fix it in a new
-   commit, or go back by name.
 
 ### E. A credential leaked
 
@@ -672,8 +731,9 @@ unhealthy (`bot: false`) for the whole outage, and the hourly check opens an iss
    while the running build is not connected, and while Discord's API does not answer the box. For a
    fix that cannot wait, `--without-discord` gets past the first, never the second, since no build
    could log in. The deploy then exits 3 and keeps the new build, which connects by itself once
-   Discord is back. A target commit from before #323 is the exception: the script warns, and its
-   own copy of `deploy.sh` rolls back and exits 2 ([scenario D](#exit-2-could-not-roll-back)). A
+   Discord is back. The exception is a target from before #323 deployed while the clone is on a
+   commit from before #325: that copy warns, hands the run to the target's own, which counts
+   Discord, rolls back and exits 2 ([scenario D](#exit-2-could-not-roll-back)). A
    deploy of the commit already running is refused: it is only waiting. A deploy that Discord's
    gateway drops in the middle of is rolled back, and its message says Discord went down
    ([scenario D](#d-a-deploy-failed)). One that Discord's API drops in the middle of cannot start
@@ -949,8 +1009,11 @@ The surprises above in one place, so they are not learned during an incident.
   ([the database is ahead of the code](#the-database-is-ahead-of-the-code)). Switching
   `SHANNON_IMAGE_TAG` by hand to an image older than the database has no such check, and leaves
   the bot down.
-- **A dropped SSH session stops `deploy.sh` halfway,** and nothing is rolled back. Run it inside
-  `tmux` or `screen`, and see [scenario D](#the-deploy-was-interrupted) if it happens.
+- **A deploy stopped halfway blocks every deploy after it** until
+  `/opt/shannon/.deploy-run/deploy.sh --resume` or `--abort` finishes or undoes it. Use that copy,
+  not the clone's ([scenario D](#the-deploy-was-interrupted)). A dropped SSH session does not stop a
+  deploy: it runs detached, unless the clone is on a commit from before #325. Such a copy runs on
+  the terminal until its checkout, and for the whole run if the target is from before #325 too.
 - **A failed deploy on a bot that was down does not roll back.** It exits 2 and leaves the new
   build in place.
 - **A deploy that Discord drops in the middle of rolls back a healthy build.** The script cannot
