@@ -6,6 +6,11 @@ be had in a unit test. What it decides from them can: every one is reached throu
 state the test sets and then reads back. Everything else is real: bash, git, the script itself,
 and a clone of a small repository with an `origin` to fetch from.
 
+The script runs detached, in a session of its own, and the command a test runs only follows its
+log. So `setsid`, where the machine has none (macOS), gets a stand-in too, and the `docker` and
+`curl` stand-ins can stop that session at a chosen call, as a power cut or a `kill` would, or
+hold it there until the test lets it go.
+
 The stand-ins model only what a deploy decides on:
 
 - **The database's revision.** `psql` answers it, and the migrate step moves it.
@@ -20,8 +25,10 @@ Every call to `docker` is written to a log, one line each, so a test can say wha
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,18 +37,67 @@ DEPLOY_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "deploy.sh"
 # scripts/deploy.sh as #322 left it (b13c4ed), before #323 told a Discord outage apart from a
 # failed build: what a box gets when it deploys a commit from before then.
 DEPLOY_SCRIPT_BEFORE_323 = Path(__file__).resolve().with_name("deploy_before_323.sh")
+# scripts/deploy.sh as #323 left it (739e1a6), before a stopped deploy could be finished or undone:
+# it keeps no record, and knows nothing of one.
+DEPLOY_SCRIPT_BEFORE_325 = Path(__file__).resolve().with_name("deploy_before_325.sh")
+
+# Shared by the `docker` and `curl` stand-ins: stop or hold the deploy at a chosen call. Only inside
+# the detached run's own session, which is where every call a deploy makes comes from, so a test
+# can never stop pytest's. The run leads that session, so its group is the run and every command
+# it has going, the subshells of `$(...)` included.
+#
+# `kill` holds "<before|after> <nth> <KILL|TERM|KILL9> <text in the call>". KILL stops the whole
+# session at once, as the box losing power would. TERM is `kill <pid>`, to the deploy's bash alone:
+# the command it was waiting on carries on to its end, as a real one would, and bash stops then.
+# KILL9 is `kill -9 <pid>`: bash stops at once, and the command runs on without it. "after" lets
+# the call finish its work first.
+_HOOKS = """
+import atexit, os, signal, time
+
+
+def _at(when, line):
+    if "SHANNON_DEPLOY_LOG" not in os.environ or os.getpgrp() != os.getsid(0):
+        return
+    key = state / "kill"
+    if key.exists():
+        stage, nth, how, pattern = key.read_text().rstrip("\\n").split(" ", 3)
+        if stage == when and pattern in line:
+            if int(nth) > 1:
+                key.write_text(f"{stage} {int(nth) - 1} {how} {pattern}\\n")
+            else:
+                key.unlink()
+                (state / "killed_at").write_text(f"{when} {line}\\n")
+                if how == "KILL":
+                    os.killpg(os.getpgrp(), signal.SIGKILL)
+                os.kill(os.getsid(0), signal.SIGKILL if how == "KILL9" else signal.SIGTERM)
+    hold = state / "hold"
+    if when == "before" and hold.exists() and hold.read_text().strip() in line:
+        hold.unlink()
+        (state / "held").touch()
+        while not (state / "release").exists():
+            time.sleep(0.01)
+
+
+_at("before", line)
+atexit.register(_at, "after", line)
+"""
 
 # One stand-in for `docker`, covering the calls deploy.sh makes: manifest inspect, and compose
 # exec (psql), pull, run migrate, up, logs.
-_DOCKER = """
+_DOCKER = (
+    """
 import json, os, subprocess, sys
 from pathlib import Path
 
 state = Path(os.environ["STUB_STATE"])
 args = sys.argv[1:]
+tag = os.environ.get("SHANNON_IMAGE_TAG", "")
+line = " ".join(args) + (f"  [SHANNON_IMAGE_TAG={tag}]" if tag else "")
 with (state / "calls.log").open("a") as log:
-    tag = os.environ.get("SHANNON_IMAGE_TAG", "")
-    log.write(" ".join(args) + (f"  [SHANNON_IMAGE_TAG={tag}]" if tag else "") + "\\n")
+    log.write(line + "\\n")
+"""
+    + _HOOKS
+    + """
 
 
 def read(name, default=""):
@@ -77,9 +133,15 @@ def migrate(commit):
 
 
 if args[:2] == ["manifest", "inspect"]:
-    sys.exit(0)
+    asked = int(read("registry_asked", "0")) + 1
+    (state / "registry_asked").write_text(str(asked))
+    sys.exit(1 if asked > int(read("registry_answers", "1000000")) else 0)
 if args[0] != "compose":
     sys.exit(0)
+if not Path(args[2]).exists():
+    # As compose does: it reads the file before anything else.
+    print(f"open {args[2]}: no such file or directory", file=sys.stderr)
+    sys.exit(14)
 rest = args[3:]  # after `compose -f compose.prod.yaml`
 verb = rest[0]
 if verb == "exec":
@@ -91,7 +153,7 @@ if verb == "exec":
     if "alembic_version" in sql:
         print(read("db_rev"))
     else:
-        print("0")
+        print(read("leased", "0"))
     sys.exit(0)
 if verb in ("run", "up") and "caddy" not in rest:
     (state / "db_down").unlink(missing_ok=True)
@@ -117,15 +179,21 @@ if verb == "logs":
     print("app  | a log line")
 sys.exit(0)
 """
+)
 
 # `/health` from the state the `docker` stand-in keeps, and 400 for the proxy check.
-_CURL = """
+_CURL = (
+    """
 import json, os, sys
 from pathlib import Path
 
 state = Path(os.environ["STUB_STATE"])
 args = sys.argv[1:]
 url = args[-1]
+line = " ".join(args)
+"""
+    + _HOOKS
+    + """
 
 
 def listed(name, commit):
@@ -167,43 +235,59 @@ body = {"version": running, "healthy": healthy, "database": database, "worker": 
 Path(args[args.index("-o") + 1]).write_text(json.dumps(body))
 print("200" if healthy else "503", end="")
 """
+)
 
-# Just enough of jq for `.<key> // <default>`, which is every expression deploy.sh uses.
+# The stand-ins below are called many times a run, so they are sh rather than Python: a Python
+# start for each made every deploy test seconds slower.
+
+# Just enough of jq for `.<key> // <default>`, which is every expression deploy.sh uses, over the
+# flat JSON the curl stand-in writes.
 _JQ = """
-import json, sys
-
-expression = sys.argv[-1]
-key, _, default = expression.partition("//")
-value = json.load(sys.stdin).get(key.strip().lstrip("."))
-if value is None:
-    print(json.loads(default.strip()) if default.strip() != "false" else "false")
-elif isinstance(value, bool):
-    print("true" if value else "false")
-else:
-    print(value)
+for expression; do :; done
+key=$(printf "%s" "${expression%%//*}" | tr -d " .")
+default=$(printf "%s" "${expression#*//}" | tr -d ' "')
+value=$(sed -n "s/.*\\"$key\\": \\"\\{0,1\\}\\([^\\",}]*\\).*/\\1/p")
+printf "%s\\n" "${value:-$default}"
 """
 
 _ID = """
-import sys
-print(0 if "-u" in sys.argv else "uid=0(root)")
+if [ "$1" = "-u" ]; then echo 0; else echo "uid=0(root)"; fi
 """
 
 # `date +%s`, the only way deploy.sh reads the clock, from a counter that moves one second each
 # time it is read. Together with the `sleep` that returns at once, every wait the script makes is
-# a fixed number of steps.
+# a fixed number of steps. Any other format is a name or a timestamp, which the real `date` gives.
 _CLOCK = """
-import os
-from pathlib import Path
-
-clock = Path(os.environ["STUB_STATE"]) / "clock"
-now = int(clock.read_text()) + 1 if clock.exists() else 1_000_000
-clock.write_text(str(now))
-print(now)
+if [ "$*" != "+%s" ]; then exec @DATE@ "$@"; fi
+clock="$STUB_STATE/clock"
+if [ -f "$clock" ]; then now=$(($(cat "$clock") + 1)); else now=1000000; fi
+echo "$now" >"$clock"
+echo "$now"
 """
 
 _NOTHING = """
-import sys
-sys.exit(0)
+exit 0
+"""
+
+# util-linux's setsid, for a machine without one (macOS): a new session, with a fork only when the
+# caller leads its process group, which a command a script runs in the background never does.
+_SETSID = """
+import os, sys
+
+args = sys.argv[1:]
+wait = False
+while args and args[0].startswith("-"):
+    wait = wait or args[0] in ("-w", "--wait")
+    args = args[1:]
+if os.getpgrp() == os.getpid():
+    child = os.fork()
+    if child:
+        if not wait:
+            sys.exit(0)
+        _, status = os.waitpid(child, 0)
+        sys.exit(os.waitstatus_to_exitcode(status) % 256)
+os.setsid()
+os.execvp(args[0], args)
 """
 
 
@@ -249,12 +333,39 @@ class Box:
     commits: Commits
 
     def run(
-        self, *args: str, env: Mapping[str, str] | None = None
+        self, *args: str, env: Mapping[str, str] | None = None, script: Path | None = None
     ) -> subprocess.CompletedProcess[str]:
         """`scripts/deploy.sh` with these arguments, as root would run it on the box.
 
-        `env` adds to the environment the script runs with.
+        `env` adds to the environment the script runs with. `script` runs another copy, such as
+        the one a stopped run saved in `.deploy-run`.
         """
+        return subprocess.run(
+            self._command(script, args),
+            cwd=self.stack,
+            env=self._environment(env),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+
+    def start(self, *args: str) -> subprocess.Popen[str]:
+        """`scripts/deploy.sh` with these arguments, left running, its output on pipes."""
+        return subprocess.Popen(
+            self._command(None, args),
+            cwd=self.stack,
+            env=self._environment(None),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+
+    def _command(self, script: Path | None, args: tuple[str, ...]) -> list[str]:
+        return ["bash", str(script or self.stack / "scripts" / "deploy.sh"), *args]
+
+    def _environment(self, env: Mapping[str, str] | None) -> dict[str, str]:
         environment = {
             key: value for key, value in os.environ.items() if not key.startswith("SHANNON_")
         }
@@ -269,17 +380,83 @@ class Box:
             # The script copies itself to mktemp before it re-runs, and never removes the copy.
             "TMPDIR": str(self.state),
             "SHANNON_QUIET_WAIT_SECONDS": "1",
+            # /var/log is not the test's to write.
+            "SHANNON_DEPLOY_LOG_DIR": str(self.state / "logs"),
             **(env or {}),
         }
-        return subprocess.run(
-            ["bash", str(self.stack / "scripts" / "deploy.sh"), *args],
-            cwd=self.stack,
-            env=environment,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
+        return environment
+
+    def kill_at(self, when: str, call: str, *, nth: int = 1, how: str = "KILL") -> None:
+        """Stop the deploy `when` ("before" or "after") its `nth` call containing `call`.
+
+        `how` is KILL, the whole session at once, as a power cut; TERM, the deploy's bash alone,
+        as `kill <pid>`, which stops once the call it was waiting on finishes; or KILL9, as
+        `kill -9 <pid>`, which stops bash at once and leaves the call running.
+        """
+        (self.state / "kill").write_text(f"{when} {nth} {how} {call}\n")
+
+    def killed_at(self) -> str:
+        """The call the deploy was stopped at, or "" if it was not."""
+        path = self.state / "killed_at"
+        return path.read_text().strip() if path.exists() else ""
+
+    def hold_at(self, call: str) -> None:
+        """Hold the deploy at its first call containing `call`, until `let_go`."""
+        (self.state / "hold").write_text(call)
+
+    def wait_until_held(self, timeout: float = 30.0) -> None:
+        deadline = time.monotonic() + timeout
+        while not (self.state / "held").exists():
+            if time.monotonic() > deadline:
+                raise AssertionError("the deploy never reached the call it was to be held at")
+            time.sleep(0.01)
+
+    def let_go(self) -> None:
+        (self.state / "release").touch()
+
+    def run_pid(self) -> int:
+        """The pid the deploy last ran as, from the lock file it writes it into."""
+        lock = self.stack / ".deploy.lock"
+        if lock.is_symlink():
+            lock = self.stack / ".deploy-run" / "lock"
+        return int(lock.read_text().split()[0])
+
+    def wait_for_the_run_to_end(self, timeout: float = 30.0) -> None:
+        """Until nothing of the last run is left, the commands it was waiting on included.
+
+        Its session's id is its pid, and `killpg(pid, 0)` answers while anything in it lives,
+        zombies included: an orphan nothing reaps, as under a container's bare init, would keep
+        it answering for ever. So on Linux, where /proc says which are zombies, only the live
+        ones count.
+        """
+        if sys.platform != "win32":  # where these tests are skipped, and there is no killpg
+            pid, deadline = self.run_pid(), time.monotonic() + timeout
+            while True:
+                if not _group_lives(pid):
+                    return
+                if time.monotonic() > deadline:
+                    raise AssertionError(f"the deploy, pid {pid}, is still going")
+                time.sleep(0.01)
+
+    def log(self) -> str:
+        """The last deploy's log."""
+        return (self.state / "logs" / "shannon-deploy-latest.log").read_text()
+
+    def stopped(self) -> bool:
+        """Whether a stopped deploy waits to be finished or undone."""
+        return (self.stack / ".deploy-run").exists()
+
+    def lock_is_a_file(self) -> bool:
+        lock = self.stack / ".deploy.lock"
+        return lock.is_file() and not lock.is_symlink()
+
+    def saved_copy(self) -> Path:
+        """The copy of deploy.sh a stopped deploy keeps, which --resume and --abort run."""
+        return self.stack / ".deploy-run" / "deploy.sh"
+
+    def previous_tag(self) -> str:
+        path = self.stack / ".deploy-previous-tag"
+        return path.read_text().strip() if path.exists() else ""
 
     def running(self, commit: str, *, database: str, healthy: list[str]) -> None:
         """Make `commit` the build that is up, on a database at revision `database`.
@@ -329,15 +506,49 @@ class Box:
         """Discord's gateway, down so far, is back by the time the new build comes up."""
         (self.state / "discord_returns").touch()
 
-    def an_older_script(self) -> str:
-        """A commit in the clone only: A, with the deploy.sh from before #323."""
-        tree = self.stack.parent / "older"
-        _git(self.stack, "worktree", "add", "--quiet", "--detach", str(tree), self.commits.old)
-        (tree / "scripts" / "deploy.sh").write_bytes(DEPLOY_SCRIPT_BEFORE_323.read_bytes())
-        _git(tree, "commit", "--quiet", "-am", "an older deploy.sh")
+    def an_older_script(
+        self, source: Path = DEPLOY_SCRIPT_BEFORE_323, *, on: str | None = None
+    ) -> str:
+        """A commit in the clone only: `on` (A by default), with an older deploy.sh."""
+        return self._with_script(source.read_bytes(), on or self.commits.old, "an older deploy.sh")
+
+    def a_newer_script(self, *, on: str | None = None) -> str:
+        """A commit in the clone only: `on` (C by default), with a deploy.sh that is not this one.
+
+        It is this one and a comment, so it reads the same state, and a run hands over to it.
+        """
+        newer = DEPLOY_SCRIPT.read_bytes() + b"# a newer copy\n"
+        return self._with_script(newer, on or self.commits.plain, "a newer deploy.sh")
+
+    def a_rename(self, path: str, to: str, *, on: str | None = None) -> str:
+        """A commit in the clone only: `on` (A by default), with `path` renamed to `to`."""
+        tree = self.stack.parent / "renamed"
+        _git(
+            self.stack, "worktree", "add", "--quiet", "--detach", str(tree), on or self.commits.old
+        )
+        _git(tree, "mv", path, to)
+        _git(tree, "commit", "--quiet", "-m", f"rename {path}")
         commit = _git(tree, "rev-parse", "HEAD")
         _git(self.stack, "worktree", "remove", "--force", str(tree))
         return commit
+
+    def _with_script(self, script: bytes, on: str, message: str) -> str:
+        tree = self.stack.parent / "scripted"
+        _git(self.stack, "worktree", "add", "--quiet", "--detach", str(tree), on)
+        (tree / "scripts" / "deploy.sh").write_bytes(script)
+        _git(tree, "commit", "--quiet", "-am", message)
+        commit = _git(tree, "rev-parse", "HEAD")
+        _git(self.stack, "worktree", "remove", "--force", str(tree))
+        return commit
+
+    def leased(self, count: int) -> None:
+        """How many deliveries the queue has leased and not finished, until told otherwise."""
+        (self.state / "leased").write_text(str(count))
+
+    def registry_answers(self, times: int) -> None:
+        """Answer `manifest inspect` this many times in all since the box was built, then fail
+        it, as ghcr.io going down."""
+        (self.state / "registry_answers").write_text(str(times))
 
     def stop_app(self) -> None:
         """Stop app and nothing else: `/health` stops answering, db keeps running."""
@@ -388,9 +599,30 @@ class Box:
         return log.read_text().splitlines() if log.exists() else []
 
 
-def _stand_in(bin_dir: Path, name: str, body: str) -> None:
+def _group_lives(pgid: int) -> bool:
+    """Whether anything in process group `pgid` is alive, rather than a zombie."""
+    proc = Path("/proc")
+    if not (proc / "self" / "stat").exists():
+        if sys.platform != "win32":
+            try:
+                os.killpg(pgid, 0)
+            except (ProcessLookupError, PermissionError):
+                return False
+        return True
+    for stat in proc.glob("[0-9]*/stat"):
+        try:
+            # The fields after the ")" that closes the command's name: state, ppid, pgrp.
+            fields = stat.read_text().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        if int(fields[2]) == pgid and fields[0] != "Z":
+            return True
+    return False
+
+
+def _stand_in(bin_dir: Path, name: str, body: str, *, shell: bool = False) -> None:
     script = bin_dir / name
-    script.write_text(f"#!{sys.executable}\n{body}")
+    script.write_text(f"#!{'/bin/sh' if shell else sys.executable}\n{body}")
     script.chmod(0o755)
 
 
@@ -437,15 +669,25 @@ def build_box(root: Path) -> Box:
 
     _stand_in(bin_dir, "docker", _DOCKER)
     _stand_in(bin_dir, "curl", _CURL)
-    _stand_in(bin_dir, "jq", _JQ)
-    _stand_in(bin_dir, "id", _ID)
-    _stand_in(bin_dir, "flock", _NOTHING)
-    _stand_in(bin_dir, "sleep", _NOTHING)
-    _stand_in(bin_dir, "date", _CLOCK)
+    _stand_in(bin_dir, "jq", _JQ, shell=True)
+    _stand_in(bin_dir, "id", _ID, shell=True)
+    _stand_in(bin_dir, "flock", _NOTHING, shell=True)
+    _stand_in(bin_dir, "sleep", _NOTHING, shell=True)
+    real_date = shutil.which("date")
+    assert real_date is not None
+    _stand_in(bin_dir, "date", _CLOCK.replace("@DATE@", real_date), shell=True)
+    if shutil.which("setsid") is None:
+        _stand_in(bin_dir, "setsid", _SETSID)
 
     box = Box(stack=stack, state=state, bin=bin_dir, commits=Commits(old, migrating, plain))
     box.running(old, database="0001", healthy=[old])
     return box
 
 
-__all__ = ["Box", "Commits", "build_box"]
+__all__ = [
+    "DEPLOY_SCRIPT_BEFORE_323",
+    "DEPLOY_SCRIPT_BEFORE_325",
+    "Box",
+    "Commits",
+    "build_box",
+]
