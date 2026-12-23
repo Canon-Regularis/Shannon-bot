@@ -228,6 +228,21 @@ lock_path() {
   fi
 }
 
+# Whether fd 9, locked, is an open of the file the lock path names now. Asked of flock, not by
+# comparing /dev/fd/9 with the path: macOS's /dev/fd does not stat as the file it has open, so
+# there the two never match. A second open of the file fd 9 holds is refused the lock; an open of
+# another file nobody holds is not. A refused second open can also be of another file another run
+# holds, so it takes fd 9's place, unlocked, and the flock after the loop decides: the lock if it
+# is the same file, "another deploy is running" if not.
+reopened_on_the_lock_file() {
+  { exec 8>>"$(lock_path)"; } 2>/dev/null || return 1
+  if flock -n 8; then
+    exec 8>&-
+    return 1
+  fi
+  exec 9>&8 8>&-
+}
+
 # Only while .deploy.lock is still the file: once it is the symlink, the file is already here.
 link_lock() {
   if [ -L "$LOCK_FILE" ] || [ "$LOCK_FILE" -ef "$RUN_DIR/lock" ]; then
@@ -410,7 +425,7 @@ else
   tries=0
   while :; do
     if { exec 9>>"$(lock_path)"; } 2>/dev/null; then
-      if ! flock -n 9 || [ /dev/fd/9 -ef "$(lock_path)" ]; then
+      if ! flock -n 9 || reopened_on_the_lock_file; then
         break
       fi
       exec 9>&-
