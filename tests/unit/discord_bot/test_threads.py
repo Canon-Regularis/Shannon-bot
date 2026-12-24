@@ -1367,9 +1367,9 @@ class TestFindingAMember:
     async def test_a_lookup_that_runs_out_of_time_is_left_to_finish(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Found reviewing the fix. Cancelling discord.py's request can interrupt it while it
-        sleeps out a global rate limit, and it reopens the gate for every other request only once
-        that sleep ends - so the lookup is waited on for a while and never cancelled."""
+        """Found reviewing the fix. Cancelling discord.py's request while a global rate limit is
+        being slept out makes the client open the gate early for every other request (#290) - so
+        the lookup is waited on for a while and never cancelled."""
         monkeypatch.setattr("shannon.discord_bot.threads.MEMBER_LOOKUP_SECONDS", 0.01)
         guild = self.a_guild()
         answer = asyncio.Event()
