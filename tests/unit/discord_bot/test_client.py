@@ -8,12 +8,16 @@ tree does not fail: it stops existing in Discord and nothing anywhere says so.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+import inspect
+import json
+from collections.abc import AsyncIterator, Awaitable, Sequence
 
 import aiohttp
 import discord
 import pytest
+from aiohttp import test_utils, web
 from discord import app_commands
+from discord.http import HTTPClient, Route
 
 from shannon.discord_bot.capture import CapturedMessage
 from shannon.discord_bot.client import ShannonBot, build_intents
@@ -189,6 +193,180 @@ class TestWhetherDiscordCanBeReached:
         await bot.on_resumed()
 
         assert bot.gateway_is_up() is True
+
+
+class FakeDiscord:
+    """Discord's REST API on loopback, for discord.py's real HTTP client to talk to.
+
+    A write to channel 1 meets a global rate limit of half a minute. A read of channel 404 answers
+    Not Found, once the test lets it. Everything else answers at once.
+    """
+
+    def __init__(self) -> None:
+        self.limited = asyncio.Event()
+        self.asked_404 = asyncio.Event()
+        self.answer_404 = asyncio.Event()
+        app = web.Application()
+        app.router.add_route("*", "/api/v10/{tail:.*}", self._answer)
+        self.server = test_utils.TestServer(app)
+
+    async def _answer(self, request: web.Request) -> web.Response:
+        tail = request.match_info["tail"]
+        if tail == "users/@me":
+            return _json({"id": "1", "username": "shannon", "discriminator": "0", "avatar": None})
+        if tail == "channels/1/messages":
+            self.limited.set()
+            # Without a Via header discord.py takes a 429 for a Cloudflare ban, and raises.
+            return _json(
+                {"message": "limited", "retry_after": 30, "global": True},
+                status=429,
+                headers={"Via": "1.1 google"},
+            )
+        if tail == "channels/404":
+            self.asked_404.set()
+            await self.answer_404.wait()
+            return _json({"message": "Unknown Channel", "code": 10003}, status=404)
+        return _json({"id": tail.rsplit("/", 1)[-1]})
+
+
+def _json(
+    payload: object, *, status: int = 200, headers: dict[str, str] | None = None
+) -> web.Response:
+    """discord.py reads a body as JSON only when its content type is exactly this, no charset."""
+    return web.Response(
+        body=json.dumps(payload).encode(),
+        status=status,
+        headers={"Content-Type": "application/json", **(headers or {})},
+    )
+
+
+@pytest.fixture
+async def fake_discord(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[FakeDiscord]:
+    fake = FakeDiscord()
+    await fake.server.start_server()
+    monkeypatch.setattr(Route, "BASE", str(fake.server.make_url("/api/v10")))
+    yield fake
+    fake.answer_404.set()
+    await fake.server.close()
+
+
+def _gate(http: HTTPClient) -> asyncio.Event:
+    return http._global_over  # pyright: ignore[reportPrivateUsage]
+
+
+async def _shut_by_a_cancelled_write(http: HTTPClient, fake: FakeDiscord) -> None:
+    """A write that meets the global limit, cancelled while discord.py sleeps it out."""
+    write = asyncio.create_task(
+        http.request(Route("POST", "/channels/{channel_id}/messages", channel_id=1), json={})
+    )
+    await asyncio.wait_for(fake.limited.wait(), timeout=5)
+    async with asyncio.timeout(5):
+        while _gate(http).is_set():
+            await asyncio.sleep(0.01)
+    write.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await write
+
+
+def _a_read(http: HTTPClient, channel_id: int) -> Awaitable[object]:
+    return http.request(Route("GET", "/channels/{channel_id}", channel_id=channel_id))
+
+
+class TestACancelledWriteDuringAGlobalRateLimit:
+    """discord.py 2.7.1 shuts a gate on a global 429, sleeps out the limit and opens it again,
+    with no try/finally. Cancelled in that sleep, as the delivery worker's deadline cancels a
+    write, it left the gate shut and every later request waiting for good (#290)."""
+
+    async def test_leaves_discord_reachable(self, fake_discord: FakeDiscord) -> None:
+        http = ShannonBot(explain_error=lambda error: refused("no")).http
+        await http.static_login("not-a-real-token")
+        try:
+            await _shut_by_a_cancelled_write(http, fake_discord)
+
+            assert _gate(http).is_set(), "the cancelled write left the gate shut"
+            assert await asyncio.wait_for(_a_read(http, 2), timeout=5) == {"id": "2"}
+        finally:
+            await http.close()
+
+    async def test_still_wedges_discord_pys_own_client(self, fake_discord: FakeDiscord) -> None:
+        """The control. When this fails, discord.py opens the gate in a `finally` of its own, and
+        `reopen_the_global_gate_when_cancelled` in shannon/discord_bot/client.py can go."""
+        http = HTTPClient(asyncio.get_running_loop())
+        await http.static_login("not-a-real-token")
+        try:
+            await _shut_by_a_cancelled_write(http, fake_discord)
+            read = asyncio.ensure_future(_a_read(http, 2))
+            done, _ = await asyncio.wait({read}, timeout=0.5)
+
+            assert not done, "discord.py now reopens the gate itself: the wrapper can go (#290)"
+            read.cancel()
+            _gate(http).set()
+        finally:
+            await http.close()
+
+    async def test_the_gate_is_still_where_the_wrapper_looks(
+        self, fake_discord: FakeDiscord
+    ) -> None:
+        """The wrapper reaches into discord.py for a private attribute. Renamed, it would fail
+        only on the day a cancel lands in a global rate limit, so this fails first."""
+        http = HTTPClient(asyncio.get_running_loop())
+        await http.static_login("not-a-real-token")
+        try:
+            assert isinstance(getattr(http, "_global_over", None), asyncio.Event), (
+                "discord.py renamed HTTPClient._global_over: fix the wrapper for #290"
+            )
+            assert "self._global_over.clear()" in inspect.getsource(HTTPClient.request), (
+                "discord.py no longer shuts HTTPClient._global_over in request: recheck #290"
+            )
+        finally:
+            await http.close()
+
+    async def test_an_ordinary_error_leaves_the_gate_to_whoever_shut_it(
+        self, fake_discord: FakeDiscord
+    ) -> None:
+        """Only a cancel can come out of the sleep. Another request's 404, ending while a real
+        global limit is being slept out, opening the gate would send everything early."""
+        http = ShannonBot(explain_error=lambda error: refused("no")).http
+        await http.static_login("not-a-real-token")
+        try:
+            read = asyncio.ensure_future(_a_read(http, 404))
+            await asyncio.wait_for(fake_discord.asked_404.wait(), timeout=5)
+            _gate(http).clear()
+            fake_discord.answer_404.set()
+
+            with pytest.raises(discord.NotFound):
+                await read
+            assert not _gate(http).is_set(), "a 404 opened a gate another request had shut"
+            _gate(http).set()
+        finally:
+            await http.close()
+
+    async def test_a_request_that_finishes_is_passed_through(
+        self, fake_discord: FakeDiscord
+    ) -> None:
+        http = ShannonBot(explain_error=lambda error: refused("no")).http
+        await http.static_login("not-a-real-token")
+        try:
+            assert await _a_read(http, 7) == {"id": "7"}
+            assert _gate(http).is_set()
+        finally:
+            await http.close()
+
+    async def test_a_cancel_with_the_gate_open_is_still_a_cancel(
+        self, fake_discord: FakeDiscord
+    ) -> None:
+        http = ShannonBot(explain_error=lambda error: refused("no")).http
+        await http.static_login("not-a-real-token")
+        try:
+            read = asyncio.ensure_future(_a_read(http, 404))
+            await asyncio.wait_for(fake_discord.asked_404.wait(), timeout=5)
+            read.cancel()
+
+            with pytest.raises(asyncio.CancelledError):
+                await read
+            assert _gate(http).is_set()
+        finally:
+            await http.close()
 
 
 class TestBeingToldAChannelHasGone:

@@ -419,7 +419,10 @@ jobs:
       # One system failing should not hide the result for the others.
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        # macos-15 rather than macos-latest: on 23 and 24 December 2026 GitHub never gave a
+        # macos-latest job a runner, five times in a row on one pull request, and a pinned image
+        # may come from a less busy pool. Back to macos-latest once that stops.
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
     defaults:
       run:
         # Every step below runs inside the shell, as a developer's would: its hook has synced
@@ -431,7 +434,7 @@ jobs:
       # A commit rather than a tag, for the reason the duplicate check gives: somebody else's
       # code, which configures Nix with `github.token` so fetching nixpkgs is not on the shared
       # anonymous rate limit.
-      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877  # v32.1.0
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c  # v32.1.1
 
       # Evaluating is pure and the lock is the same on every leg, so one runner speaks for all
       # three systems, the fastest one. `--no-update-lock-file` because CI checks the lock that

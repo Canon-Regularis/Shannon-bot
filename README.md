@@ -645,7 +645,13 @@ What the deploy script does:
   Discord's API does not answer the box, nor while the running build is not connected to Discord
   unless given `--without-discord`. A deploy started that way, or while nothing healthy was
   running, keeps a new build that waits only on Discord (exit 3).
-- It reports what it did in the ssh session it was run from.
+- It runs detached and logs to `/var/log/shannon-deploy-<time>-<pid>.log`, which the ssh session it
+  was run from follows. A dropped session does not stop it, unless the clone is on a commit from
+  before
+  #325: such a copy runs on the terminal until its checkout, and for the whole run if the target is
+  from before #325 too. A deploy stopped
+  some other way is finished or undone by one command, `/opt/shannon/.deploy-run/deploy.sh --resume`
+  or `--abort`.
 - It cannot roll the database back. The migration has been applied, and the script does not run
   `alembic downgrade`. `scripts/README.md` says so plainly.
 - It will not roll back past a migration the old build does not have, because the old image

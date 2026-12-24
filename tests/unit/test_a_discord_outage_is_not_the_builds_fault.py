@@ -61,8 +61,8 @@ class TestDiscordsApi:
         result = box.run(new, "--without-discord")
 
         assert result.returncode == 1, result.stdout + result.stderr
-        assert "Discord's API does not answer from this box" in _said(result.stderr)
-        assert "Nothing has been changed." in _said(result.stderr)
+        assert "Discord's API does not answer from this box" in _said(result.stdout)
+        assert "Nothing has been changed." in _said(result.stdout)
         assert box.head() == old
         assert box.tag() == f"sha-{old}"
         assert box.calls() == []
@@ -97,9 +97,9 @@ class TestDiscordsApi:
         result = box.run(new, env=_HANDED_OVER_BY_AN_OLDER_COPY)
 
         assert result.returncode == 1, result.stdout + result.stderr
-        assert "Discord's API does not answer from this box" in _said(result.stderr)
-        assert "The older copy of this script that started the run did not" in _said(result.stderr)
-        assert f"checkout --detach {old}" in _said(result.stderr)
+        assert "Discord's API does not answer from this box" in _said(result.stdout)
+        assert "The older copy of this script that started the run did not" in _said(result.stdout)
+        assert f"checkout --detach {old}" in _said(result.stdout)
         assert box.tag() == f"sha-{old}"
         assert box.calls() == []
 
@@ -121,9 +121,9 @@ class TestWhileTheGatewayIsDown:
         result = down.run(*args)
 
         assert result.returncode == 1, result.stdout + result.stderr
-        assert "but is not connected to Discord" in _said(result.stderr)
-        assert "pass --without-discord" in _said(result.stderr)
-        assert "Nothing has been changed." in _said(result.stderr)
+        assert "but is not connected to Discord" in _said(result.stdout)
+        assert "pass --without-discord" in _said(result.stdout)
+        assert "Nothing has been changed." in _said(result.stdout)
         assert down.head() == old
         assert down.tag() == f"sha-{old}"
         assert (down.stack / ".deploy-previous-tag").read_text() == f"sha-{new}\n"
@@ -136,7 +136,7 @@ class TestWhileTheGatewayIsDown:
         result = down.run(new, "--without-discord")
 
         assert result.returncode == 3, result.stdout + result.stderr
-        # Asked once, by the copy that started the run; the re-run copy takes its answer.
+        # Asked once, by the detached run; the terminal only follows its log.
         assert result.stdout.count("Discord is not connected") == 1
         assert "--without-discord given, carrying on" in _said(result.stdout)
         assert f"{new} is running, but it is not connected to Discord yet" in _said(result.stdout)
@@ -156,29 +156,26 @@ class TestWhileTheGatewayIsDown:
         result = down.run(new, env=_HANDED_OVER_BY_AN_OLDER_COPY)
 
         assert result.returncode == 1, result.stdout + result.stderr
-        assert f"run './scripts/deploy.sh {new} --without-discord' now" in _said(result.stderr)
-        assert "The older copy of this script that started the run did not" in _said(result.stderr)
-        assert f"checkout --detach {old}" in _said(result.stderr)
+        assert f"run './scripts/deploy.sh {new} --without-discord' now" in _said(result.stdout)
+        assert "The older copy of this script that started the run did not" in _said(result.stdout)
+        assert f"checkout --detach {old}" in _said(result.stdout)
         assert down.tag() == f"sha-{old}"
         assert down.calls() == []
 
-    def test_warns_of_a_target_whose_own_copy_counts_discord(self, down: Box) -> None:
-        """Not refused: going back to an older commit is also the way out of a broken build."""
+    def test_an_older_targets_copy_is_not_the_one_that_checks_it(self, down: Box) -> None:
+        """That copy would fail a build only waiting on Discord, so this one checks it."""
         old = down.commits.old
         target = down.an_older_script()
-        # It works, so only Discord fails it.
         down.running(old, database="0001", healthy=[old, down.commits.plain, target])
 
         result = down.run(target, "--without-discord")
 
-        assert "deploy.sh is from before Discord outages were told apart" in _said(result.stdout)
-        assert "fail it, roll back to the build running now, and exit 2" in _said(result.stdout)
-        # What the warning says that copy does: it fails the new build and rolls back.
-        assert result.returncode == 2, result.stdout + result.stderr
-        assert "ROLLBACK ALSO FAILED" in _said(result.stdout)
-        assert _rolled_back_to(down, old)
-        assert down.up() == old
-        assert down.tag() == f"sha-{old}"
+        assert result.returncode == 3, result.stdout + result.stderr
+        assert "this copy carries out the rest itself" in _said(result.stdout)
+        said = _said(result.stdout)
+        assert f"{target} is running, but it is not connected to Discord yet" in said
+        assert down.up() == target
+        assert down.tag() == f"sha-{target}"
 
     def test_does_not_redeploy_the_build_already_waiting_on_discord(self, down: Box) -> None:
         """Redeploying it changes nothing, and would make --rollback point at it."""
@@ -187,8 +184,8 @@ class TestWhileTheGatewayIsDown:
         result = down.run(old, "--without-discord")
 
         assert result.returncode == 1, result.stdout + result.stderr
-        assert f"{old} is already running, and only waiting on Discord" in _said(result.stderr)
-        assert "Nothing has been changed." in _said(result.stderr)
+        assert f"{old} is already running, and only waiting on Discord" in _said(result.stdout)
+        assert "Nothing has been changed." in _said(result.stdout)
         assert (down.stack / ".deploy-previous-tag").read_text() == f"sha-{down.commits.plain}\n"
         assert down.calls() == []
 
@@ -199,12 +196,6 @@ class TestWhileTheGatewayIsDown:
 
         assert result.returncode == 3, result.stdout + result.stderr
         assert (down.stack / ".deploy-previous-tag").read_text() == f"sha-{previous}\n"
-
-    def test_does_not_warn_of_a_target_that_knows_discord_outages(self, down: Box) -> None:
-        result = down.run(down.commits.plain, "--without-discord")
-
-        assert result.returncode == 3, result.stdout + result.stderr
-        assert "from before Discord outages were told apart" not in _said(result.stdout)
 
     def test_a_crash_looping_build_is_not_taken_for_one_waiting(self, down: Box) -> None:
         """Between its start and its stop it answers like a build waiting on Discord."""
