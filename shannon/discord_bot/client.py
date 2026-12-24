@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Protocol
 
 import discord
 from discord import app_commands
+from discord.http import HTTPClient, Route
 
 from shannon.discord_bot.capture import (
     CapturedMessage,
@@ -70,6 +72,45 @@ def build_intents(*, capture_messages: bool = False) -> discord.Intents:
     return intents
 
 
+def reopen_the_global_gate_when_cancelled(http: HTTPClient) -> None:
+    """Make a cancelled REST call leave Discord reachable for every call after it (#290).
+
+    On a global 429, discord.py 2.7.1 shuts a gate every request waits at, sleeps out the limit,
+    and opens the gate again, with no try/finally. A call cancelled during that sleep leaves it
+    shut, and every later request waits there until a restart, while the websocket, and so
+    `/health`, stays up. The delivery worker's deadline cancels writes, so one deadline inside
+    such a sleep would stop every thread post, edit and lookup, and hang every slash command that
+    makes one before it replies, as `/refresh` and `/regenerate` do.
+
+    So a cancelled call opens the gate again, if it is still shut, and stays cancelled: nothing it
+    was sending lands late or twice. Only a cancel: the sleep is the one thing between shutting
+    and opening, and nothing else can come out of it, so any other error leaves the gate alone.
+
+    The gate opens at once, before the limit is over, and whichever call was cancelled: the one
+    that shut it, one waiting at it, or one already past it while another sleeps out the limit.
+    The requests waiting then go out early, meet the limit again and are retried by discord.py.
+    Each of those 429s counts towards the invalid requests Discord tolerates, which is a cost the
+    issue accepted: telling which call shut the gate would mean reaching further into discord.py.
+
+    Wraps the method on this one client: discord.py's own calls look it up on the instance, so
+    every one of them, the login included, goes through this. Delete it once discord.py opens the
+    gate in a `finally`; the control test in tests/unit/discord_bot/test_client.py says when.
+    """
+    request = http.request
+
+    @functools.wraps(request)
+    async def cancelled_or_not(route: Route, **kwargs: object) -> object:
+        try:
+            return await request(route, **kwargs)  # type: ignore[arg-type]
+        except asyncio.CancelledError:
+            gate = http._global_over  # pyright: ignore[reportPrivateUsage]
+            if not gate.is_set():
+                gate.set()
+            raise
+
+    http.request = cancelled_or_not  # type: ignore[method-assign]
+
+
 class ShannonBot(discord.Client):
     """Slash commands only, so a bare Client with a command tree is enough.
 
@@ -93,6 +134,7 @@ class ShannonBot(discord.Client):
                 everyone=False, roles=True, users=True, replied_user=False
             ),
         )
+        reopen_the_global_gate_when_cancelled(self.http)
         self.tree = app_commands.CommandTree(self)
         # Assignment is how discord.py documents installing this, and mypy has no way to say so.
         self.tree.on_error = self._command_failed  # type: ignore[method-assign]
