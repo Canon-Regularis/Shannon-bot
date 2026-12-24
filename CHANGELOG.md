@@ -9437,3 +9437,52 @@ feature end to end rather than assuming a predecessor the file never recorded.
   a global 429 and is cancelled mid-sleep leaves the next request getting through, and the same
   steps on discord.py's own client still wedge, so the test says when the fix can go. A pin fails
   first if discord.py renames the gate. A 404 leaves a gate another request shut alone.
+
+## A stopped deploy is finished or undone
+
+- **`deploy.sh` runs detached** (#325). It used to run on the ssh terminal, so a dropped session
+  or Ctrl-C stopped it wherever it was: after the checkout, after `.env` was pinned, between
+  migrating and swapping, halfway through its own rollback. It now runs in a session of its own
+  and writes to `/var/log/shannon-deploy-<time>-<pid>.log`, which the terminal only follows.
+  Ctrl-C or a dropped session stops the following, and the deploy carries on: Ctrl-C on a
+  terminal exits 130 with `The deploy carries on`, and a dropped session shows ssh's own 255.
+- **A deploy stopped halfway keeps a record, and one command finishes or undoes it.**
+  `.deploy-run/` holds the step it had reached and what it found at the start, written before
+  each step that changes something. `/opt/shannon/.deploy-run/deploy.sh --resume` carries on from
+  that step, its own rollback included. `--abort` puts back the build, `.deploy-previous-tag` and
+  the clone, and `.env` (pinned to the old commit from the swap step on), and exits
+  1, as a rollback does. It refuses, exit 2, when the old build could not start again: from the
+  migrate step on, the database is past it or it is not in the clone; from the swap on, nothing was
+  running before. Both use only the record. A re-run used to read the build to go back to from
+  `/health`, which by then could be the new one. A `--resume` from between the queue wait and the
+  swap waits for the queue again, and stops with exit 2, the record kept, if it stays busy. Every
+  deploy refuses while a record waits.
+- **Older copies of the script are kept out of a stopped deploy.** They know nothing of the record,
+  and one could act around it: a `--rollback` from the clone, after a deploy of an older commit
+  was stopped past the pin, found the old build answering, said `Nothing to do` and exited 0, with
+  `.env` naming the build the next restart would bring up. While a record waits, `.deploy.lock` is
+  a symlink to `.deploy-run`, so every older copy stops at its lock with `Is a directory`, before
+  changing anything.
+- **A copy that knows the record carries out the run.** The target's own copy takes over only if it
+  reads the same record. For a target from before #325 this copy carries out the rest itself, with
+  that commit's `compose.prod.yaml` and `Caddyfile`. So a run this copy carries out no longer warns
+  of a target whose copy counts Discord: that copy no longer checks the new build. A run started
+  from a clone still on an older commit is handed over as before.
+- **A failed pull, a queue that does not go quiet and a failed migrate step put the clone back,**
+  and the migrate step `.deploy-previous-tag` too, so their `Nothing has been changed` is true. A
+  migration that got part way, to a revision the old build does not have, exits 2 and says so: the
+  old build still serves, but could not restart. In a run an older copy started, a refusal before
+  the record says the clone has moved and how to put it back, instead of `Nothing has been changed`.
+- **A failure after the record exists exits 2,** with the two commands, not 1, which says nothing
+  was changed.
+- **Tests stop it at every step.** `tests/unit/test_an_interrupted_deploy.py` stops a deploy at
+  each step, by a power cut and by `kill`, and checks that `--resume` deploys and `--abort` puts
+  the box back as it was. It also covers a stop during the rollback and during an abort, a
+  half-done checkout, runs started by the copies from before #323 and #325, a hand-over to a newer
+  copy, and the watching stopped by a hang-up, Ctrl-C or closed pipes. The fake box's `docker`
+  and `curl` can stop or hold the run at a chosen call. It gains a `setsid` for macOS, and its
+  `jq`, `date`, `id`, `sleep` and `flock` are now sh, which keeps each run about a second faster.
+- **The runbook, README, INSTALLATION and `scripts/README.md` describe the new behaviour.**
+  Scenario D's *The deploy was interrupted* is now two commands and a few notes, in place of a
+  four-step diagnosis. That diagnosis stays only for a run carried out wholly by copies from before
+  #325, which keeps no record, and is the only run that still needs `tmux`.

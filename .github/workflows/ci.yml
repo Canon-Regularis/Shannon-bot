@@ -419,7 +419,10 @@ jobs:
       # One system failing should not hide the result for the others.
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        # macos-15 rather than macos-latest: on 23 and 24 December 2026 GitHub never gave a
+        # macos-latest job a runner, five times in a row on one pull request, and a pinned image
+        # may come from a less busy pool. Back to macos-latest once that stops.
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
     defaults:
       run:
         # Every step below runs inside the shell, as a developer's would: its hook has synced

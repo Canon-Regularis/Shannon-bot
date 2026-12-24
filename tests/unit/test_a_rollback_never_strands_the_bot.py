@@ -106,8 +106,8 @@ class TestGoingBackByHandAcrossAMigration:
         result = newer.run(*args)
 
         assert result.returncode == 1, result.stdout + result.stderr
-        assert f"the database is at revision 0002, which {old} does not have" in result.stderr
-        assert "Nothing has been changed." in result.stderr
+        assert f"the database is at revision 0002, which {old} does not have" in result.stdout
+        assert "Nothing has been changed." in result.stdout
         assert newer.head() == new
         assert newer.tag() == f"sha-{new}"
         assert newer.up() == new
@@ -125,7 +125,7 @@ class TestGoingBackByHandAcrossAMigration:
         assert result.returncode == 1, result.stdout + result.stderr
         assert (
             f"the database cannot be read, and the running build is at revision 0002, which {old}"
-            " does not have" in result.stderr
+            " does not have" in result.stdout
         )
         assert newer.head() == new
         assert newer.tag() == f"sha-{new}"
@@ -158,10 +158,10 @@ class TestGoingBackByHandAcrossAMigration:
         result = newer.run(old, env={"SHANNON_DEPLOY_REEXEC": "1"})
 
         assert result.returncode == 1, result.stdout + result.stderr
-        assert f"the database is at revision 0002, which {old} does not have" in result.stderr
-        assert "Nothing has been changed." not in result.stderr
-        assert f"already\n    moved the clone to {old}" in result.stderr
-        assert f"git -C {newer.stack} checkout --detach {new}\x1b" in result.stderr
+        assert f"the database is at revision 0002, which {old} does not have" in result.stdout
+        assert "Nothing has been changed." not in result.stdout
+        assert f"already\n    moved the clone to {old}" in result.stdout
+        assert f"git -C {newer.stack} checkout --detach {new}\x1b" in result.stdout
         assert newer.tag() == (f"sha-{new}" if pinned else "")
         assert newer.up() == (new if answering else "")
         assert newer.database() == "0002"

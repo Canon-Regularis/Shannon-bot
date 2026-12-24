@@ -33,12 +33,14 @@ requirements.audit.txt
 *.swp
 .DS_Store
 
-# Written into the clone on the server by scripts/deploy.sh: the flock target, and the tag to go
-# back to. They are facts about one box rather than about the code, and a deploy that has just
-# refused sends somebody to read `git status` in that directory — which is the worst moment to
-# hand them two untracked files that are not the problem.
+# Written into the clone on the server by scripts/deploy.sh: the flock target, the tag to go back
+# to, and the record of a deploy that has not finished (which also ignores itself, for older
+# commits whose .gitignore predates it). They are facts about one box rather than about the
+# code, and a deploy that has just refused sends somebody to read `git status` in that directory,
+# which is the worst moment to hand them untracked files that are not the problem.
 .deploy.lock
 .deploy-previous-tag
+.deploy-run/
 
 # Left in the checkout by `nix develop`: its virtual environments, its uv cache and its database.
 # Plus direnv's cache, for anybody who enters the shell through one, and the links `nix build`

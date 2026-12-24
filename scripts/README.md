@@ -115,11 +115,22 @@ ssh root@<host> /opt/shannon/scripts/deploy.sh <commit>     # a named commit
 ssh root@<host> /opt/shannon/scripts/deploy.sh --rollback   # the previous build
 ```
 
+It runs in the background, in a session of its own, and writes everything it says to
+`/var/log/shannon-deploy-<time>-<pid>.log`. What the terminal shows is that log, followed, so a
+dropped ssh session or Ctrl-C stops only the watching, and ssh exits 255: the deploy carries on,
+unless the clone is on a commit from before #325. Such a copy runs on the terminal as before until
+its checkout, and for the whole run if the target is from before #325 too ("Started by an older
+copy" in [docs/recovery.md](../docs/recovery.md#the-deploy-was-interrupted)). Follow it again with
+`tail -n +1 -f /var/log/shannon-deploy-latest.log` (see
+[A deploy that was stopped](#a-deploy-that-was-stopped)).
+
 | Option | What it does |
 | --- | --- |
 | `--force` | Redeploys a commit that is already running and healthy. If deliveries are still leased after the two-minute wait (step 6), it carries on instead of refusing. |
 | `--no-wait` | Skips the wait in step 6 altogether. |
 | `--without-discord` | Deploys even though the running build is not connected to Discord's gateway (step 1). It does not get past Discord's API not answering. |
+| `--resume` | Finishes a deploy that was stopped before it finished, from the step it had reached. Run as `/opt/shannon/.deploy-run/deploy.sh --resume`. |
+| `--abort` | Undoes a deploy that was stopped before it finished. Run as `/opt/shannon/.deploy-run/deploy.sh --abort`. |
 
 A delivery is one GitHub webhook event, stored as a row in `webhook_events`. While the worker
 handles a delivery it holds a lease on it: the row is marked `PROCESSING` and no other worker
@@ -133,9 +144,9 @@ The script does these steps in order:
    nor could the old one a rollback starts. If the running build reaches its database and runs its
    worker but is not connected to Discord, it stops too, unless `--without-discord`: while the
    gateway is down, no build can pass the check in step 9. Where `.env` has no bot token, it asks
-   neither. The copy of the script it re-runs after the checkout (step 4) takes this answer and
-   does not ask again. When the copy that started the run is from before this check, the re-run
-   copy asks instead, and a refusal then says the clone has already moved.
+   neither. The answer goes into the run's record, and nothing later asks again. When the copy
+   that started the run is from before this check, the copy it hands the run to after the
+   checkout (step 4) asks instead, and a refusal then says the clone has already moved.
 2. Resolves the target commit. It stops if that commit is already running and healthy, or
    already running and only waiting on Discord, unless `--force`. It also stops, having changed nothing, if the database is at a revision the target
    has no migration file for: going back across a migration needs a schema downgrade first. When
@@ -146,17 +157,25 @@ The script does these steps in order:
    common failure.** No image means one of three things: CI has not finished, CI was red and
    published nothing, or the GHCR token has expired. Before this check, all three looked like "the
    deploy did not work". None of them is a reason to touch a running bot. When the script stops
-   here, it has changed nothing.
-4. Checks out the target commit, so `compose.prod.yaml`, the `Caddyfile` and this script all come
-   from that commit. Then it hands over to a copy of itself, so it does not read on past its own
-   edited file.
-5. Pulls the image. If the pull fails, nothing has changed yet.
+   here, it has changed nothing, unless an older copy started the run: that copy has already
+   checked the clone out, and the message gives the `git checkout` that puts it back.
+4. Starts the run's record in `/opt/shannon/.deploy-run/`, then checks out the target commit, so
+   `compose.prod.yaml` and the `Caddyfile` come from that commit. It runs from a copy of itself
+   throughout, so the checkout never edits the file it is reading. If the target's own copy of
+   the script reads the same record and is not this same copy, newer or older, it hands the rest
+   of the run to that copy. A copy from before #325 knows nothing of the record, so this copy
+   carries out the rest itself.
+5. Pulls the image. If the pull fails, it checks the clone back out where it was, and nothing has
+   changed.
 6. Waits up to two minutes until `webhook_events` has nothing in `PROCESSING` with a live lease.
-   This way the restart strands no deliveries. If the queue does not go quiet, it refuses to go
-   on, unless `--force`.
+   This way the restart strands no deliveries. If the queue does not go quiet, it puts the clone
+   back and refuses to go on, unless `--force`. A `--resume` of a run stopped after this step and
+   before the swap waits again, since the queue may have filled meanwhile, with the flags the run
+   was started with. If it does not go quiet, the resume stops with exit 2 and the record kept; the
+   old build still runs, so run the `--resume` again later, or `--abort`.
 7. Pins the tag in `.env`, then runs `alembic upgrade head` as its own step, not as a dependency
-   of `up`. If the migration fails, the script says so in one line, puts the `.env` tag back, and
-   the old container keeps serving.
+   of `up`. If the migration fails, the script says so in one line, puts `.env`,
+   `.deploy-previous-tag` and the clone back, and the old container keeps serving.
 8. Runs `up -d`, then recreates the `caddy` container on every deploy. A checkout replaces the
    Caddyfile, and Docker still holds the old one, so recreating is what makes the target commit's
    Caddyfile live. A Caddyfile edited by hand on the box also goes live at this point.
@@ -168,14 +187,43 @@ The script does these steps in order:
    with only `bot` false for the last 30 seconds in a row, and no build was connected at the start
    (it was started with `--without-discord`, or nothing healthy was running), it keeps the new
    build and exits 3. If the running build was connected at the start, a new build that never
-   connects is taken to be at fault. With `--without-discord`, step 2 also warns of a target whose
-   own copy of this script is from before this: that copy runs this step, counts Discord, and
-   rolls back while Discord is down.
+   connects is taken to be at fault.
 10. On failure, it saves the app logs to `/var/log/shannon-failed-<commit>.log` and prints the
     last forty lines. If the previous build has the database's revision, it puts the previous
     image back and checks that it is healthy. If the old build then waits only on Discord, it says
     so. If the previous build lacks the revision, it prints `NOT ROLLING BACK` and leaves the new
     build running, because the old image could not start.
+
+## A deploy that was stopped
+
+Once it runs detached, only `kill <pid>`, a crash or the box going down stop a deploy halfway; its
+log says the pid near the top (`the deploy runs as pid`), and so does the first word of
+`/opt/shannon/.deploy-run/lock`, or of `/opt/shannon/.deploy.lock` before the run has kept its
+record. It stops once the command it was waiting on, such as a `docker compose up`, has ended. The
+record stays in `/opt/shannon/.deploy-run/`, and every deploy refuses until it is finished or
+undone:
+
+```bash
+ssh root@<host> /opt/shannon/.deploy-run/deploy.sh --resume   # finish it
+ssh root@<host> /opt/shannon/.deploy-run/deploy.sh --abort    # undo it
+```
+
+`--resume` carries on from the step it had reached, its own rollback included, and exits as an
+uninterrupted deploy would; after a stopped `--abort` it finishes the abort, and exits as `--abort`
+does. `--abort` puts back the build that was running, `.deploy-previous-tag` and the clone, and
+exits 1. `.env` goes back to the tag it had if the deploy stopped before its swap step, and is
+pinned to `sha-<old commit>` from the swap step on, as a rollback does. It refuses, exit 2, when the
+old build could not start again: from the migrate step on, the database is at a revision the old
+commit does not have or the old commit is not in the clone; from the swap on, nothing was running
+before. It exits 2 too if the old build does not come back, and 1 if it comes back waiting only on
+Discord. Both use what the record says, never `/health`, which may already show the new build.
+
+Use the copy in `.deploy-run/`: the clone may be on an older commit, whose copy knows neither
+option. While a deploy runs or a stopped one waits, every copy from before this stops before
+changing anything: with `.deploy.lock: Is a directory` once the run has kept its record, or before
+that with its own `another deploy is already running in /opt/shannon`. That is what keeps an older
+copy from acting as if nothing were stopped.
+[docs/recovery.md](../docs/recovery.md#the-deploy-was-interrupted) has the details.
 
 ## What it cannot do
 
