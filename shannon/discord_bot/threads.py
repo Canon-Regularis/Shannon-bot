@@ -551,11 +551,11 @@ class DiscordThreadGateway:
         and no owner until its own event arrives, while the client still reports itself ready, and
         a member fetched against one holds nothing, which would read as a lost role.
 
-        The WAIT is limited, never discord.py's request. Cancelling that request can interrupt
-        discord.py while it sleeps out a global rate limit, and it reopens the gate for every other
-        request only once that sleep ends, so one cancelled lookup would leave the whole bot unable
-        to reach Discord until a restart. A lookup that runs out of time is left to finish on its
-        own instead, and its answer goes unread.
+        The WAIT is limited, never discord.py's request. A request cancelled at any point while a
+        global rate limit is being slept out, by itself or by another request, makes the client
+        open discord.py's gate at once (#290), so the requests behind it go out before the limit
+        is over and meet it again. A lookup that runs out of time is left to finish on its own
+        instead, and its answer goes unread.
         """
         self._require_a_connection()
         guild = self._client.get_guild(guild_id)

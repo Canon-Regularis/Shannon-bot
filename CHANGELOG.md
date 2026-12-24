@@ -9416,6 +9416,28 @@ feature end to end rather than assuming a predecessor the file never recorded.
   a redirect, also between outage passes. The client tests pin the status each catch-all error
   carries. The container test pins the flusher's window to the queue's, at two settings.
 
+## A cancelled Discord write no longer wedges the bot
+
+- **A write cancelled while discord.py sleeps out a global rate limit leaves Discord reachable**
+  (#290). discord.py 2.7.1 shuts a gate every request waits at, sleeps out the limit and opens it
+  again, with no `try`/`finally`. The delivery worker's 60-second deadline cancels writes, so one
+  deadline inside that sleep left the gate shut, and every later thread post, edit and lookup
+  waited for good. So did every slash command that makes one before it replies, such as
+  `/refresh` and `/regenerate`. `/health` stayed green because the websocket was up.
+- **The client now opens the gate again when a request is cancelled,** if it is still shut, and the
+  request stays cancelled, so nothing lands late or twice. Only a cancel does: any other error
+  leaves the gate alone.
+- **The gate opens before the limit is over.** Any cancelled request opens it, not only the one
+  that shut it, so what was waiting goes out early, meets the limit again and is retried. Those
+  extra 429s are the cost #290 accepted.
+- **The member lookup is still never cancelled,** because a cancel would now open the gate early
+  for everyone. Its docstring says so.
+- **For whoever deploys it.** Nothing. No setting and no migration.
+- **Tests.** discord.py's real HTTP client talks to a fake Discord on loopback: a write that meets
+  a global 429 and is cancelled mid-sleep leaves the next request getting through, and the same
+  steps on discord.py's own client still wedge, so the test says when the fix can go. A pin fails
+  first if discord.py renames the gate. A 404 leaves a gate another request shut alone.
+
 ## A stopped deploy is finished or undone
 
 - **`deploy.sh` runs detached** (#325). It used to run on the ssh terminal, so a dropped session
