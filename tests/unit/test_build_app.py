@@ -28,6 +28,7 @@ from shannon.container import Container
 from shannon.db.session import POOL_TIMEOUT_SECONDS
 from shannon.discord_bot.client import ExplainError, ShannonBot
 from shannon.main import HTTP_GRACE_SECONDS, build_app, configure_logging, run
+from shannon.services.transcripts.log import ConversationLog
 
 SETTINGS = Settings(github_webhook_secret=SecretStr("x"))
 
@@ -152,6 +153,33 @@ class TestTheThreadDeleteListener:
         await built[0].on_guild_channel_delete(_GoneChannel(99))
 
         assert letting_go == [99], "a deleted channel never reached the container"
+
+    async def test_a_new_session_reaches_the_conversation_log(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Issue #306. A thread or channel deleted while the bot was away is announced by nothing
+        else."""
+        built: list[ShannonBot] = []
+        asked: list[None] = []
+        real = ShannonBot
+
+        def remember(*, explain_error: ExplainError, capture_messages: bool = False) -> ShannonBot:
+            bot = real(explain_error=explain_error, capture_messages=capture_messages)
+            built.append(bot)
+            return bot
+
+        async def record(self: ConversationLog) -> None:
+            asked.append(None)
+
+        monkeypatch.setattr(shannon.main, "ShannonBot", remember)
+        monkeypatch.setattr(ConversationLog, "check_the_logged_threads", record)
+
+        build_app(SETTINGS)
+
+        assert len(built) == 1, "build_app made no bot"
+        await built[0].on_ready()
+
+        assert asked == [None], "a new session never reached the conversation log"
 
 
 class TestStartingTheProcess:

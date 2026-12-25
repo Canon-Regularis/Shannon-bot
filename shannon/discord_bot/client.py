@@ -31,6 +31,7 @@ ExplainError = Callable[[BaseException], Panel]
 
 ThreadGone = Callable[[int], Awaitable[None]]
 ChannelGone = Callable[[int], Awaitable[None]]
+Connected = Callable[[], Awaitable[None]]
 
 # Deleting a channel deletes every thread in it, and discord.py dispatches an event for each at
 # once, each a transaction against the pool the delivery worker and every slash command share:
@@ -142,6 +143,7 @@ class ShannonBot(discord.Client):
         # Handed in after construction, as the command list is: what they call needs this client.
         self._thread_gone: ThreadGone | None = None
         self._channel_gone: ChannelGone | None = None
+        self._connected_hook: Connected | None = None
         self._letting_go = asyncio.Semaphore(LETTING_GO_AT_ONCE)
         self._capturing: CapturesMessages | None = None
         self._transcribing = asyncio.Semaphore(TRANSCRIBING_AT_ONCE)
@@ -191,6 +193,14 @@ class ShannonBot(discord.Client):
     def tell_when_a_thread_goes(self, gone: ThreadGone) -> None:
         self._thread_gone = gone
 
+    def tell_when_connected(self, connected: Connected) -> None:
+        """Called on each new session: at startup, and after a reconnect that could not resume.
+
+        Not on a resumed session, which Discord replays what was missed into. A new session
+        replays nothing, so whatever was deleted while the bot was away is told by nothing else.
+        """
+        self._connected_hook = connected
+
     async def setup_hook(self) -> None:
         """Register the installed commands with Discord, once, at startup.
 
@@ -209,6 +219,18 @@ class ShannonBot(discord.Client):
     async def on_ready(self) -> None:
         self._connected = True
         logger.info("connected to Discord as %s", self.user)
+        if self._connected_hook is None:
+            return
+        try:
+            await self._connected_hook()
+        except Exception as error:
+            # As in `on_guild_channel_delete`: one line, no traceback, never silence. The next new
+            # session tries again.
+            logger.warning(
+                "could not check the logged threads against Discord, so one deleted while the "
+                "bot was away may still be logged: %r",
+                error,
+            )
 
     async def on_resumed(self) -> None:
         """A reconnection that resumes an existing session sends this and no READY.

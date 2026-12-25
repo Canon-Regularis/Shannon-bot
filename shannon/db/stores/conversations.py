@@ -6,11 +6,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import ColumnElement, exists, func, select, text, true, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from shannon.db.models import LoggedConversation, LoggedMessage
+from shannon.db.models import LoggedConversation, LoggedMessage, TrackedItem
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,12 +45,25 @@ class ConversationStore:
 
         A partial unique index over open conversations settles it, so two commands running
         together cannot both read nothing and both insert.
+
+        The channel is the one the item records for this thread, read in the same statement and
+        only while the item still points at the thread: a relocation landing in between leaves
+        it unknown rather than naming the new thread's channel. Issue #306.
         """
+        channel = (
+            select(TrackedItem.discord_channel_id)
+            .where(
+                TrackedItem.id == tracked_item_id,
+                TrackedItem.discord_thread_id == discord_thread_id,
+            )
+            .scalar_subquery()
+        )
         found: int | None = await self._session.scalar(
             pg_insert(LoggedConversation)
             .values(
                 tracked_item_id=tracked_item_id,
                 discord_thread_id=discord_thread_id,
+                discord_channel_id=channel,
                 started_by_discord_user_id=started_by,
                 started_at=now,
             )
@@ -125,26 +138,58 @@ class ConversationStore:
             .values(stopped_at=now)
         )
 
-    async def stop_for_items(
-        self, tracked_item_ids: Sequence[int], *, now: datetime
-    ) -> Sequence[int]:
-        """The same, for items that let go of their threads when a whole channel was deleted.
+    async def stop_for_channel(self, channel_id: int, *, now: datetime) -> Sequence[int]:
+        """End logging for every thread that was in a channel that has gone.
 
-        By item because that is what the caller has: the store that clears the pointers answers
-        with the items it cleared. The stopped threads come back for the in-memory set.
+        By the conversation's own channel, never the item's: a relocation moves the item to a
+        thread in another channel and leaves the conversation where it was. Issue #306. The
+        stopped threads come back for the in-memory set.
         """
-        if not tracked_item_ids:
-            return ()
         stopped = await self._session.scalars(
             update(LoggedConversation)
             .where(
-                LoggedConversation.tracked_item_id.in_(tracked_item_ids),
+                LoggedConversation.discord_channel_id == channel_id,
                 LoggedConversation.stopped_at.is_(None),
             )
             .values(stopped_at=now)
             .returning(LoggedConversation.discord_thread_id)
         )
         return list(stopped)
+
+    async def unplaced(self) -> Sequence[int]:
+        """The threads of conversations that do not know their channel and can still publish."""
+        return await self._threads_that_can_publish(LoggedConversation.discord_channel_id.is_(None))
+
+    async def can_publish(self) -> Sequence[int]:
+        """The threads of every conversation that can still publish, whether or not it knows its
+        channel: what a new session checks, since Discord replays nothing it missed."""
+        return await self._threads_that_can_publish(true())
+
+    async def _threads_that_can_publish(self, which: ColumnElement[bool]) -> Sequence[int]:
+        """Open, or stopped with something still waiting to be published.
+
+        A stopped conversation holding nothing publishes nothing, so where its thread was, and
+        whether that thread still stands, no longer matters.
+        """
+        holding = exists().where(LoggedMessage.conversation_id == LoggedConversation.id)
+        found = await self._session.scalars(
+            select(LoggedConversation.discord_thread_id)
+            .where(which, LoggedConversation.stopped_at.is_(None) | holding)
+            .distinct()
+            .order_by(LoggedConversation.discord_thread_id)
+        )
+        return list(found)
+
+    async def place(self, *, thread_id: int, channel_id: int) -> None:
+        """Write down the channel Discord says a thread is in, for the rows that did not know it."""
+        await self._session.execute(
+            update(LoggedConversation)
+            .where(
+                LoggedConversation.discord_thread_id == thread_id,
+                LoggedConversation.discord_channel_id.is_(None),
+            )
+            .values(discord_channel_id=channel_id)
+        )
 
     async def pending(self) -> Sequence[PendingBatch]:
         """Every conversation with messages waiting, and what the flush decision asks about it.

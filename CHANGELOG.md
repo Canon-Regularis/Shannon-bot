@@ -9486,3 +9486,39 @@ feature end to end rather than assuming a predecessor the file never recorded.
   Scenario D's *The deploy was interrupted* is now two commands and a few notes, in place of a
   four-step diagnosis. That diagnosis stays only for a run carried out wholly by copies from before
   #325, which keeps no record, and is the only run that still needs `tmux`.
+
+## A deleted channel stops only its own conversations
+
+- **Deleting a channel stops the conversations whose thread was in it, and no others** (#306). It
+  used to stop them by item, from the items whose thread was in the channel. `/set_channel` moves
+  an item to a new thread in another channel and leaves its open conversation on the old one, so
+  after a move that went wrong both ways. Deleting the channel the item moved out of left the
+  conversation armed against a dead thread, and the flusher still published words that were
+  deleted with the channel. Deleting the channel it moved into stopped the conversation in the old
+  thread, which still stands, and dropped what it was holding without a word.
+- **A conversation records the channel its thread is in,** written when logging starts, from the
+  item's channel while the item still points at that thread.
+- **A conversation that does not know its channel is asked about** when a channel is deleted:
+  Discord is asked where its thread is, the answer is written down, and one in the deleted channel
+  stops with the rest. A thread that has gone is forgotten.
+- **Each new session checks every logged thread that can still publish.** Discord replays
+  nothing it missed into one, so a thread or a channel deleted while the bot was away was
+  announced by nothing, and its conversation stayed armed for good. Now each connect that starts a
+  new session asks Discord whether each of those threads stands. One that has gone is forgotten,
+  and one that did not know its channel has it written down. Only a conversation that is open or
+  still holds messages is asked about, and an active thread is answered from the cache. The
+  flusher does not wait for this, so a batch already due when the process starts can go out first.
+- **Discord refusing or failing to answer is never read as gone.** The conversation is left as it
+  is, with a one-line warning, and asked about again at the next connect, or at the next deletion
+  if it still does not know its channel.
+- **For whoever deploys it.** Migration `0040` adds the column and fills it where the item still
+  points at the conversation's thread. The first connect after the deploy asks Discord about every
+  conversation that can still publish, so one the old code left armed against a deleted thread
+  stops then. A stopped conversation with nothing waiting is never asked about and may keep an
+  unknown channel for good, which is harmless.
+  No setting.
+- **Tests.** A conversation is started, its item relocated, then the old channel deleted: it stops
+  and its messages are gone. With the new channel deleted instead, it stays open and keeps them.
+  Both fail on the old code. Others cover the connect check, a row Discord answers for, one whose
+  thread has gone, one Discord refuses to look up, a relocation landing before the insert, the
+  client's new hook and its wiring, and the migration's fill.

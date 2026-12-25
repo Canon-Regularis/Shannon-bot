@@ -369,6 +369,59 @@ class TestACancelledWriteDuringAGlobalRateLimit:
             await http.close()
 
 
+class TestBeingToldItHasConnected:
+    """Issue #306. A new session replays nothing, so a thread or channel deleted while the bot was
+    away is announced by nothing, and the conversation log asks Discord itself on each connect."""
+
+    async def test_a_new_session_calls_it(self) -> None:
+        calls: list[None] = []
+
+        async def connected() -> None:
+            calls.append(None)
+
+        bot = ShannonBot(explain_error=lambda error: refused("no"))
+        bot.tell_when_connected(connected)
+
+        await bot.on_ready()
+
+        assert calls == [None]
+
+    async def test_a_resumed_session_does_not(self) -> None:
+        """Discord replays what a resumed session missed, so there is nothing to catch up on."""
+        calls: list[None] = []
+
+        async def connected() -> None:
+            calls.append(None)
+
+        bot = ShannonBot(explain_error=lambda error: refused("no"))
+        bot.tell_when_connected(connected)
+
+        await bot.on_resumed()
+
+        assert calls == []
+
+    async def test_nothing_wired_in_is_not_an_error(self) -> None:
+        await ShannonBot(explain_error=lambda error: refused("no")).on_ready()
+
+    async def test_a_failure_does_not_reach_discord_and_the_gateway_still_reads_as_up(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        async def refuses() -> None:
+            raise RuntimeError("the database went away")
+
+        bot = ShannonBot(explain_error=lambda error: refused("no"))
+        _pretend_the_cache_is_filled(bot)
+        bot.tell_when_connected(refuses)
+
+        with caplog.at_level("WARNING", logger="shannon.discord_bot.client"):
+            await bot.on_ready()
+
+        [record] = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert "the database went away" in record.getMessage()
+        assert record.exc_info is None
+        assert bot.gateway_is_up() is True
+
+
 class TestBeingToldAChannelHasGone:
     """The deletions Discord does not report one by one.
 

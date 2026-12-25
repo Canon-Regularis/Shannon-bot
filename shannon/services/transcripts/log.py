@@ -7,8 +7,9 @@ survive a restart, so the two have to move together and in one order.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
+from typing import Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -16,7 +17,7 @@ from shannon.db.stores.conversations import ConversationStore
 from shannon.db.stores.logged_messages import LoggedMessageStore
 from shannon.discord_bot.capture import CapturedMessage
 from shannon.discord_bot.panels import Panel
-from shannon.discord_bot.threads import PostsToThread
+from shannon.discord_bot.threads import FindsThreads, PostsToThread
 from shannon.domain.enums import ObjectType
 from shannon.domain.errors import ShannonError
 from shannon.services.locating import locate
@@ -53,13 +54,17 @@ STARTED = (
 STOPPED = "**Logging to GitHub is off.** Nothing said in this thread is published from now on."
 
 
+class TellsAndFindsThreads(PostsToThread, FindsThreads, Protocol):
+    """Saying that logging started or stopped, and asking which channel an old thread is in."""
+
+
 class ConversationLog:
     """The threads being captured, and the messages waiting to go out of them."""
 
     def __init__(
         self,
         sessionmaker: async_sessionmaker[AsyncSession],
-        threads: PostsToThread,
+        threads: TellsAndFindsThreads,
         *,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
@@ -216,15 +221,96 @@ class ConversationLog:
             await LoggedMessageStore(session).delete_for_threads(thread_ids)
         self._live.difference_update(thread_ids)
 
-    async def forget_items(self, tracked_item_ids: Sequence[int]) -> None:
-        """The same, for a whole channel's worth of threads going at once.
+    async def forget_channel(self, channel_id: int) -> None:
+        """The same, for every thread that was in a channel that has gone.
 
-        By item because the store that clears the thread pointers reports the items it cleared,
-        not the threads they were pointing at.
+        By the conversation's own channel, not by item: a relocation moves the item to a thread
+        in another channel and leaves the conversation on the old one. Matching on the item
+        missed the conversation of an item moved out of the channel and stopped one in a living
+        thread elsewhere for an item moved in. Issue #306.
+
+        A conversation that does not know its channel is asked about first, since one can have
+        started since the bot connected. Discord may still name the deleted channel from its
+        cache, and that answer is written down like any other, so the stop below finds it.
         """
+        gone, found = await self._ask_where(await self._threads_of(ConversationStore.unplaced))
         async with self._sessionmaker() as session, session.begin():
-            stopped = await ConversationStore(session).stop_for_items(
-                tracked_item_ids, now=self._now()
-            )
-            await LoggedMessageStore(session).delete_for_items(tracked_item_ids)
+            await self._settle(session, gone=gone, found=found)
+            stopped = await ConversationStore(session).stop_for_channel(channel_id, now=self._now())
+            await LoggedMessageStore(session).delete_for_channel(channel_id)
+        self._live.difference_update(gone)
         self._live.difference_update(stopped)
+
+    async def check_the_logged_threads(self) -> None:
+        """Ask Discord whether each thread that can still publish stands, and where.
+
+        Run each time the bot connects with a new session. Discord replays nothing it missed into
+        one, so a thread or a whole channel deleted while the bot was away is announced by
+        nothing else. A thread that has gone is forgotten here, as a deleted thread is. One that
+        stands and did not know its channel has it written down, so a later deletion finds it by
+        channel without asking; that covers the conversations #306 could not fill from the item.
+
+        Only a conversation that can still publish is asked about: one that is open, or stopped
+        with something still waiting. The transcript flusher does not wait for this, so a batch
+        already due when the process starts can go out first.
+        """
+        gone, found = await self._ask_where(await self._threads_of(ConversationStore.can_publish))
+        if not gone and not found:
+            return
+        async with self._sessionmaker() as session, session.begin():
+            await self._settle(session, gone=gone, found=found)
+        self._live.difference_update(gone)
+        if gone:
+            logger.info(
+                "%s logged threads went while the bot was away, so they stopped being logged",
+                len(gone),
+            )
+
+    async def _threads_of(
+        self, which: Callable[[ConversationStore], Awaitable[Sequence[int]]]
+    ) -> Sequence[int]:
+        async with self._sessionmaker() as session:
+            return await which(ConversationStore(session))
+
+    async def _ask_where(self, threads: Sequence[int]) -> tuple[list[int], dict[int, int]]:
+        """Which of these threads have gone, and which channel each of the rest is in.
+
+        Outside any transaction, since each answer is a Discord call; an active thread is in the
+        cache and costs none. Discord refusing or failing to answer is not read as gone, since
+        that would stop a living conversation and drop what it holds: the thread is left as it
+        is, to be asked about again.
+        """
+        gone: list[int] = []
+        found: dict[int, int] = {}
+        for thread_id in threads:
+            try:
+                where = await self._threads.channel_of(thread_id=thread_id)
+            except Exception as error:
+                # One line and no traceback: a thread the bot can no longer see is asked about
+                # again at every connect. `%r` because a bare TimeoutError says nothing through
+                # str().
+                logger.warning(
+                    "could not ask Discord which channel logged thread %s is in, so it is left "
+                    "as it is: %r",
+                    thread_id,
+                    error,
+                )
+                continue
+            if where is None:
+                gone.append(thread_id)
+            else:
+                found[thread_id] = where
+        return gone, found
+
+    async def _settle(
+        self, session: AsyncSession, *, gone: Sequence[int], found: dict[int, int]
+    ) -> None:
+        """Write down what Discord answered: where a thread is, or that it has gone.
+
+        Writing a channel down touches only the rows that did not know it.
+        """
+        conversations = ConversationStore(session)
+        for thread_id, where in found.items():
+            await conversations.place(thread_id=thread_id, channel_id=where)
+        await conversations.stop_for_threads(gone, now=self._now())
+        await LoggedMessageStore(session).delete_for_threads(gone)

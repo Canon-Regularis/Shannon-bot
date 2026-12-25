@@ -196,6 +196,45 @@ def test_a_proof_already_kept_is_not_backfilled_as_one_that_came_through_discord
     )
 
 
+def test_a_conversation_learns_its_channel_only_from_an_item_still_in_its_thread(
+    migration_url: str,
+) -> None:
+    """0040's fill. Issue #306.
+
+    A conversation whose item still points at its thread is in that item's channel. One whose
+    item has since moved to another thread is not, since a relocation leaves the conversation on
+    the old thread in the old channel. Filled from the item, the new channel would be named, and
+    a deleted channel would stop the wrong conversation, which is the bug. It stays unknown, and
+    the next channel deletion asks Discord.
+    """
+    config = alembic_config(migration_url)
+    command.upgrade(config, "0039")
+    for statement in (
+        "INSERT INTO repositories (id, github_repo_id, repo_name, repo_url, discord_guild_id) "
+        "VALUES (1, 10, 'octocat/hello', 'https://github.com/octocat/hello', 1)",
+        # Item 1 is still in thread 500, in channel 98. Item 2 was moved: it now points at
+        # thread 601 in channel 4242, and its conversation is on thread 600.
+        "INSERT INTO tracked_items (id, repository_id, github_object_id, github_object_type, "
+        "github_object_number, github_url, title, github_state, status, priority, "
+        "discord_thread_id, discord_channel_id) VALUES "
+        "(1, 1, 801, 'ISSUE', 1, 'https://github.com/octocat/hello/issues/1', 'One', 'open', "
+        "'BACKLOG', 'UNSET', 500, 98), "
+        "(2, 1, 802, 'ISSUE', 2, 'https://github.com/octocat/hello/issues/2', 'Two', 'open', "
+        "'BACKLOG', 'UNSET', 601, 4242)",
+        "INSERT INTO logged_conversations (id, tracked_item_id, discord_thread_id, "
+        "started_by_discord_user_id, started_at) VALUES (1, 1, 500, 7, now()), "
+        "(2, 2, 600, 7, now())",
+    ):
+        asyncio.run(_run(migration_url, statement))
+
+    command.upgrade(config, "head")
+
+    still_there = "SELECT discord_channel_id FROM logged_conversations WHERE id = 1"
+    moved_on = "SELECT discord_channel_id FROM logged_conversations WHERE id = 2"
+    assert asyncio.run(_run(migration_url, still_there)) == 98
+    assert asyncio.run(_run(migration_url, moved_on)) is None
+
+
 def test_migrations_roll_back(migration_url: str) -> None:
     config = alembic_config(migration_url)
     command.upgrade(config, "head")

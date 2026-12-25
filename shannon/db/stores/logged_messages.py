@@ -113,11 +113,9 @@ class LoggedMessageStore:
             return
         await self._delete_held_by(LoggedConversation.discord_thread_id.in_(thread_ids))
 
-    async def delete_for_items(self, tracked_item_ids: Sequence[int]) -> None:
-        """The same, for every conversation of these items."""
-        if not tracked_item_ids:
-            return
-        await self._delete_held_by(LoggedConversation.tracked_item_id.in_(tracked_item_ids))
+    async def delete_for_channel(self, channel_id: int) -> None:
+        """The same, for every conversation whose thread was in this channel."""
+        await self._delete_held_by(LoggedConversation.discord_channel_id == channel_id)
 
     async def _delete_held_by(self, conversations: ColumnElement[bool]) -> None:
         await self._session.execute(

@@ -16,15 +16,23 @@ from __future__ import annotations
 
 import logging
 from dataclasses import replace
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from shannon.container import _relocation
-from shannon.db.models import ChannelMapping, Repository, TrackedItem
+from shannon.db.models import (
+    ChannelMapping,
+    LoggedConversation,
+    LoggedMessage,
+    Repository,
+    TrackedItem,
+)
 from shannon.db.stores.channel_mappings import ChannelMappingStore
 from shannon.db.stores.user_links import UserLinkStore
+from shannon.discord_bot.capture import CapturedMessage
 from shannon.discord_bot.panels import Panel
 from shannon.domain.enums import ObjectType
 from shannon.domain.errors import NotRegisteredError, RepositoryMismatchError
@@ -42,6 +50,7 @@ from tests.fakes.github import FakeGitHubClient
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
 from tests.support.db import map_channel, register_repository
+from tests.support.stack import build_stack
 
 pytestmark = pytest.mark.integration
 
@@ -571,6 +580,89 @@ class TestTheOrdinaryDeliveryPath:
         assert result.thread_id == old
         assert result.displaced is None
         assert "Edited since" in threads.metadata_of(old)
+
+
+class TestAConversationLeftBehind:
+    """Issue #306. A relocation leaves an item's open conversation on its old thread, so a deleted
+    channel has to stop conversations by the channel their thread is in, not by the item.
+
+    Both fail on the code before #306, which matched the item: the item points at the new
+    channel, so deleting the old one stopped nothing and deleting the new one stopped this.
+    """
+
+    async def logging_then_moved(
+        self,
+        db_engine: AsyncEngine,
+        db_session: AsyncSession,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        registered: Repository,
+        threads: FakeThreadGateway,
+    ):
+        snapshot = an_issue()
+        container = build_stack(db_engine, threads=threads)
+        old = await strand_an_issue(db_sessionmaker, threads, snapshot)
+        await container.conversations.start(thread_id=old, by=555)
+        await container.conversations.capture(
+            CapturedMessage(
+                thread_id=old,
+                message_id=501,
+                author_id=77,
+                author_display_name="alice",
+                content="said before the move",
+                said_at=datetime(2026, 12, 24, 9, 0, tzinfo=UTC),
+                mentions={},
+            )
+        )
+        await remap(db_session, registered, ObjectType.ISSUE, channel_id=NEW)
+        outcome = await relocation_with(
+            db_sessionmaker, threads, github_with(issues=[snapshot])
+        ).relocate(guild_id=1, object_type=ObjectType.ISSUE, channel_id=NEW)
+        assert outcome.moved == 1
+        assert (await row_for(db_session, snapshot.number)).discord_channel_id == NEW
+        return container, old
+
+    async def test_deleting_the_channel_it_moved_out_of_stops_it_and_drops_its_words(
+        self,
+        db_engine: AsyncEngine,
+        db_session: AsyncSession,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        registered: Repository,
+        threads: FakeThreadGateway,
+    ) -> None:
+        """The words were deleted with the channel, and the thread was told that deleting a
+        message keeps it out. Left armed, the flusher would publish them."""
+        container, old = await self.logging_then_moved(
+            db_engine, db_session, db_sessionmaker, registered, threads
+        )
+
+        await container.forget_channel(OLD_ISSUES)
+
+        assert container.conversations.is_logging(old) is False
+        db_session.expire_all()
+        conversation = await db_session.scalar(select(LoggedConversation))
+        assert conversation is not None and conversation.stopped_at is not None
+        assert list(await db_session.scalars(select(LoggedMessage))) == []
+
+    async def test_deleting_the_channel_it_moved_into_leaves_the_old_thread_logging(
+        self,
+        db_engine: AsyncEngine,
+        db_session: AsyncSession,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        registered: Repository,
+        threads: FakeThreadGateway,
+    ) -> None:
+        """The old thread still stands, in a channel nobody deleted."""
+        container, old = await self.logging_then_moved(
+            db_engine, db_session, db_sessionmaker, registered, threads
+        )
+
+        await container.forget_channel(NEW)
+
+        assert container.conversations.is_logging(old) is True
+        db_session.expire_all()
+        conversation = await db_session.scalar(select(LoggedConversation))
+        assert conversation is not None and conversation.stopped_at is None
+        assert len(list(await db_session.scalars(select(LoggedMessage)))) == 1
 
 
 class TestTheWiring:
