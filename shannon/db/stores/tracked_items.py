@@ -328,8 +328,14 @@ class TrackedItemStore:
         it has already read. A board that has not changed since the last deploy still has to
         record its cards once, and every card on it sits in the branch that returns early
         without writing anything - so this cannot hang off a card having moved.
+
+        In id order, not the board's: each write locks its row until the poll commits, and
+        `hold_the_board` and `hold_every_item` take these rows in id order. Taken in the order the
+        board lists its cards, a poll could hold one row and wait on another a link or an
+        unregistration holds while it waits on the first, and Postgres would fail one of them.
+        Issue #307.
         """
-        for tracked_item_id, card_id in pairs.items():
+        for tracked_item_id, card_id in sorted(pairs.items()):
             await self._session.execute(
                 update(TrackedItem)
                 .where(TrackedItem.id == tracked_item_id)

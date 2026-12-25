@@ -77,7 +77,20 @@ class ThreadPointerStore:
 
         A row that remembers no channel is left alone: letting go of a thread that is still alive
         opens a second one beside it.
+
+        The rows are locked in id order first, as `hold_the_board` and `hold_every_item` take them.
+        The UPDATE alone locks them in the order it finds them, which changes every time a row is
+        written, so it could hold one row and wait on another that a link, an unregistration or a
+        poll holds while waiting on the first; Postgres would fail one of them, and this one is
+        never tried again. A row that joins the channel between the two statements is still
+        written out of order, as every row was before. Issue #307.
         """
+        await self._session.execute(
+            select(TrackedItem.id)
+            .where(TrackedItem.discord_channel_id == channel_id)
+            .order_by(TrackedItem.id)
+            .with_for_update(key_share=True)
+        )
         found = (
             await self._session.scalars(
                 update(TrackedItem)
