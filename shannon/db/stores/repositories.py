@@ -69,10 +69,12 @@ class RepositoryStore:
         are case-insensitive and the person typing one is not careful about it.
 
         Every match rather than the first. A pair can still be sitting in the table: one linked
-        before this check existed, or two servers that linked the same board at the same moment,
-        since this is a plain read with no lock behind it. Handing back whichever row the database
-        returned first would make that decision for the caller - which, for a credential, is the
-        decision that matters.
+        before this check existed, or by two servers at the same moment before #308, or by a link
+        made under an account's new login before the old row followed the rename. Two links at
+        once no longer make one: `assign` holds the board's lock (`db.locks.hold_board`) before it
+        asks this, so the second waits and then reads the first's row. Handing back whichever row
+        the database returned first would make that decision for the caller - which, for a
+        credential, is the decision that matters.
         """
         own_owner = func.split_part(Repository.repo_name, "/", 1)
         effective = func.lower(func.coalesce(Repository.project_owner, own_owner))

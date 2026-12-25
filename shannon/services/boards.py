@@ -21,6 +21,7 @@ from typing import Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from shannon.db.locks import hold_board
 from shannon.db.stores.repositories import RepositoryStore
 from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.domain.board import board_owner, named_column
@@ -147,10 +148,10 @@ class BoardStanding:
     # The asker's own GitHub login, where they have authorised in this server. Theirs to see.
     yours: str | None
     # Whether another server's repository mirrors the same board too. A pair linked before
-    # boards were told apart by whose they are can be in that state. So can two servers that
-    # link the same board at the same moment, because `assign`'s taken-check is an unlocked
-    # read. The poll reads such a board as nobody's - so saying it was read would be the one
-    # wrong answer here.
+    # boards were told apart by whose they are can be in that state, and so can two linked at the
+    # same moment before #308 made such links go one after the other, or a rename caught mid-way.
+    # The poll reads such a board as nobody's - so saying it was read would be the one wrong
+    # answer here.
     shared: bool = False
 
 
@@ -370,6 +371,14 @@ class BoardLinkingService:
             await items.hold_the_board(repository.id)
             read_as = repository.repo_name
             await session.refresh(repository, with_for_update={"key_share": True})
+
+            # Then the board itself, so two servers linking it at once go one after the other.
+            # Each holds only its own repository's rows, so without this neither saw the other's
+            # uncommitted link and both were told the board was theirs. Issue #308. Last, after
+            # the cards and the row every other path takes, so it waits on nothing that waits on
+            # it; and before the check below, whose next statement then sees the other link
+            # committed.
+            await hold_board(session, owner=owner, project_number=project_number)
 
             # After the board opened rather than before, so this only ever answers somebody who
             # can see the board for themselves - and it names nobody. The repository that has it
