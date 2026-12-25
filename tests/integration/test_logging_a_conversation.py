@@ -26,6 +26,8 @@ from shannon.discord_bot.capture import CapturedMessage
 from shannon.discord_bot.panels import Panel
 from shannon.domain.enums import ObjectType
 from shannon.services.locating import NotAnItemThreadError
+from shannon.services.sync.items import build_item_sync
+from shannon.services.sync.policies import IssuePolicy
 from shannon.services.transcripts.log import (
     AlreadyLoggingError,
     CannotLogError,
@@ -76,6 +78,30 @@ def a_message_in(thread_id: int) -> CapturedMessage:
 async def held(session: AsyncSession) -> list[LoggedMessage]:
     found = await session.scalars(select(LoggedMessage))
     return list(found)
+
+
+async def channel_of_item(session: AsyncSession) -> int:
+    """The channel the one mirrored item's thread is in."""
+    item = await session.scalar(select(TrackedItem))
+    assert item is not None and item.discord_channel_id is not None
+    return item.discord_channel_id
+
+
+async def the_conversation(session: AsyncSession) -> LoggedConversation:
+    session.expire_all()
+    row = await session.scalar(select(LoggedConversation))
+    assert row is not None
+    return row
+
+
+async def unplace(session: AsyncSession) -> None:
+    """Make every conversation one the migration could not fill: its channel not known."""
+    await session.execute(update(LoggedConversation).values(discord_channel_id=None))
+    await session.commit()
+
+
+# A channel nothing of ours was ever in.
+ELSEWHERE = 31_337
 
 
 class TestTurningItOn:
@@ -384,15 +410,12 @@ class TestWhenTheThreadGoes:
     async def test_a_whole_channel_going_stops_the_conversations_in_it(
         self, log: ConversationLog, thread_id: int, db_session: AsyncSession
     ) -> None:
-        """By item rather than by thread, because that is what deleting a channel answers with:
-        the store that clears the pointers reports the items, not the threads."""
         await log.start(thread_id=thread_id, by=WHO)
-        item = await db_session.scalar(select(TrackedItem))
-        assert item is not None
 
-        await log.forget_items([item.id])
+        await log.forget_channel(await channel_of_item(db_session))
 
         assert log.is_logging(thread_id) is False
+        assert (await the_conversation(db_session)).stopped_at is not None
 
     async def test_what_a_deleted_thread_was_holding_never_goes_out(
         self, log: ConversationLog, thread_id: int, db_session: AsyncSession
@@ -411,10 +434,8 @@ class TestWhenTheThreadGoes:
     ) -> None:
         await log.start(thread_id=thread_id, by=WHO)
         await log.capture(a_message_in(thread_id))
-        item = await db_session.scalar(select(TrackedItem))
-        assert item is not None
 
-        await log.forget_items([item.id])
+        await log.forget_channel(await channel_of_item(db_session))
 
         assert await held(db_session) == []
 
@@ -437,16 +458,335 @@ class TestWhenTheThreadGoes:
         await log.start(thread_id=thread_id, by=WHO)
         await log.capture(a_message_in(thread_id))
         await log.stop(thread_id=thread_id, by=LATER)
-        item = await db_session.scalar(select(TrackedItem))
-        assert item is not None
 
-        await log.forget_items([item.id])
+        await log.forget_channel(await channel_of_item(db_session))
 
         assert await held(db_session) == []
 
-    async def test_a_channel_holding_nothing_of_ours_is_silent(self, log: ConversationLog) -> None:
-        await log.forget_items([])
+    async def test_a_channel_holding_nothing_of_ours_is_silent(
+        self, log: ConversationLog, threads: FakeThreadGateway
+    ) -> None:
+        await log.forget_channel(ELSEWHERE)
         await log.forget_threads([])
+
+        assert threads.lookups == []
+
+
+class TestWhichChannelAConversationIsIn:
+    """Issue #306. A deleted channel stops conversations by the channel their own thread is in.
+
+    The item cannot answer it: a relocation moves the item to a thread in another channel and
+    leaves the conversation on the old one. `test_relocation.py` has the whole of that story.
+    """
+
+    async def test_a_conversation_records_the_channel_its_thread_is_in(
+        self, log: ConversationLog, thread_id: int, db_session: AsyncSession
+    ) -> None:
+        await log.start(thread_id=thread_id, by=WHO)
+
+        row = await the_conversation(db_session)
+        assert row.discord_channel_id == await channel_of_item(db_session)
+
+    async def test_a_relocation_landing_before_the_insert_leaves_the_channel_unknown(
+        self, log: ConversationLog, thread_id: int, db_session: AsyncSession
+    ) -> None:
+        """`start` reads the channel off the item in the insert itself, and only while the item
+        still points at the thread. Read after a relocation moved the item on, it would name the
+        NEW thread's channel, and a deleted channel would stop the wrong conversation again."""
+        item = await db_session.scalar(select(TrackedItem))
+        assert item is not None
+        await db_session.execute(
+            update(TrackedItem).where(TrackedItem.id == item.id).values(discord_thread_id=987_654)
+        )
+        await db_session.commit()
+
+        opened = await ConversationStore(db_session).start(
+            tracked_item_id=item.id,
+            discord_thread_id=thread_id,
+            started_by=WHO,
+            now=datetime(2026, 12, 24, tzinfo=UTC),
+        )
+        await db_session.commit()
+
+        assert opened is not None
+        assert (await the_conversation(db_session)).discord_channel_id is None
+
+    async def test_a_conversation_in_another_channel_is_left_alone(
+        self,
+        log: ConversationLog,
+        thread_id: int,
+        db_session: AsyncSession,
+        threads: FakeThreadGateway,
+    ) -> None:
+        await log.start(thread_id=thread_id, by=WHO)
+        await log.capture(a_message_in(thread_id))
+
+        await log.forget_channel(ELSEWHERE)
+
+        assert log.is_logging(thread_id) is True
+        assert (await the_conversation(db_session)).stopped_at is None
+        assert len(await held(db_session)) == 1
+        # It knows its channel, so Discord is not asked.
+        assert threads.lookups == []
+
+    async def test_one_that_does_not_know_whose_thread_has_gone_is_forgotten(
+        self,
+        log: ConversationLog,
+        thread_id: int,
+        db_session: AsyncSession,
+        threads: FakeThreadGateway,
+    ) -> None:
+        """Wherever its thread was, a thread that is gone has nothing left to capture, and what
+        it held was deleted with it."""
+        await log.start(thread_id=thread_id, by=WHO)
+        await log.capture(a_message_in(thread_id))
+        await unplace(db_session)
+        del threads.threads[thread_id]
+
+        await log.forget_channel(ELSEWHERE)
+
+        assert threads.lookups == [thread_id]
+        assert log.is_logging(thread_id) is False
+        assert (await the_conversation(db_session)).stopped_at is not None
+        assert await held(db_session) == []
+
+    async def test_one_that_does_not_know_and_was_in_the_deleted_channel_goes_with_it(
+        self,
+        log: ConversationLog,
+        thread_id: int,
+        db_session: AsyncSession,
+    ) -> None:
+        """Discord may still answer with the deleted channel for a moment, from its cache."""
+        await log.start(thread_id=thread_id, by=WHO)
+        await log.capture(a_message_in(thread_id))
+        await unplace(db_session)
+
+        await log.forget_channel(await channel_of_item(db_session))
+
+        assert log.is_logging(thread_id) is False
+        assert await held(db_session) == []
+
+    async def test_one_that_does_not_know_and_is_elsewhere_is_written_down_and_kept(
+        self,
+        log: ConversationLog,
+        thread_id: int,
+        db_session: AsyncSession,
+        threads: FakeThreadGateway,
+    ) -> None:
+        await log.start(thread_id=thread_id, by=WHO)
+        await log.capture(a_message_in(thread_id))
+        await unplace(db_session)
+
+        await log.forget_channel(ELSEWHERE)
+
+        row = await the_conversation(db_session)
+        assert row.discord_channel_id == await channel_of_item(db_session)
+        assert row.stopped_at is None
+        assert log.is_logging(thread_id) is True
+        assert len(await held(db_session)) == 1
+
+        # Written down, so the next deletion does not ask again.
+        await log.forget_channel(ELSEWHERE)
+        assert threads.lookups == [thread_id]
+
+    async def test_a_stopped_one_holding_nothing_is_not_asked_about(
+        self,
+        log: ConversationLog,
+        thread_id: int,
+        db_session: AsyncSession,
+        threads: FakeThreadGateway,
+    ) -> None:
+        """It publishes nothing, so where its thread was no longer matters."""
+        await log.start(thread_id=thread_id, by=WHO)
+        await log.stop(thread_id=thread_id, by=LATER)
+        await unplace(db_session)
+
+        await log.forget_channel(ELSEWHERE)
+
+        assert threads.lookups == []
+
+    async def test_a_stopped_one_still_holding_messages_is_asked_about(
+        self,
+        log: ConversationLog,
+        thread_id: int,
+        db_session: AsyncSession,
+        threads: FakeThreadGateway,
+    ) -> None:
+        """The flusher reads a stopped conversation as due, so what it holds would go out."""
+        await log.start(thread_id=thread_id, by=WHO)
+        await log.capture(a_message_in(thread_id))
+        await log.stop(thread_id=thread_id, by=LATER)
+        await unplace(db_session)
+        del threads.threads[thread_id]
+
+        await log.forget_channel(ELSEWHERE)
+
+        assert threads.lookups == [thread_id]
+        assert await held(db_session) == []
+
+    async def test_a_refused_lookup_leaves_it_and_the_rest_still_goes(
+        self,
+        log: ConversationLog,
+        thread_id: int,
+        db_session: AsyncSession,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        threads: FakeThreadGateway,
+        issue_event,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A refusal is not gone: read as gone, it would stop a living conversation and drop
+        what it holds. It is asked again at the next deletion."""
+        await log.start(thread_id=thread_id, by=WHO)
+        await log.capture(a_message_in(thread_id))
+        await unplace(db_session)
+        issue = await build_item_sync(db_sessionmaker, threads, IssuePolicy()).sync(
+            issue_event("opened")
+        )
+        assert issue.thread_id is not None
+        await log.start(thread_id=issue.thread_id, by=WHO)
+        issues_channel = threads.threads[issue.thread_id].channel_id
+        threads.refuses_every_lookup = True
+
+        with caplog.at_level("WARNING", logger="shannon.services.transcripts.log"):
+            await log.forget_channel(issues_channel)
+
+        assert log.is_logging(thread_id) is True
+        assert log.is_logging(issue.thread_id) is False
+        assert len(await held(db_session)) == 1
+        [record] = [r for r in caplog.records if "could not ask Discord" in r.getMessage()]
+        assert str(thread_id) in record.getMessage()
+        assert record.exc_info is None, "asked again at every connect, so no traceback each time"
+
+
+class TestAskingWhenTheBotConnects:
+    """Discord replays nothing into a new session, so a thread or channel deleted while the bot
+    was away is announced by nothing. The connect asks instead, and writes down the channel of a
+    conversation #306 could not fill from its item."""
+
+    async def test_one_whose_thread_went_while_the_bot_was_away_is_forgotten(
+        self,
+        log: ConversationLog,
+        thread_id: int,
+        db_session: AsyncSession,
+        threads: FakeThreadGateway,
+    ) -> None:
+        await log.start(thread_id=thread_id, by=WHO)
+        await log.capture(a_message_in(thread_id))
+        await unplace(db_session)
+        del threads.threads[thread_id]
+
+        await log.check_the_logged_threads()
+
+        assert log.is_logging(thread_id) is False
+        assert (await the_conversation(db_session)).stopped_at is not None
+        assert await held(db_session) == []
+
+    async def test_a_restart_does_not_arm_it_again(
+        self,
+        log: ConversationLog,
+        thread_id: int,
+        db_session: AsyncSession,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        threads: FakeThreadGateway,
+    ) -> None:
+        await log.start(thread_id=thread_id, by=WHO)
+        await unplace(db_session)
+        del threads.threads[thread_id]
+        await log.check_the_logged_threads()
+
+        fresh = ConversationLog(db_sessionmaker, threads)
+        await fresh.reload()
+
+        assert fresh.is_logging(thread_id) is False
+
+    async def test_one_whose_thread_stands_has_its_channel_written_down(
+        self,
+        log: ConversationLog,
+        thread_id: int,
+        db_session: AsyncSession,
+        threads: FakeThreadGateway,
+    ) -> None:
+        await log.start(thread_id=thread_id, by=WHO)
+        await log.capture(a_message_in(thread_id))
+        await unplace(db_session)
+
+        await log.check_the_logged_threads()
+
+        row = await the_conversation(db_session)
+        assert row.discord_channel_id == await channel_of_item(db_session)
+        assert row.stopped_at is None
+        assert log.is_logging(thread_id) is True
+        assert len(await held(db_session)) == 1
+
+        # A deletion after that finds it by channel and asks nothing.
+        await log.forget_channel(await channel_of_item(db_session))
+        assert threads.lookups == [thread_id]
+        assert log.is_logging(thread_id) is False
+
+    async def test_one_that_knows_its_channel_is_forgotten_too_if_its_thread_went(
+        self,
+        log: ConversationLog,
+        thread_id: int,
+        db_session: AsyncSession,
+        threads: FakeThreadGateway,
+    ) -> None:
+        """Its channel deleted while the bot was away is never reported, so knowing the channel
+        does not help: only asking whether the thread stands does."""
+        await log.start(thread_id=thread_id, by=WHO)
+        await log.capture(a_message_in(thread_id))
+        del threads.threads[thread_id]
+
+        await log.check_the_logged_threads()
+
+        assert log.is_logging(thread_id) is False
+        assert await held(db_session) == []
+
+    async def test_one_that_stands_and_knows_its_channel_is_left_as_it_is(
+        self,
+        log: ConversationLog,
+        thread_id: int,
+        db_session: AsyncSession,
+    ) -> None:
+        await log.start(thread_id=thread_id, by=WHO)
+        await log.capture(a_message_in(thread_id))
+        before = (await the_conversation(db_session)).discord_channel_id
+
+        await log.check_the_logged_threads()
+
+        row = await the_conversation(db_session)
+        assert row.discord_channel_id == before and row.stopped_at is None
+        assert log.is_logging(thread_id) is True
+        assert len(await held(db_session)) == 1
+
+    async def test_a_stopped_one_holding_nothing_is_not_asked_about(
+        self, log: ConversationLog, thread_id: int, threads: FakeThreadGateway
+    ) -> None:
+        await log.start(thread_id=thread_id, by=WHO)
+        await log.stop(thread_id=thread_id, by=LATER)
+
+        await log.check_the_logged_threads()
+
+        assert threads.lookups == []
+
+    async def test_a_refused_lookup_leaves_it_logging(
+        self,
+        log: ConversationLog,
+        thread_id: int,
+        db_session: AsyncSession,
+        threads: FakeThreadGateway,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        await log.start(thread_id=thread_id, by=WHO)
+        await unplace(db_session)
+        threads.refuses_every_lookup = True
+
+        with caplog.at_level("WARNING", logger="shannon.services.transcripts.log"):
+            await log.check_the_logged_threads()
+
+        assert log.is_logging(thread_id) is True
+        row = await the_conversation(db_session)
+        assert row.stopped_at is None and row.discord_channel_id is None
+        assert "could not ask Discord" in caplog.text
 
 
 async def test_a_clock_of_its_own_is_used_for_the_stamps(

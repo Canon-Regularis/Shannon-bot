@@ -202,7 +202,8 @@ class Container:
         announced by nothing. A draft card parked in a column nobody touches is exactly that, and
         it has no webhook to rebuild it either.
 
-        Silent about a channel holding nothing of ours, which is most of the ones Discord reports.
+        Silent about a channel holding nothing of ours, which is most of the ones Discord reports,
+        but for a warning about a logged thread Discord will not say the channel of.
         """
         async with self.sessionmaker() as session, session.begin():
             forgotten = await ThreadPointerStore(session).forget_channel(channel_id)
@@ -213,8 +214,10 @@ class Container:
                 len(forgotten),
             )
         # Whatever was being logged in those threads has nowhere left to be said, so it stops
-        # being logged rather than staying armed against a thread that is gone. Issue #103.
-        await self.conversations.forget_items(forgotten)
+        # being logged rather than staying armed against a thread that is gone. Issue #103. By
+        # channel, not by the items cleared above: a conversation stays on the thread it began in
+        # when a relocation moves its item to another channel. Issue #306.
+        await self.conversations.forget_channel(channel_id)
 
     async def forget_thread(self, thread_id: int) -> None:
         """Let go of a thread somebody deleted in Discord.
