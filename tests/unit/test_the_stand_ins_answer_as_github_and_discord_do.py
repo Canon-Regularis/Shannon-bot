@@ -181,6 +181,99 @@ class TestALookupDiscordRefuses:
         assert gateway.deleted == []
 
 
+def _refuse_every_update(gateway: FakeThreadGateway) -> None:
+    gateway.refuses_every_update = True
+
+
+def _fail_next_update(gateway: FakeThreadGateway) -> None:
+    gateway.fail_next_update = True
+
+
+def _refuse_a_post(gateway: FakeThreadGateway) -> None:
+    gateway.post_error = DiscordPermissionError("Missing Access")
+
+
+def _refuse_an_edit(gateway: FakeThreadGateway) -> None:
+    gateway.revise_error = DiscordGatewayError("Discord would not take that edit")
+
+
+def _update(gateway: FakeThreadGateway) -> Awaitable[object]:
+    return gateway.update(
+        thread_id=THREAD, message_id=None, name="widgets#7", panel=Panel.of_text("hi")
+    )
+
+
+def _post(gateway: FakeThreadGateway) -> Awaitable[object]:
+    return gateway.post(thread_id=THREAD, panel=Panel.of_text("hello"))
+
+
+def _revise(gateway: FakeThreadGateway) -> Awaitable[object]:
+    return gateway.revise(thread_id=THREAD, message_id=1, panel=Panel.of_text("hello"))
+
+
+def _armed(gateway: FakeThreadGateway) -> bool:
+    # Read through a call, so the type checker does not carry one assertion's answer to the next.
+    return gateway.fail_next_update
+
+
+WRITE_SWITCHES = pytest.mark.parametrize(
+    ("switch", "call"),
+    [
+        (_refuse_every_update, _update),
+        (_fail_next_update, _update),
+        (_refuse_a_post, _post),
+        (_refuse_an_edit, _revise),
+    ],
+    ids=["refuses_every_update", "fail_next_update", "post_error", "revise_error"],
+)
+
+
+class TestAWriteToAThreadThatIsGone:
+    """The real gateway looks a thread up before it writes, so a deleted one is not found and no
+    write is ever refused (#340). A switch that fired first would have a test take the refused
+    branch for a thread production would rebuild."""
+
+    @WRITE_SWITCHES
+    async def test_it_is_not_found_whatever_the_switch_says(
+        self,
+        switch: Callable[[FakeThreadGateway], None],
+        call: Callable[[FakeThreadGateway], Awaitable[object]],
+    ) -> None:
+        gateway = FakeThreadGateway()
+        switch(gateway)
+
+        with pytest.raises(ThreadNotFoundError):
+            await call(gateway)
+
+    @WRITE_SWITCHES
+    async def test_one_that_is_there_still_meets_the_switch(
+        self,
+        switch: Callable[[FakeThreadGateway], None],
+        call: Callable[[FakeThreadGateway], Awaitable[object]],
+    ) -> None:
+        gateway = _gateway(shut=False)
+        switch(gateway)
+
+        with pytest.raises(DiscordGatewayError) as raised:
+            await call(gateway)
+        assert not isinstance(raised.value, ThreadNotFoundError)
+
+    async def test_a_failure_waits_for_the_first_update_that_would_reach_discord(self) -> None:
+        """As `fail_next_shut` waits for the first shut that would edit."""
+        gateway = FakeThreadGateway()
+        gateway.fail_next_update = True
+
+        with pytest.raises(ThreadNotFoundError):
+            await _update(gateway)
+        assert _armed(gateway), "a call that never reached Discord used the failure up"
+
+        gateway.threads[THREAD] = FakeThread(thread_id=THREAD, channel_id=9, name="widgets#7")
+        with pytest.raises(DiscordGatewayError):
+            await _update(gateway)
+        assert not _armed(gateway)
+        await _update(gateway)
+
+
 async def test_a_label_the_item_has_in_any_case_is_not_added_twice() -> None:
     github = FakeGitHubClient()
 

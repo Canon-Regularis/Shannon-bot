@@ -9623,3 +9623,21 @@ feature end to end rather than assuming a predecessor the file never recorded.
   changes nothing; they fail on the old stand-in. A link holds the board, a poll gives another item
   a card, a sync holds that item, and the forget clears the first and leaves the second. It runs
   under a lock timeout, so removing the skip fails it in seconds instead of hanging the run.
+
+## The thread stand-in's write switches wait for the thread to be found
+
+- **A write switch fired before the thread stand-in looked the thread up** (#340).
+  `refuses_every_update`, `fail_next_update`, `post_error` and `revise_error` raised before
+  `update`, `post` and `revise` found out whether the thread was there. The real gateway looks
+  first, so a deleted thread is not found and no write is refused. A test could take the refused
+  branch for a thread production would rebuild, and `fail_next_update` was used up by a call that
+  never reached Discord. #311 left these out of scope, as its entry says. Nothing in production
+  was wrong.
+- **Each write now looks the thread up first.** A thread that is gone is not found whatever the
+  switch says, and `fail_next_update` waits for the first update that would reach Discord, as
+  `fail_next_shut` does. A refused write still leaves an archived thread archived. No existing
+  test relied on the old order.
+- **For whoever deploys it.** Nothing.
+- **Tests.** Each switch, on a thread that is gone, is not found; they fail on the old stand-in.
+  Each still fires on a thread that is there, and `fail_next_update` survives a call to a thread
+  that is gone and fails the next one that is not.
