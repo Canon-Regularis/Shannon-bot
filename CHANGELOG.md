@@ -9564,3 +9564,19 @@ feature end to end rather than assuming a predecessor the file never recorded.
   lock, one link succeeds, the other is told the board is taken, and one server mirrors it. It
   fails on the old code, where the second never waits. The lock key spaces test holds the new key
   apart from the others.
+
+## Giving up on a transcript batch keeps a message it never read
+
+- **Giving up on a batch could delete a message it never read** (#309). A captured message takes
+  its id when it is written and is seen only when that commits, so one can commit below the
+  batch's claim after the last attempt read it. Giving up deleted everything up to the claim, so
+  that message went too, and the notice in the thread did not count it. #273 fixed the same race
+  for a batch that goes out.
+- **Giving up now deletes only what the last attempt read,** as publishing does, and the notice
+  counts the same rows. A message that committed late waits for the next batch, which starts with
+  no failures, and goes out with it or is counted in its own notice. A batch whose item is gone is
+  still dropped up to its claim, since it is never read.
+- **For whoever deploys it.** Nothing.
+- **Tests.** A message holds a lower id and commits just after the last refused attempt reads its
+  batch. The notice counts one, the late message is still waiting, and the next batch publishes it.
+  It fails on the old code, where the late message is deleted.
