@@ -568,6 +568,66 @@ class TestOneBoardPerServer:
         assert link.number == PROJECT
 
 
+class TestTwoServersLinkingOneBoardAtOnce:
+    """Issue #308. Each link locks only its own repository's rows, and the taken check is a read,
+    so two links of one board from two servers each read nothing and both committed. The board was
+    then mirrored twice, so read as nobody's, and neither server was polled again. The second link
+    now waits on the board's lock, then reads the first one's row."""
+
+    async def test_one_is_linked_and_the_other_is_told_it_is_taken(
+        self,
+        service: BoardLinkingService,
+        registered: Repository,
+        db_session: AsyncSession,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        authorisations: BoardCredentials,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        await a_second_server(db_session)
+        await authorise(authorisations, guild_id=2, member=LINKER, token="gho_linker")
+        holding, let_go = asyncio.Event(), asyncio.Event()
+        mirroring = RepositoryStore.mirroring
+        calls = 0
+
+        # The first link stops inside its taken check, holding whatever it holds by then. Only the
+        # first: the second runs straight through, so on the old code it read nothing, committed,
+        # and never waited on anything.
+        async def first_one_paused(
+            self: RepositoryStore, *, project_number: int, owner: str
+        ) -> Sequence[Repository]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                holding.set()
+                await let_go.wait()
+            return await mirroring(self, project_number=project_number, owner=owner)
+
+        monkeypatch.setattr(RepositoryStore, "mirroring", first_one_paused)
+        first = asyncio.create_task(
+            service.assign(guild_id=1, project_number=PROJECT, typed_owner="", acting=LINKER)
+        )
+        await holding.wait()
+        # The same board, named by its owner: left blank it would be guild 2's own account's.
+        second = asyncio.create_task(
+            service.assign(
+                guild_id=2, project_number=PROJECT, typed_owner="Canon-Regularis", acting=LINKER
+            )
+        )
+        try:
+            await blocked_on_a_row(db_sessionmaker, second)
+        finally:
+            let_go.set()
+        outcomes = await asyncio.gather(first, second, return_exceptions=True)
+
+        assert isinstance(outcomes[0], BoardLink), outcomes[0]
+        assert isinstance(outcomes[1], BoardTakenError), outcomes[1]
+        monkeypatch.undo()
+        claimants = await RepositoryStore(db_session).mirroring(
+            project_number=PROJECT, owner="canon-regularis"
+        )
+        assert [one.discord_guild_id for one in claimants] == [1]
+
+
 class TestTheRepositoryMovingWhileTheBoardOpens:
     """Found reviewing #201. The board is opened under the owner one read of the row named, and
     GitHub is asked with no lock held, so a transfer's first delivery can rename the row in

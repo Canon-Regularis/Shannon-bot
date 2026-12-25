@@ -163,8 +163,8 @@ class BoardCredentials:
                 project_number=project_number, owner=owner
             )
             # Exactly one, or nobody's. Two repositories can still be on one board: a pair linked
-            # before the owner was resolved, or two servers linking the same board at the same
-            # moment, since the taken-check in `assign` is an unlocked read. Choosing between them
+            # before the owner was resolved, or at the same moment before #308 made two links of
+            # one board go one after the other, or a rename caught mid-way. Choosing between them
             # would be reading one server's board under the other server's member - the thing
             # keying this on the board prevents. So neither is read until one lets go, and the
             # poll says the board will not open.

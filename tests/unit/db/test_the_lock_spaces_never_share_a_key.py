@@ -36,7 +36,11 @@ def test_the_lock_spaces_never_share_a_key() -> None:
 def test_the_spaces_in_use_are_the_ones_the_locks_have_always_taken() -> None:
     """Moved here from their own modules, not renumbered. A changed value is a different lock,
     and a deploy that runs old and new side by side would hold two writers apart on nothing."""
-    assert first_keys() == {"ONE_ITEM_AT_A_TIME": 8_531, "ONE_ACCOUNT_AT_A_TIME": 8_532}
+    assert first_keys() == {
+        "ONE_ITEM_AT_A_TIME": 8_531,
+        "ONE_ACCOUNT_AT_A_TIME": 8_532,
+        "ONE_BOARD_AT_A_TIME": 8_533,
+    }
 
 
 def test_every_first_key_fits_the_integer_postgres_takes() -> None:

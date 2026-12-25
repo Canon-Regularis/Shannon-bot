@@ -32,6 +32,9 @@ ONE_ITEM_AT_A_TIME: Final = 8_531
 # One writer at a time per GitHub account in the installation map (`stores.installations`).
 ONE_ACCOUNT_AT_A_TIME: Final = 8_532
 
+# One link at a time per project board (`services.boards`, through `hold_board`). Issue #308.
+ONE_BOARD_AT_A_TIME: Final = 8_533
+
 
 async def hold_guild(session: AsyncSession, guild_id: int) -> None:
     """Hold the guild's link lock until this transaction ends.
@@ -40,3 +43,20 @@ async def hold_guild(session: AsyncSession, guild_id: int) -> None:
     this space has no first key to name, and `UserLinkStore` takes it from two places.
     """
     await session.execute(select(func.pg_advisory_xact_lock(guild_id)))
+
+
+async def hold_board(session: AsyncSession, *, owner: str, project_number: int) -> None:
+    """Hold one board's link lock until this transaction ends. Issue #308.
+
+    Two links of the same board from two servers each lock only their own repository's rows, so
+    without this neither sees the other's uncommitted row and both are told the board is theirs.
+
+    Keyed on the owner the board is read under, lowercased, with its number: GitHub keeps board
+    numbers per account and its logins ignore case, which is how `RepositoryStore.mirroring`
+    compares them too, so `acme` #3 and `ACME` #3 are one key. Hashed to fit the second integer.
+    Two unrelated boards that hash alike only wait for each other for one transaction.
+    """
+    key = f"{owner.lower()}#{project_number}"
+    await session.execute(
+        select(func.pg_advisory_xact_lock(ONE_BOARD_AT_A_TIME, func.hashtext(key)))
+    )
