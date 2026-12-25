@@ -48,6 +48,8 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     bot.tell_when_a_thread_goes(container.forget_thread)
     bot.tell_when_a_channel_goes(container.forget_channel)
     bot.tell_when_a_message_arrives(container.conversations)
+    # Issue #306: a thread or channel deleted while the bot was away is announced by nothing.
+    bot.tell_when_connected(container.conversations.check_the_logged_threads)
 
     return create_app(
         settings=settings,
