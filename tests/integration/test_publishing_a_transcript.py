@@ -370,6 +370,51 @@ class TestAMessageThatCommitsLate:
         assert await waiting(db_session) == 1, "a message that committed late was deleted unread"
         assert (await conversation(db_session)).flush_id is None, "the claim was stranded"
 
+    async def test_a_give_up_leaves_it_for_the_next_batch(
+        self,
+        log: ConversationLog,
+        flusher: TranscriptFlusher,
+        logging_thread: int,
+        github: FakeGitHubClient,
+        threads: FakeThreadGateway,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        clock: list[datetime],
+    ) -> None:
+        """It commits after the last pass read the batch GitHub kept refusing. Giving up deletes
+        and counts what that pass read, and the late one goes out with the next batch. Issue
+        #309: deleted up to the claim, it was lost and the notice never counted it."""
+        held = await took_its_id_first(db_sessionmaker, db_session)
+        async with held:
+            await say(log, logging_thread, "said second, committed first")
+            github.write_error = REFUSED
+            clock[0] = AT + QUIET
+            for _ in range(MOST_ATTEMPTS - 1):
+                await flusher.flush_once()
+                clock[0] = clock[0] + FLUSH_RETRY_AFTER
+
+            async def nothing_else() -> None:
+                return None
+
+            commits_once_the_batch_is_read(held, monkeypatch, before=nothing_else)
+            await flusher.flush_once()
+
+        said = [what for where, what in threads.posts if where == logging_thread][-1]
+        assert "The 1 messages waiting to go out have been dropped" in said
+        db_session.expire_all()
+        assert await waiting(db_session) == 1, "a message that committed late was deleted unread"
+        assert (await conversation(db_session)).flush_id is None, "the claim was stranded"
+
+        monkeypatch.undo()
+        github.write_error = None
+        clock[0] = clock[0] + FLUSH_RETRY_AFTER
+        await flusher.flush_once()
+
+        assert len(github.comments) == 1
+        assert "said first, committed last" in github.comments[0][2]
+        assert "said second, committed first" not in github.comments[0][2]
+
 
 class TestWhoSaidIt:
     async def test_somebody_link_knows_is_named_by_their_github_account(

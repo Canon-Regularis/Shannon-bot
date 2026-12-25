@@ -250,7 +250,7 @@ class TranscriptFlusher:
         try:
             await self._publisher.publish(found, lines, thread_id=batch.discord_thread_id)
         except ShannonError as error:
-            await self._failed(batch, claim, error, dropped=len(lines))
+            await self._failed(batch, claim, error, read=read)
             return
         await self._done(batch, claim, read)
 
@@ -292,17 +292,20 @@ class TranscriptFlusher:
     async def _done(self, batch: PendingBatch, claim: _Claim, read: Sequence[int]) -> None:
         """Delete the rows this pass read and let the claim go, in one transaction.
 
+        For a batch that went out, one that read as empty, and one given up on (`_failed`).
+
         A process that dies between the comment landing on GitHub and this running leaves the rows
         and the claim, so the batch publishes twice once the claim reads as abandoned. Deliberate:
         a duplicate comment can be deleted, a silently missing chunk cannot be noticed.
 
         The rows go even when the claim has been taken over meanwhile, and only the release is
-        held to it (#268). They are the rows this pass read, so they have been posted by now, and
-        kept they would only be posted a second time.
+        held to it (#268). They are the rows this pass read: for a batch that went out they have
+        been posted, and kept they would only be posted a second time; for one given up on the
+        thread is told they were dropped, and kept they would be published after all.
 
         By the ids read, not everything up to `claim.through`. An id is taken at insert and seen at
         commit, so a capture can commit a row below `through` after the read. That row was never
-        in the body, and it waits for the next batch.
+        in the body, nor counted in a give-up notice, and it waits for the next batch (#273, #309).
         """
         async with self._sessionmaker() as session, session.begin():
             await LoggedMessageStore(session).delete(batch.conversation_id, read)
@@ -311,15 +314,15 @@ class TranscriptFlusher:
     async def _drop(self, batch: PendingBatch, claim: _Claim) -> None:
         """Delete everything the claim reaches and let it go, for a batch that will never go out.
 
-        Up to `claim.through`, because there may be no read to go by: a batch whose item is gone is
-        dropped before it is read.
+        Up to `claim.through`, because there is no read to go by: a batch whose item is gone is
+        dropped before it is read. A batch given up on goes by what it read instead (`_done`).
         """
         async with self._sessionmaker() as session, session.begin():
             await LoggedMessageStore(session).delete_through(batch.conversation_id, claim.through)
             await ConversationStore(session).release(batch.conversation_id, flush_id=claim.flush_id)
 
     async def _failed(
-        self, batch: PendingBatch, claim: _Claim, error: ShannonError, *, dropped: int
+        self, batch: PendingBatch, claim: _Claim, error: ShannonError, *, read: Sequence[int]
     ) -> None:
         """Count the failure, and give up on the batch once there have been enough of them.
 
@@ -329,8 +332,10 @@ class TranscriptFlusher:
         for as long as a delivery would be, from the oldest message waiting or this process
         starting, whichever is later, and only then given up on, with the same notice.
 
-        `dropped` is the number of lines this pass read, not `batch.count`. That counts everything
-        waiting, and what was said after the claim was taken is kept for the next batch.
+        `read` is the rows this pass read, and giving up deletes those and counts those, not
+        `batch.count` and not everything up to `claim.through`. What was said after the claim was
+        taken, and a row below it that committed after the read (#309), are kept for the next
+        batch, which starts with no failures.
         """
         outage = _is_outage(error)
         async with self._sessionmaker() as session, session.begin():
@@ -372,8 +377,8 @@ class TranscriptFlusher:
 
         # The people whose words were captured are the only ones who will see that they were
         # not published.
-        await self._drop(batch, claim)
-        with_reason = GAVE_UP.format(reason=error.message, count=dropped)
+        await self._done(batch, claim, read)
+        with_reason = GAVE_UP.format(reason=error.message, count=len(read))
         try:
             await self._threads.post(
                 thread_id=batch.discord_thread_id, panel=Panel.of_text(with_reason)
