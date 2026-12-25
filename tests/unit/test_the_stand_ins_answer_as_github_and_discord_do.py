@@ -7,6 +7,8 @@ signatures; this checks the answers that the integration tests lean on.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+
 import pytest
 
 from shannon.discord_bot.errors import (
@@ -14,6 +16,7 @@ from shannon.discord_bot.errors import (
     DiscordPermissionError,
     ThreadNotFoundError,
 )
+from shannon.discord_bot.panels import Panel
 from tests.fakes.github import FakeGitHubClient
 from tests.fakes.threads import FakeThread, FakeThreadGateway
 
@@ -79,6 +82,103 @@ async def test_a_refused_shut_leaves_the_thread_as_it_was() -> None:
     thread = gateway.threads[THREAD]
     assert (thread.locked, thread.archived) == (False, False)
     assert gateway.shuts == []
+
+
+class TestArchivingLooksTheThreadUpFirst:
+    """The real `archive` fetches the thread before it edits anything, so only the edit can be
+    refused (#311). A fake that refused first would have a test log a failed archive that
+    production never makes."""
+
+    async def test_a_deleted_thread_is_not_found_whatever_the_edit_would_say(self) -> None:
+        gateway = FakeThreadGateway()
+        gateway.archive_error = DiscordPermissionError("Discord will not let the bot archive it")
+
+        with pytest.raises(ThreadNotFoundError):
+            await gateway.archive(thread_id=THREAD)
+
+    async def test_one_already_archived_gets_no_edit_so_nothing_is_refused(self) -> None:
+        gateway = _gateway(shut=True)
+        gateway.archive_error = DiscordPermissionError("Discord will not let the bot archive it")
+
+        await gateway.archive(thread_id=THREAD)
+
+        assert gateway.archived_again == []
+
+    async def test_one_awake_is_refused_and_left_awake(self) -> None:
+        gateway = _gateway(shut=False)
+        gateway.archive_error = DiscordPermissionError("Discord will not let the bot archive it")
+
+        with pytest.raises(DiscordPermissionError):
+            await gateway.archive(thread_id=THREAD)
+
+        assert gateway.threads[THREAD].archived is False
+
+
+class TestALookupDiscordRefuses:
+    """Every method the real gateway starts with `_thread` raises a refused lookup before it does
+    anything else, but `delete`, which steps over it as the real one does (#311). An archived
+    thread is never in discord.py's cache, so a shut one is always looked up - the case where a
+    fake that skipped the lookup would answer "already as asked" and let a test take the branch
+    production never reaches."""
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda gateway: gateway.set_shut(thread_id=THREAD, shut=True),
+            lambda gateway: gateway.set_shut(thread_id=THREAD, shut=False),
+            lambda gateway: gateway.is_archived(thread_id=THREAD),
+            lambda gateway: gateway.archive(thread_id=THREAD),
+            lambda gateway: gateway.channel_of(thread_id=THREAD),
+            lambda gateway: gateway.post(thread_id=THREAD, panel=Panel.of_text("hello")),
+            lambda gateway: gateway.revise(
+                thread_id=THREAD, message_id=1, panel=Panel.of_text("hello")
+            ),
+            lambda gateway: gateway.update(
+                thread_id=THREAD, message_id=None, name="widgets#7", panel=Panel.of_text("hi")
+            ),
+        ],
+        ids=[
+            "shut",
+            "reopen",
+            "is_archived",
+            "archive",
+            "channel_of",
+            "post",
+            "revise",
+            "update",
+        ],
+    )
+    async def test_it_is_refused_and_the_thread_is_left_as_it_was(
+        self, call: Callable[[FakeThreadGateway], Awaitable[object]]
+    ) -> None:
+        gateway = _gateway(shut=True)
+        gateway.refuses_every_lookup = True
+
+        with pytest.raises(DiscordPermissionError):
+            await call(gateway)
+
+        thread = gateway.threads[THREAD]
+        assert (thread.locked, thread.archived) == (True, True)
+        assert thread.messages == {}
+        assert gateway.shuts == [] and gateway.unarchived == []
+
+    async def test_a_thread_that_is_gone_is_still_refused_not_found(self) -> None:
+        """Refused is unknown, not gone: read as gone, a caller would let go of a live thread."""
+        gateway = FakeThreadGateway()
+        gateway.refuses_every_lookup = True
+
+        with pytest.raises(DiscordPermissionError):
+            await gateway.set_shut(thread_id=THREAD, shut=True)
+
+    async def test_a_delete_steps_over_it_and_removes_nothing(self) -> None:
+        """The real `delete` logs a gateway error and goes on: nobody writes to that thread."""
+        gateway = _gateway(shut=False)
+        gateway.refuses_every_lookup = True
+
+        await gateway.delete(thread_id=THREAD)
+
+        assert THREAD in gateway.threads
+        assert gateway.deleted == []
 
 
 async def test_a_label_the_item_has_in_any_case_is_not_added_twice() -> None:
