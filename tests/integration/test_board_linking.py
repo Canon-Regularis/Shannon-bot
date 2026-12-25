@@ -22,7 +22,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.db.models import Repository, TrackedItem
@@ -1129,6 +1129,71 @@ class TestABoardChangeRacingASync:
         item = await db_session.get(TrackedItem, item_id, populate_existing=True)
         assert item is not None
         assert item.project_item_id is None
+
+
+# Far longer than a statement that waits on nothing takes, and far shorter than the per-test limit.
+NEVER_WAITS_SECONDS = 5
+
+
+class TestARowThatTookACardSinceTheHold:
+    """`forget_the_board` skips a row somebody else holds rather than waiting for it (#311).
+
+    The rows `hold_the_board` took are this transaction's own. A row that took a card after the
+    hold is not, and the sync holding it may be waiting on the repository row the link holds:
+    waiting for it is the deadlock `hold_the_board` exists to avoid. The tests above hold their
+    row before the link starts, so by the time the forget runs every row is the link's own."""
+
+    async def test_it_is_skipped_not_waited_for_and_keeps_its_card(
+        self,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        db_session: AsyncSession,
+        registered: Repository,
+    ) -> None:
+        def an_issue(number: int, card: int | None) -> TrackedItem:
+            return TrackedItem(
+                repository_id=registered.id,
+                github_object_id=4200 + number,
+                github_object_type=ObjectType.ISSUE,
+                github_object_number=number,
+                github_url="",
+                title=f"Issue {number}",
+                project_item_id=card,
+                project_column=None if card is None else "Todo",
+            )
+
+        old, late = an_issue(7, 999_999), an_issue(8, None)
+        db_session.add_all([old, late])
+        await db_session.commit()
+        old_id, late_id = old.id, late.id
+
+        linking = db_sessionmaker()
+        holding = db_sessionmaker()
+        try:
+            await linking.begin()
+            items = TrackedItemStore(linking)
+            await items.hold_the_board(registered.id)
+            # A poll pairs the other item with a card once the hold is taken, and a sync then
+            # holds it.
+            async with db_sessionmaker() as polling, polling.begin():
+                await TrackedItemStore(polling).remember_cards({late_id: 888_888})
+            await holding.begin()
+            assert await TrackedItemStore(holding).get_by_id(late_id, lock=True) is not None
+
+            # A skip never waits, so a wait fails here in seconds as a lock timeout. Left to run
+            # into the suite's per-test limit instead, it would end the whole run on Windows.
+            await linking.execute(text(f"SET LOCAL lock_timeout = '{NEVER_WAITS_SECONDS}s'"))
+            await items.forget_the_board(registered.id)
+            await linking.commit()
+        finally:
+            await holding.close()
+            await linking.close()
+
+        db_session.expire_all()
+        cleared = await db_session.get(TrackedItem, old_id)
+        kept = await db_session.get(TrackedItem, late_id)
+        assert cleared is not None and kept is not None
+        assert (cleared.project_item_id, cleared.project_column) == (None, None)
+        assert kept.project_item_id == 888_888, "the row somebody held lost its card"
 
 
 class TestAServerWithNoRepository:

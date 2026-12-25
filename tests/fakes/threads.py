@@ -86,9 +86,10 @@ class FakeThreadGateway:
         self.asked_if_archived: list[int] = []
         self.archive_calls: list[int] = []
         self.archived_again: list[int] = []
-        # Raised instead of archiving - a refusal, an outage, a thread deleted just after the
-        # write - for the path that logs whatever Discord answered and steps over it rather than
-        # failing a write that has already landed.
+        # Raised instead of the edit that archives a thread, once it has been found awake - a
+        # refusal, an outage, a thread deleted just after the write - for the path that logs
+        # whatever Discord answered and steps over it rather than failing a write that has
+        # already landed. One already archived needs no edit, so nothing raises it (#311).
         self.archive_error: Exception | None = None
         self.deleted: list[int] = []
         self.unarchived: list[int] = []
@@ -112,9 +113,15 @@ class FakeThreadGateway:
         # before it lean on writing into a locked thread while shuts are refused; issue #198's
         # review found one asserting a line production could never post, which this is for.
         self.lacks_manage_threads = False
-        # And for asking where a thread is. Its own switch because a refusal there means
-        # something different from every other one: the answer is unknown rather than no, and
-        # a caller that read it as no would let go of a live thread.
+        # Discord refusing to show the bot a thread at all. Its own switch because a refusal there
+        # means something different from every other one: the answer is unknown rather than no,
+        # and a caller that read it as no would let go of a live thread. Every method the real
+        # gateway starts with `_thread` raises it before anything else (#311): `set_shut`,
+        # `channel_of`, `is_archived` and `archive` through `_thread` below, and the write paths
+        # through `_refuse_a_lookup` ahead of their own switches. `delete` steps over it, as the
+        # real one does. The real gateway only asks Discord for a thread discord.py has not
+        # cached, and an archived thread never is; this fake caches nothing, so the switch means
+        # none is.
         self.refuses_every_lookup = False
         # Every thread whose channel was asked about, so a test can say a second run asked
         # nothing because the first wrote the answer down.
@@ -217,6 +224,7 @@ class FakeThreadGateway:
         notify: Notify = None,
     ) -> ThreadHandle:
         content = self._drawn(panel)
+        self._refuse_a_lookup()
         if self.refuses_every_update:
             raise DiscordPermissionError("Discord will not let the bot write in that channel")
         if self.fail_next_update:
@@ -262,9 +270,7 @@ class FakeThreadGateway:
         # The real gateway's order. It looks the thread up first, so a deleted one is gone before
         # anything is refused. A thread already as asked gets no edit, and only an edit can be
         # refused.
-        thread = self.threads.get(thread_id)
-        if thread is None:
-            raise ThreadNotFoundError(f"Thread {thread_id} is not reachable")
+        thread = self._thread(thread_id)
         if thread.locked == shut and thread.archived == shut:
             return
         if self.refuses_every_shut or self.lacks_manage_threads:
@@ -288,32 +294,37 @@ class FakeThreadGateway:
         the way the real gateway does.
         """
         self.lookups.append(thread_id)
-        if self.refuses_every_lookup:
-            raise DiscordPermissionError("Discord will not let the bot see that thread")
-        thread = self.threads.get(thread_id)
-        return None if thread is None else thread.channel_id
+        try:
+            return self._thread(thread_id).channel_id
+        except ThreadNotFoundError:
+            return None
 
     async def is_archived(self, *, thread_id: int) -> bool:
         """Whether a thread is archived. One nobody has is not, the way the real gateway answers."""
         self.asked_if_archived.append(thread_id)
-        thread = self.threads.get(thread_id)
-        return thread is not None and thread.archived
+        try:
+            return self._thread(thread_id).archived
+        except ThreadNotFoundError:
+            return False
 
     async def archive(self, *, thread_id: int) -> None:
-        """Archive a thread and leave its lock alone, the way the real gateway does."""
+        """Archive a thread and leave its lock alone, the way the real gateway does.
+
+        Looked up first, as there: a thread that is gone is not found, one already archived gets
+        no edit, and only the edit can be refused (#311).
+        """
         self.archive_calls.append(thread_id)
-        if self.archive_error is not None:
-            raise self.archive_error
-        thread = self.threads.get(thread_id)
-        if thread is None:
-            raise ThreadNotFoundError(f"Thread {thread_id} is not reachable")
+        thread = self._thread(thread_id)
         if thread.archived:
             return
+        if self.archive_error is not None:
+            raise self.archive_error
         thread.archived = True
         self.archived_again.append(thread_id)
 
     async def post(self, *, thread_id: int, panel: Panel, notify: Notify = None) -> int:
         content = self._drawn(panel)
+        self._refuse_a_lookup()
         if self.post_error is not None:
             raise self.post_error
         thread = self._wake(thread_id)
@@ -351,6 +362,7 @@ class FakeThreadGateway:
         can show an edit rang nobody by watching that `allowed` did not grow.
         """
         content = self._drawn(panel)
+        self._refuse_a_lookup()
         if self.revise_error is not None:
             raise self.revise_error
         thread = self._wake(thread_id)
@@ -371,6 +383,10 @@ class FakeThreadGateway:
         self.threads[thread_id].archived = True
 
     async def delete(self, *, thread_id: int) -> None:
+        # The real one logs a refused lookup and goes on, as it does any gateway error: nobody
+        # will write to a thread it was asked to remove.
+        if self.refuses_every_lookup:
+            return
         thread = self.threads.pop(thread_id, None)
         if thread is not None:
             self.deleted.append(thread_id)
@@ -381,9 +397,7 @@ class FakeThreadGateway:
         Discord rejects writes to an archived thread, and archives one on its own once it goes
         quiet, so every write path reopens it first.
         """
-        thread = self.threads.get(thread_id)
-        if thread is None:
-            raise ThreadNotFoundError(f"Thread {thread_id} is not reachable")
+        thread = self._thread(thread_id)
         if thread.archived:
             if thread.locked and self.lacks_manage_threads:
                 # Discord's rule: a LOCKED thread can be unarchived only by somebody who may manage
@@ -392,6 +406,23 @@ class FakeThreadGateway:
             thread.archived = False
             self.unarchived.append(thread_id)
         return thread
+
+    def _thread(self, thread_id: int) -> FakeThread:
+        """The thread behind an id, looked up the way the real gateway's `_thread` does.
+
+        `refuses_every_lookup` first, since it stands for every lookup being refused, whatever is
+        there; then a thread that is not there (#311). The write paths call `_refuse_a_lookup`
+        ahead of their own switches and reach this through `_wake`.
+        """
+        self._refuse_a_lookup()
+        thread = self.threads.get(thread_id)
+        if thread is None:
+            raise ThreadNotFoundError(f"Thread {thread_id} is not reachable")
+        return thread
+
+    def _refuse_a_lookup(self) -> None:
+        if self.refuses_every_lookup:
+            raise DiscordPermissionError("Discord will not let the bot see that thread")
 
     def metadata_of(self, thread_id: int) -> str:
         thread = self.threads[thread_id]
