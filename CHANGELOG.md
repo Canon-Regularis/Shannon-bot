@@ -9600,3 +9600,26 @@ feature end to end rather than assuming a predecessor the file never recorded.
   another key still names it. What counts as a token's shape is tested on its own: every byte put
   in or in place of a character, wherever the key that wrote it still opens the result, counts as
   a token, stray whitespace and missing padding included.
+
+## The thread stand-in looks a thread up before it refuses, and the board skip is tested
+
+- **The thread stand-in answered some refusals before it looked the thread up** (#311). The real
+  gateway fetches a thread first: a thread that is gone is not found, one already as asked gets no
+  edit, and only an edit can be refused. `FakeThreadGateway.archive` raised its set error first,
+  and its switch for a refused lookup reached only `channel_of`. A test could pass on an answer
+  production never gives. Nothing in production was wrong.
+- **Every stand-in method the real gateway starts with a lookup now stops at a refused one
+  first.** `update`, `post`, `revise`, `set_shut`, `channel_of`, `is_archived` and `archive` raise
+  it before anything else, and `delete` steps over it, as the real one does. `archive` looks the
+  thread up and raises its set error only where it would make an edit. No existing test relied on
+  the old order. This closes the "Left for later" line about it. The write paths' own failure
+  switches still fire before they find out whether the thread is there.
+- **The skip in `forget_the_board` is tested.** A row that took a card after `hold_the_board`, and
+  that somebody else holds, is skipped rather than waited for, because waiting is the deadlock the
+  hold avoids. No test held such a row, so removing the skip left the suite green.
+- **For whoever deploys it.** Nothing.
+- **Tests.** The stand-in tests show a missing thread is not found whatever the archive would say,
+  one already archived is never refused, and a refused lookup stops every method that looks up and
+  changes nothing; they fail on the old stand-in. A link holds the board, a poll gives another item
+  a card, a sync holds that item, and the forget clears the first and leaves the second. It runs
+  under a lock timeout, so removing the skip fails it in seconds instead of hanging the run.
