@@ -1313,7 +1313,7 @@ do the action twice.
 | `identity_verifications` | Outstanding one-time links. `state` names the row a browser is following and completes nothing on its own. `bound_browser` is the browser Discord said is held by the member the link was issued for, stored as a hash keyed by a cookie only that browser holds. Only that browser can spend the link. `purpose` is the only record of which command sent it. A board link also carries the chosen board, so following it both authorises and links. The board is kept here and never in the URL, so nothing can change it on the way to GitHub and back. `tier` is the roles the board command was gated on. Following the link asks Discord about them again before anything is kept |
 | `verified_identities` | Who a Discord account last proved to be on GitHub from this server, kept until a later sign-in replaces it. Separate from `user_links` for two reasons: `/link` replaces that row whenever the linked login changes, and a link is a claim while this is something GitHub vouched for. `through_discord` is true for every proof written since `0039`. Each of those came back through a link Discord bound to the member's own browser. A proof from before cannot show that, so only the newer ones can let somebody in |
 | `board_authorizations` | The GitHub authorisation one person granted so one server can reach their project board. The token is **encrypted**. It is the only encrypted column in the schema and the first credential this project stores: everything else it keeps describes a person, but this one acts as them. One row per person per server. Two readers use it: a card move uses the row of whoever ran the command, and a poll uses the row of the member named in `repositories.project_linked_by` |
-| `logged_conversations` | Which threads are being published to GitHub, and the claim on the batch each is publishing. Kept after logging stops, so you can still see who turned it on and when. Unique on the item only while open, so an item can be logged again later |
+| `logged_conversations` | Which threads are being published to GitHub, which channel each thread is in, and the claim on the batch each is publishing. Kept after logging stops, so you can still see who turned it on and when. Unique on the item only while open, so an item can be logged again later |
 | `logged_messages` | What was said in a logged thread and has not reached GitHub yet. Deleted as soon as the comment carrying it lands, because these rows hold what people said |
 | `reminders` | What `/remind` still owes: where it goes off, who it rings, who asked, the message, when it is due, and the claim of the sender taking it. Deleted once it has gone out or been given up on, so the table is the queue |
 
@@ -1322,7 +1322,7 @@ Enums are stored as `VARCHAR`, not as native PostgreSQL types, so adding a statu
 `shannon/db/base.py`) leaves SQLAlchemy's `create_constraint` at its default of off, so no `CHECK`
 is emitted. The column accepts any string that fits, and only the application enforces the values.
 
-Alembic revisions `0001` to `0039`. Two tests keep this section true:
+Alembic revisions `0001` to `0040`. Two tests keep this section true:
 
 - one applies the revisions to an empty database and compares the result with the models, so the
   two cannot drift apart;

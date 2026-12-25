@@ -637,6 +637,12 @@ class LoggedConversation(TimestampMixin, Base):
         ForeignKey("tracked_items.id", ondelete="CASCADE"), nullable=False
     )
     discord_thread_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # Which channel that thread is in, which a relocation does not change: it moves the item to a
+    # new thread and leaves this one where it was. The item row cannot answer it after that, so a
+    # deleted channel stops the conversations whose thread was in it by this. Issue #306. Null
+    # means not known yet. Discord is asked each time the bot connects, and when a channel is
+    # deleted, but only about a conversation that is open or still holds messages.
+    discord_channel_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     started_by_discord_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     # Null means it is still running.
