@@ -9580,3 +9580,23 @@ feature end to end rather than assuming a predecessor the file never recorded.
 - **Tests.** A message holds a lower id and commits just after the last refused attempt reads its
   batch. The notice counts one, the late message is still waiting, and the next batch publishes it.
   It fails on the old code, where the late message is deleted.
+
+## A damaged board secret is no longer blamed on the credential key
+
+- **Every board secret that would not open was blamed on the key** (#310). The warning said the
+  current `SHANNON_BOARD_CREDENTIAL_KEY` could not read it, also for a row that is damaged: not
+  ASCII, not a token at all, or opened by a current key but holding no text. An operator who
+  believed it could replace a working key, which loses every other authorisation in the table,
+  and the damaged row stays damaged.
+- **A damaged row now says so.** Its warning says the row is damaged in the database, that the
+  key is not the cause, and that the person can authorise again. A well-formed token no current
+  key signed keeps the old warning, since putting the key back is its fix. A token damaged inside
+  its body still gets that one, because a broken signature looks the same either way. Both still
+  count as absent, and neither logs the secret, what it holds, or a key. This closes the "Left for
+  later" line about it.
+- **For whoever deploys it.** Nothing.
+- **Tests.** Rows that are not ASCII, not a token, the wrong version, too short, not whole blocks,
+  or not UTF-8 read as absent and never name the key; they fail on the old code. A token under
+  another key still names it. What counts as a token's shape is tested on its own: every byte put
+  in or in place of a character, wherever the key that wrote it still opens the result, counts as
+  a token, stray whitespace and missing padding included.
