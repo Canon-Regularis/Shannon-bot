@@ -9522,3 +9522,22 @@ feature end to end rather than assuming a predecessor the file never recorded.
   Both fail on the old code. Others cover the connect check, a row Discord answers for, one whose
   thread has gone, one Discord refuses to look up, a relocation landing before the insert, the
   client's new hook and its wiring, and the migration's fill.
+
+## Tracked items are locked in id order wherever one transaction writes several
+
+- **Two writers took several tracked items in no fixed order** (#307). A board poll recorded its
+  cards in the order the board listed them, and a deleted channel let go of its threads in the
+  order Postgres found the rows, which changes every time a row is written. `/board link`,
+  `/board unlink` and `/unregister` take the same rows in id order (#273). So a poll or a channel
+  deletion could hold one row and wait on another that one of those held while it waited on the
+  first, and Postgres failed one of them. A failed poll is tried again on the next pass and a
+  failed command can be run again, but a failed channel deletion is not. An item nothing visits
+  again, such as a draft card parked in a column, keeps pointing at a thread that is gone, and the
+  conversations logged in the channel stay armed until the bot next connects.
+- **Both now take their rows in id order.** The poll writes its cards sorted by item. The channel
+  deletion locks the channel's rows in id order before it writes them, as the holds do. A row that
+  joins the channel between the two statements is still written out of order, as every row was
+  before.
+- **For whoever deploys it.** Nothing.
+- **Tests.** Each holds the lowest-id row, starts the writer, and waits until it is blocked. A
+  higher-id row must still be free while it waits. Both fail on the old code.
