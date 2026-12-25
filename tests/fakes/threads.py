@@ -63,6 +63,7 @@ class FakeThreadGateway:
         self.revise_calls: list[tuple[int, int]] = []
         # Raised instead of rewriting, for the path where Discord refuses the edit. No note hands
         # a claim back for this, so what it pins is that the delivery is retried, not swallowed.
+        # Only for a thread that is there: one that is gone is not found first (#340).
         self.revise_error: Exception | None = None
         # The new name, recorded only when it CHANGED. Sound for a test asserting a rename happened,
         # and useless for one asserting it did not - see `names_given`.
@@ -99,7 +100,7 @@ class FakeThreadGateway:
         # And for posting into a thread. Its own switch because issue #103 makes a refused
         # post mean something no other one does: `/log_conversation` announces itself before
         # it arms anything, so a thread that will not take the notice is a conversation that
-        # must not be captured.
+        # must not be captured. Only for a thread that is there, as `revise_error` (#340).
         self.post_error: Exception | None = None
         # The same for shutting, which is a separate permission on Discord's side: a server can
         # let this bot open and edit threads and not let it close one.
@@ -116,21 +117,21 @@ class FakeThreadGateway:
         # Discord refusing to show the bot a thread at all. Its own switch because a refusal there
         # means something different from every other one: the answer is unknown rather than no,
         # and a caller that read it as no would let go of a live thread. Every method the real
-        # gateway starts with `_thread` raises it before anything else (#311): `set_shut`,
-        # `channel_of`, `is_archived` and `archive` through `_thread` below, and the write paths
-        # through `_refuse_a_lookup` ahead of their own switches. `delete` steps over it, as the
-        # real one does. The real gateway only asks Discord for a thread discord.py has not
-        # cached, and an archived thread never is; this fake caches nothing, so the switch means
-        # none is.
+        # gateway starts with `_thread` raises it before anything else, through `_thread` below
+        # (#311, #340). `delete` steps over it, as the real one does. The real gateway only asks
+        # Discord for a thread discord.py has not cached, and an archived thread never is; this
+        # fake caches nothing, so the switch means none is.
         self.refuses_every_lookup = False
         # Every thread whose channel was asked about, so a test can say a second run asked
         # nothing because the first wrote the answer down.
         self.lookups: list[int] = []
         # And for rewriting a thread that already exists, which is what a card that moves after
-        # its first mirror needs.
+        # its first mirror needs. It waits for an update that would reach Discord: one to a
+        # thread that is gone is not found first, and leaves it set (#340).
         self.fail_next_update = False
         # A server that will never accept a rewrite, which is what a deleted channel, a bot
-        # removed from the guild and a revoked permission all look like from here.
+        # removed from the guild and a revoked permission all look like from here. A thread that
+        # is gone is still not found first (#340).
         self.refuses_every_update = False
         # Servers this bot has been removed from, which is not the same as a permission it was
         # never given even though Discord answers both the same way.
@@ -224,7 +225,7 @@ class FakeThreadGateway:
         notify: Notify = None,
     ) -> ThreadHandle:
         content = self._drawn(panel)
-        self._refuse_a_lookup()
+        self._thread(thread_id)
         if self.refuses_every_update:
             raise DiscordPermissionError("Discord will not let the bot write in that channel")
         if self.fail_next_update:
@@ -324,7 +325,7 @@ class FakeThreadGateway:
 
     async def post(self, *, thread_id: int, panel: Panel, notify: Notify = None) -> int:
         content = self._drawn(panel)
-        self._refuse_a_lookup()
+        self._thread(thread_id)
         if self.post_error is not None:
             raise self.post_error
         thread = self._wake(thread_id)
@@ -362,7 +363,7 @@ class FakeThreadGateway:
         can show an edit rang nobody by watching that `allowed` did not grow.
         """
         content = self._drawn(panel)
-        self._refuse_a_lookup()
+        self._thread(thread_id)
         if self.revise_error is not None:
             raise self.revise_error
         thread = self._wake(thread_id)
@@ -411,18 +412,16 @@ class FakeThreadGateway:
         """The thread behind an id, looked up the way the real gateway's `_thread` does.
 
         `refuses_every_lookup` first, since it stands for every lookup being refused, whatever is
-        there; then a thread that is not there (#311). The write paths call `_refuse_a_lookup`
-        ahead of their own switches and reach this through `_wake`.
+        there; then a thread that is not there (#311). The write paths start here too, ahead of
+        their own failure switches, so a thread that is gone is not found whatever they are set to
+        (#340).
         """
-        self._refuse_a_lookup()
+        if self.refuses_every_lookup:
+            raise DiscordPermissionError("Discord will not let the bot see that thread")
         thread = self.threads.get(thread_id)
         if thread is None:
             raise ThreadNotFoundError(f"Thread {thread_id} is not reachable")
         return thread
-
-    def _refuse_a_lookup(self) -> None:
-        if self.refuses_every_lookup:
-            raise DiscordPermissionError("Discord will not let the bot see that thread")
 
     def metadata_of(self, thread_id: int) -> str:
         thread = self.threads[thread_id]
