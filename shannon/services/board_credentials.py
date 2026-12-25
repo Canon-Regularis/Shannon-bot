@@ -26,12 +26,16 @@ far worse failure than the one it was guarding against.
 **Why a row that will not decrypt reads as absent.** A key rotated away, a row written by another
 deployment, a corrupted column - none of them is a credential, and treating them as anything other
 than "there isn't one" would mean sending a bearer token GitHub never issued, or worse, guessing.
-The person re-authorises and the row is replaced.
+The person re-authorises and the row is replaced. The warning says which it was, because the two
+are fixed differently: a key that is gone is put back in `SHANNON_BOARD_CREDENTIAL_KEY`, while a
+damaged row is not the key's fault, and changing the key over it would lose every other row.
 """
 
 from __future__ import annotations
 
+import binascii
 import logging
+from base64 import b64decode
 from dataclasses import dataclass, field
 
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
@@ -203,25 +207,93 @@ class BoardCredentials:
         if self._cipher is None or held is None:
             return None
 
+        # Never the ciphertext, the plaintext or a key, in either warning: an operator fixes both by
+        # asking the person to authorise again, not by inspecting bytes. Which warning matters,
+        # though (#310). A damaged row blamed on the key sends an operator to replace a key that
+        # works, and every other row in the table is lost with it.
         try:
-            token = self._cipher.decrypt(held.secret.encode("ascii")).decode("utf-8")
-        except (InvalidToken, UnicodeError):
-            # Never the ciphertext itself, and never the key. A row this deployment cannot read is
-            # one written under a key it no longer has, or a corrupted column: a non-ASCII secret
-            # fails the encode, a plaintext that is not UTF-8 fails the decode. Either way an
-            # operator fixes it by asking the person to authorise again, not by inspecting bytes.
-            logger.warning(
-                "the board authorisation discord:%s granted in guild %s cannot be read with the "
-                "current SHANNON_BOARD_CREDENTIAL_KEY, so it counts as absent; that person can "
-                "authorise again to replace it",
-                discord_user_id,
-                guild_id,
-            )
+            raw = held.secret.encode("ascii")
+        except UnicodeError:
+            # Not ASCII, so not a token, and no key was ever tried.
+            _say_damaged(guild_id=guild_id, discord_user_id=discord_user_id)
+            return None
+
+        try:
+            token = self._cipher.decrypt(raw).decode("utf-8")
+        except InvalidToken:
+            if _is_a_fernet_token(raw):
+                # Well formed, and no current key signed it: a key rotated away, or another
+                # deployment's. A token damaged inside its body lands here too, since a broken
+                # signature looks the same either way.
+                logger.warning(
+                    "the board authorisation discord:%s granted in guild %s cannot be read with "
+                    "the current SHANNON_BOARD_CREDENTIAL_KEY, so it counts as absent; that "
+                    "person can authorise again to replace it",
+                    discord_user_id,
+                    guild_id,
+                )
+            else:
+                _say_damaged(guild_id=guild_id, discord_user_id=discord_user_id)
+            return None
+        except UnicodeError:
+            # It opened, so a current key signed it, and what it holds is not text. The key is
+            # provably right.
+            _say_damaged(guild_id=guild_id, discord_user_id=discord_user_id)
             return None
 
         return Granted(
             token=token, github_login=held.github_login, github_user_id=held.github_user_id
         )
+
+
+def _say_damaged(*, guild_id: int, discord_user_id: int) -> None:
+    """Say once that a stored row is damaged, without naming the key as the cause (#310)."""
+    logger.warning(
+        "the board authorisation discord:%s granted in guild %s is damaged in the database, so it "
+        "counts as absent; the credential key is not the cause, and that person can authorise "
+        "again to replace it",
+        discord_user_id,
+        guild_id,
+    )
+
+
+# The smallest Fernet token: the version byte, an 8-byte time, a 16-byte IV, one 16-byte block of
+# ciphertext and a 32-byte HMAC. https://github.com/fernet/spec/blob/master/Spec.md
+_FERNET_VERSION = 0x80
+_FERNET_FIXED = 1 + 8 + 16 + 32
+_FERNET_BLOCK = 16
+# What cryptography's token decoder skips: tab, line feed, form feed, carriage return and space.
+_SKIPPED = b"\t\n\x0c\r "
+
+
+def _is_a_fernet_token(raw: bytes) -> bool:
+    """Whether a secret that would not open is shaped like a Fernet token at all.
+
+    Only which warning to give hangs on this; whether the row opens is `decrypt`'s answer alone.
+    `InvalidToken` carries no reason, and `MultiFernet` raises it the same way for bytes that are
+    no token and for a token no key signed (#310).
+
+    It accepts what `decrypt` would take from a token, and nothing more. The whitespace that
+    decoder skips is skipped here too, and the padding it does without is put back: otherwise a
+    token under a key that is gone, with a stray newline from a restore, would be called damaged,
+    and the operator told the key is not the cause when putting it back is the fix. Anything else
+    outside the alphabet makes it not a token, as it does for `decrypt`; the standard library's
+    `urlsafe_b64decode` would skip it instead, and the standard alphabet's `+` and `/` are not
+    this one's.
+    """
+    compact = raw.translate(None, _SKIPPED)
+    if b"+" in compact or b"/" in compact:
+        return False
+    try:
+        data = b64decode(compact + b"=" * (-len(compact) % 4), altchars=b"-_", validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    ciphertext = len(data) - _FERNET_FIXED
+    return (
+        data[:1] == bytes([_FERNET_VERSION])
+        and ciphertext >= _FERNET_BLOCK
+        and ciphertext % _FERNET_BLOCK == 0
+    )
 
 
 def _cipher(keys: str) -> MultiFernet | None:
