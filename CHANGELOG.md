@@ -9541,3 +9541,26 @@ feature end to end rather than assuming a predecessor the file never recorded.
 - **For whoever deploys it.** Nothing.
 - **Tests.** Each holds the lowest-id row, starts the writer, and waits until it is blocked. A
   higher-id row must still be free while it waits. Both fail on the old code.
+
+## Two servers linking one board at once no longer both succeed
+
+- **Two servers could both link the same board** (#308). `/board link` refuses a board another
+  server mirrors, but each link locks only its own repository's rows and the check is a plain
+  read. Two links of one board at the same moment each read nothing, both committed, and both
+  members were told it worked. A board two servers claim is read as nobody's, so neither was
+  polled again until one of them unlinked, and only `/board show` said so.
+- **Two links of one board now go one after the other.** A link takes the board's own advisory
+  lock, keyed on its owner (case ignored) and number, after its cards and repository row and
+  before the check. The second waits, then reads the first one's row and is refused as taken. Two
+  unrelated boards whose keys hash alike only wait for each other for one transaction, which does
+  not include the GitHub read.
+- **A pair made earlier can still exist,** so reading a board two servers claim as nobody's, and
+  `/board show` saying so, stay. It can be one linked before #201, or one this race made on any
+  build before this one: `/board show` in either server says so, and `/board unlink` in one of them
+  clears it. A link typed under an account's new login, while the other server's row still has the
+  old one, can also make a pair; the lock does not cover that, since the two keys differ.
+- **For whoever deploys it.** Nothing.
+- **Tests.** Two servers link one board, the first held inside its check: the second waits on a
+  lock, one link succeeds, the other is told the board is taken, and one server mirrors it. It
+  fails on the old code, where the second never waits. The lock key spaces test holds the new key
+  apart from the others.
