@@ -232,6 +232,66 @@ where each step lives in the code.
 A failure anywhere sends the whole delivery back to be tried again. So every step must be safe to
 repeat.
 
+The announcement lines run one after another, after the sync, in the order
+[container.py](shannon/container.py) wires them. The order matters for one of them. The merge
+stack line ([stacks.py](shannon/services/sync/stacks.py), #289) runs last:
+
+- it reads GitHub, so an outage there cannot cost a line that rings somebody;
+- on `closed`, the closing header comes before what the close did to the stack.
+
+GitHub sends no event when a pull request leaves or moves in a stack, so that line reads the whole
+stack on `opened`, `reopened`, `edited`, `closed`, `synchronize` and `stacked`, and compares it
+with the rows:
+
+- It holds the stack's own advisory lock from the read to the write, so two reconciles cannot each
+  write down what their own answer showed. A row read under the lock that sits in a stack the lock
+  does not cover widens it and starts again; the last round plans only the rows its locks cover.
+  Only time spent waiting for a lock comes out of the wait, and no wait runs into the delivery's
+  deadline: Postgres ends it first, and the delivery goes back. It also holds the delivered pull
+  request's own key, so two of its deliveries never place it at once. A delivery whose payload and
+  row name no stack still reads its row again under that key, since an older delivery of its own may
+  be placing it. Every write is made only over the revision its plan read, which covers a row in no
+  stack yet, under only its own pull request's key: should anything else have written it, the
+  reconcile that lost writes nothing and is tried again.
+- It posts first and writes after. Each line is keyed on the place revision it was planned from,
+  which only a write of that layer's own place raises (a redraw owed does not), and on what it says,
+  so a retry says only what was not said, and a retry against a changed stack says the new line. A
+  sibling thread that is gone or refused is skipped; any other Discord failure fails the delivery
+  before anything is written. A block note is keyed on its stack and cause, a blocked note also on
+  the close that caused it, so a second close is said and a retry is not. A close is said only from
+  a list read on its own delivery that holds the closing layer, shows it closed and is of the stack
+  its payload names: the open layers listed after it. The rows are never read for it, since layers
+  leave and move with no event and a stored position cannot say which layer is above.
+- An open row missing from the list keeps its place, since only its own delivery can say whether it
+  left or merged, and is marked unlisted so the other layers' blocks leave it out. A merged or
+  closed layer keeps its place as history. A landing is said only from a list that holds no open
+  layer: a stack gone, or closed with nothing listed, says nothing, since it may have dissolved and
+  the rows cannot show which layers left with no event before they merged. A delivery that a newer
+  delivery of the same pull request that reads the stack has overtaken never tells its layer it
+  left; a newer label, review request or draft switch does not count. Only a layer's own current
+  delivery places it in a stack or moves it to another: the stack its payload names, at the place
+  GitHub's list gives, or at the payload's place when that list does not hold it yet; a new position
+  in the same stack waits for a list. Another layer's delivery only repositions a layer within the
+  stack its row holds, or takes it out of the other blocks, and leaves alone a layer in no stack or
+  in a stack it did not read. A layer not placed in a list's stack (in no stack yet, or in another)
+  is told no note from that list. With no list to read, a payload that puts the layer in a stack it
+  was not in (joined, or moved from another) is written, and every other row of both stacks owes a
+  redraw; a new position in the same stack waits for the next list. Each write notes the thread its
+  plan read the layer in; a layer found in another thread (a deleted one opened again, a thread
+  moved) makes the other blocks of its stack owe a redraw.
+- Blocks whose place changed are redrawn afterwards through `/regenerate`'s silent sync, inside a
+  time limit of their own that is checked before each redraw, never by cancelling one mid-wait, and
+  never past the delivery's deadline. Each redraw's read from GitHub is cut off whole: its HTTP
+  calls and any wait behind another token mint, never a query or write in Postgres, so no cancel
+  lands in a query. Its wait for the item is set in Postgres to end by the time limit, worked out
+  once its connection is out of the pool, and is not started with no time left. What follows the
+  wait (the row written, the edit in Discord) is left to a margin kept before the deadline. A redraw
+  this delivery does not reach stays owed for the next one, and any sync that renders the block pays
+  it. A layer that left is in no stack, so the next delivery of any stack in the repository pays it.
+  A redraw that fails for good (a permission refused, the channel gone) counts as done, so one
+  broken thread cannot hold a place in every delivery; that block catches up on its own next sync. A
+  thread somebody deleted is opened again by the redraw, as `/regenerate` opens one.
+
 ## One slash command
 
 Take `/pr <link>` ([commands/sync_link.py](shannon/commands/sync_link.py)):
