@@ -68,6 +68,7 @@ from shannon.domain.models import (
     TicketSnapshot,
     TrackedSnapshot,
 )
+from shannon.domain.stacks import Change, Line, Note, Place, StackNote, StackView
 from shannon.domain.text import code_span
 from shannon.github.mentions import rewrite_a_note
 from shannon.github.urls import commit_url
@@ -133,11 +134,15 @@ def format_pull_request(
     status: Status,
     priority: Priority = Priority.UNSET,
     mentions: Mapping[str, int] | None = None,
+    stack: StackView | None = None,
 ) -> Panel:
     """Render the metadata block that lives at the top of a pull request thread.
 
     `mentions` maps a lowercased GitHub login to a Discord user ID. Anyone missing from it is
     shown as a plain username, which is the normal case for contributors nobody has linked.
+
+    `stack` is where it sits in a merge stack, read from its row rather than from GitHub, because
+    the row also knows which thread each other layer is in. Issue #289.
     """
     return _metadata(
         snapshot,
@@ -148,7 +153,27 @@ def format_pull_request(
         accent=_pull_request_accent(snapshot),
         reviewers=snapshot.reviewers,
         teams=snapshot.reviewer_teams,
+        stack=format_stack_row(stack) if stack is not None else None,
     )
+
+
+def format_stack_row(stack: StackView) -> str:
+    """The block's Stack row: which stack, how high, and a link to every other tracked layer.
+
+    `#42 · layer 2 of 3 · #101 <#t1> · #103 <#t3>`. An untracked layer has no thread to link and
+    is left out of the list, though the size still counts it. No untrusted text: numbers this bot
+    was given and thread ids Discord gave it. Issue #289.
+    """
+    parts = [_stack_name(stack.place), f"layer {stack.place.position} of {stack.place.size}"]
+    parts += [
+        f"#{other.number} <#{other.thread_id}>" if other.thread_id else f"#{other.number}"
+        for other in stack.others
+    ]
+    return " · ".join(parts)
+
+
+def _stack_name(place: Place) -> str:
+    return f"#{place.number}"
 
 
 def _pull_request_accent(snapshot: PullRequestSnapshot) -> Accent:
@@ -1000,6 +1025,7 @@ def _metadata(
     accent: Accent,
     reviewers: Iterable[Actor] | None = None,
     teams: Iterable[Actor] = (),
+    stack: str | None = None,
 ) -> Panel:
     """The block both kinds of item share; only the noun and the reviewers line differ.
 
@@ -1018,6 +1044,7 @@ def _metadata(
         ("Type", noun),
         ("State", snapshot.display_state.capitalize()),
         ("GitHub Link", snapshot.html_url),
+        *_if_set("Stack", stack),
         ("Author", _people([snapshot.author] if snapshot.author else [], mentions)),
         ("Assignees", _people(snapshot.assignees, mentions)),
     ]
@@ -1545,3 +1572,66 @@ def _changes(stats: CommitStats) -> str:
         f"With changes: +{stats.additions}, -{stats.deletions}, "
         f"{stats.changed_files} {files} changed"
     )
+
+
+# Issue #289. Headings, like every other line this bot says on its own account. Blue for a layer's
+# own place changing, since that is somebody rearranging the stack rather than work finishing;
+# red for a layer below closing unmerged, which stops this one landing; purple for a stack landed,
+# the colour a merge already wears.
+_STACK_HEADINGS: dict[Change, str] = {
+    Change.JOINED: "### 📚 Joined stack {stack}",
+    Change.MOVED: "### 📚 Moved in stack {stack}",
+    Change.MOVED_STACK: "### 📚 Moved to stack {stack}",
+    Change.LEFT: "### 📚 Left stack {stack}",
+}
+
+
+def format_stack_change(line: Line) -> Panel:
+    """A layer's own place in a stack changed: it joined, moved, moved stacks or left.
+
+    No untrusted text: stack and pull request numbers, and positions this bot counted.
+    """
+    place = line.now if line.now is not None else line.was
+    assert place is not None
+    heading = _STACK_HEADINGS[line.change].format(stack=_stack_name(place))
+    return _headed(heading, _stack_said(line), Accent.SAID)
+
+
+def _stack_said(line: Line) -> str:
+    now, was = line.now, line.was
+    if line.change is Change.JOINED and now is not None:
+        return f"Layer {now.position} of {now.size}."
+    if line.change is Change.MOVED and now is not None and was is not None:
+        return f"Now layer {now.position} of {now.size}. Was {was.position} of {was.size}."
+    if line.change is Change.MOVED_STACK and now is not None and was is not None:
+        return f"Was in stack {_stack_name(was)}. Now layer {now.position} of {now.size}."
+    return ""
+
+
+def format_stack_note(note: StackNote) -> Panel:
+    """Something happened to the stack around a layer: it is the bottom, blocked, or landed.
+
+    The branch a stack landed on is a name somebody typed, so it is fenced and defused.
+    """
+    stack = f"#{note.stack}"
+    if note.note is Note.BOTTOM:
+        return _headed(
+            f"### 📚 Now the bottom of stack {stack}",
+            "Every layer below it is merged.",
+            Accent.SAID,
+        )
+    if note.note is Note.BLOCKED:
+        return _headed(
+            f"### ⛔ Blocked: #{note.about} closed without merging",
+            f"#{note.about} is below this one in stack {stack}.",
+            Accent.CLOSED,
+        )
+    into = f" into {_fenced(note.into)}" if note.into else ""
+    if note.about == 0:
+        # A layer GitHub lists closed without merging: no count is given.
+        said = f"Every layer not closed is merged{into}."
+    elif note.about == 1:
+        said = f"Its one layer is merged{into}."
+    else:
+        said = f"All {note.about} layers are merged{into}."
+    return _headed(f"### ✅ Stack {stack} landed", said, Accent.MERGED)
