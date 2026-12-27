@@ -123,14 +123,21 @@ class GitHubTransport:
         query: Mapping[str, str | int] | None = None,
         owner: str = "",
         token: str = "",
+        headers: Mapping[str, str] | None = None,
     ) -> object:
         """`get_json` with the query as a mapping rather than as keywords.
 
         For a query parameter whose name clashes with a keyword here - the commits endpoint takes
         one called `path` - which `get_json` cannot be handed. httpx encodes it, a space, a `#`
         and anything outside ASCII included.
+
+        `headers` go on this one request over the ones every request carries. For an endpoint
+        that answers only under a newer API version than the one pinned for the rest, so moving
+        one read forward does not move them all. Issue #289.
         """
-        response = await self._fetch(path, owner=owner, token=token, params=query)
+        response = await self._fetch(
+            path, owner=owner, token=token, params=query, extra_headers=headers
+        )
         _raise_for_status(response, path)
         return _json_body(response, path)
 
