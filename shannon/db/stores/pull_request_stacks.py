@@ -1,0 +1,236 @@
+"""Where tracked pull requests sit in their merge stacks. Issue #289."""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Iterable
+from datetime import datetime
+
+from sqlalchemy import Select, and_, func, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from shannon.db.models import Repository, TrackedItem
+from shannon.domain.enums import ObjectType
+from shannon.domain.stacks import Place, StackLayer, StackView, view
+from shannon.domain.tracking import Tracking
+
+
+def _layers() -> Select[TrackedItem, int]:
+    return (
+        select(TrackedItem, Repository.discord_guild_id)
+        .join(Repository, Repository.id == TrackedItem.repository_id)
+        .where(TrackedItem.github_object_type == ObjectType.PR)
+        .order_by(TrackedItem.id)
+    )
+
+
+def _layer(item: TrackedItem, guild_id: int | None) -> StackLayer:
+    place = None
+    if (
+        item.stack_number is not None
+        and item.stack_position is not None
+        and item.stack_size is not None
+        and item.stack_native is not None
+    ):
+        place = Place(item.stack_number, item.stack_position, item.stack_size, item.stack_native)
+    return StackLayer(
+        tracked_item_id=item.id,
+        repository_id=item.repository_id,
+        number=item.github_object_number,
+        state=item.github_state,
+        thread_id=item.discord_thread_id,
+        guild_id=guild_id,
+        tracking=Tracking.of(item.tracking),
+        place=place,
+        revision=item.stack_revision,
+        shown_revision=item.stack_shown_revision,
+        place_revision=item.stack_place_revision,
+        listed=item.stack_listed,
+        thread_seen=item.stack_thread_seen,
+        payload_updated_at=item.stack_payload_updated_at,
+        payload_delivery_id=item.stack_payload_delivery_id,
+    )
+
+
+class PullRequestStackStore:
+    """Reads and writes a pull request's place in a stack. Never commits.
+
+    Every read answers frozen `StackLayer`s, so nothing a caller holds is tied to this session.
+    Only the stack reconcile writes a place, under the stack's own lock, which is what keeps two
+    reconciles of one stack from each writing down what their own answer showed. `mark_shown` is
+    the one write made after that lock is let go of, and is safe there only because it never
+    lowers what it holds.
+    """
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def get(self, tracked_item_id: int) -> StackLayer | None:
+        found = (
+            await self._session.execute(_layers().where(TrackedItem.id == tracked_item_id))
+        ).first()
+        return None if found is None else _layer(found[0], found[1])
+
+    async def in_stacks(self, *, repository_id: int, stacks: Collection[int]) -> list[StackLayer]:
+        """Every pull request written down as a layer of one of these GitHub stacks."""
+        if not stacks:
+            return []
+        rows = await self._session.execute(
+            _layers().where(
+                TrackedItem.repository_id == repository_id,
+                TrackedItem.stack_native.is_(True),
+                TrackedItem.stack_number.in_(stacks),
+            )
+        )
+        return [_layer(row[0], row[1]) for row in rows]
+
+    async def by_numbers(self, *, repository_id: int, numbers: Collection[int]) -> list[StackLayer]:
+        """The tracked pull requests among these numbers. An untracked one is simply missing."""
+        if not numbers:
+            return []
+        rows = await self._session.execute(
+            _layers().where(
+                TrackedItem.repository_id == repository_id,
+                TrackedItem.github_object_number.in_(numbers),
+            )
+        )
+        return [_layer(row[0], row[1]) for row in rows]
+
+    async def remember(
+        self, tracked_item_id: int, place: Place, expected: int, *, seen: int | None = None
+    ) -> bool:
+        """`seen` is the thread the caller's plan read this layer in, written down with the place,
+        and likewise for `unlist` and `touch`."""
+        return await self._write(
+            tracked_item_id,
+            expected,
+            stack_thread_seen=seen,
+            stack_place_revision=TrackedItem.stack_place_revision + 1,
+            stack_number=place.number,
+            stack_position=place.position,
+            stack_size=place.size,
+            stack_native=place.native,
+            stack_listed=True,
+        )
+
+    async def forget(self, tracked_item_id: int, expected: int) -> bool:
+        return await self._write(
+            tracked_item_id,
+            expected,
+            stack_number=None,
+            stack_position=None,
+            stack_size=None,
+            stack_native=None,
+            stack_listed=True,
+            stack_thread_seen=None,
+            stack_place_revision=TrackedItem.stack_place_revision + 1,
+        )
+
+    async def unlist(self, tracked_item_id: int, expected: int, *, seen: int | None = None) -> bool:
+        """Its place is kept, and left out of the other layers' blocks until a list holds it."""
+        return await self._write(
+            tracked_item_id, expected, stack_listed=False, stack_thread_seen=seen
+        )
+
+    async def touch(self, tracked_item_id: int, expected: int, *, seen: int | None = None) -> bool:
+        """Nothing about this layer's own place changed, but its block owes a redraw."""
+        return await self._write(tracked_item_id, expected, stack_thread_seen=seen)
+
+    async def heard(self, tracked_item_id: int, *, updated_at: datetime, delivery_id: int) -> None:
+        """A delivery of this pull request that reads its stack was worked through. Written only
+        over an older one, ordered as `is_superseded` orders them: GitHub's update time, then the
+        queue's number. Never lowered, so a delivery retried late leaves a newer one's in place.
+        It raises no revision: nothing in a block shows it."""
+        at = TrackedItem.stack_payload_updated_at
+        number = TrackedItem.stack_payload_delivery_id
+        await self._session.execute(
+            update(TrackedItem)
+            .where(
+                TrackedItem.id == tracked_item_id,
+                or_(
+                    at.is_(None),
+                    at < updated_at,
+                    and_(at == updated_at, or_(number.is_(None), number < delivery_id)),
+                ),
+            )
+            .values(stack_payload_updated_at=updated_at, stack_payload_delivery_id=delivery_id)
+            .execution_options(synchronize_session=False)
+        )
+
+    async def _write(self, tracked_item_id: int, expected: int, **values: object) -> bool:
+        """Raise the revision and write, only over the revision the caller read. False where
+        another writer got there first and nothing was written."""
+        written = await self._session.scalar(
+            update(TrackedItem)
+            .where(TrackedItem.id == tracked_item_id, TrackedItem.stack_revision == expected)
+            .values(stack_revision=TrackedItem.stack_revision + 1, **values)
+            .returning(TrackedItem.id)
+            .execution_options(synchronize_session=False)
+        )
+        return written is not None
+
+    async def owed(self, *, repository_id: int, stacks: Iterable[int]) -> list[StackLayer]:
+        """The open layers of these stacks whose block shows an older place than the row holds,
+        and this repository's open rows in no stack whose block still shows one.
+
+        Only open ones with a thread: a merged layer's thread is shut and archived, and redrawing
+        it would wake it for a link nobody is reading. A layer that left is in no stack any more,
+        so no stack's delivery would find it by number. A redraw its own delivery did not reach is
+        paid by the next delivery of any stack in the repository, rather than only by its own next
+        sync. A row only ever owes one in no stack once it was forgotten, so there are few. With no
+        stacks given, nothing: a delivery that reads no stack pays no redraw, not even one a row in
+        no stack owes.
+        """
+        wanted = set(stacks)
+        if not wanted:
+            return []
+        rows = await self._session.execute(
+            _layers().where(
+                TrackedItem.repository_id == repository_id,
+                TrackedItem.github_state == "open",
+                TrackedItem.discord_thread_id.is_not(None),
+                TrackedItem.stack_shown_revision < TrackedItem.stack_revision,
+                or_(TrackedItem.stack_number.in_(wanted), TrackedItem.stack_number.is_(None)),
+            )
+        )
+        return [_layer(row[0], row[1]) for row in rows]
+
+    async def owed_by(self, tracked_item_ids: Collection[int]) -> list[StackLayer]:
+        """The same, for rows named outright: a layer that has just left a stack is in none."""
+        if not tracked_item_ids:
+            return []
+        rows = await self._session.execute(
+            _layers().where(
+                TrackedItem.id.in_(tracked_item_ids),
+                TrackedItem.github_state == "open",
+                TrackedItem.discord_thread_id.is_not(None),
+                TrackedItem.stack_shown_revision < TrackedItem.stack_revision,
+            )
+        )
+        return [_layer(row[0], row[1]) for row in rows]
+
+    async def mark_shown(self, tracked_item_id: int, revision: int) -> None:
+        """The block now shows this revision. Never lowered: a slower redraw of an older one
+        finishing last must not leave a newer one looking paid for."""
+        await self._session.execute(
+            update(TrackedItem)
+            .where(TrackedItem.id == tracked_item_id)
+            .values(stack_shown_revision=func.greatest(TrackedItem.stack_shown_revision, revision))
+            .execution_options(synchronize_session=False)
+        )
+
+    async def view_of(self, tracked_item_id: int) -> tuple[StackView | None, int]:
+        """What the block says about this pull request's stack, and the revision it says it at."""
+        me = await self.get(tracked_item_id)
+        if me is None or me.place is None:
+            return None, 0 if me is None else me.revision
+        rows = await self._session.execute(
+            _layers().where(
+                TrackedItem.repository_id
+                == select(TrackedItem.repository_id)
+                .where(TrackedItem.id == tracked_item_id)
+                .scalar_subquery(),
+                TrackedItem.stack_number == me.place.number,
+                TrackedItem.stack_native.is_(me.place.native),
+            )
+        )
+        return view(me, [_layer(row[0], row[1]) for row in rows]), me.revision
