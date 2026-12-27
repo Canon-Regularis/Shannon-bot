@@ -235,6 +235,88 @@ def test_a_conversation_learns_its_channel_only_from_an_item_still_in_its_thread
     assert asyncio.run(_run(migration_url, moved_on)) is None
 
 
+def test_a_pull_request_from_before_0041_is_in_no_stack(migration_url: str) -> None:
+    """0041 fills nothing. Issue #289.
+
+    GitHub is the only source for a stack, so a row from before learns its place from a later
+    delivery. Both counters start level, so no block is owed a redraw it does not need, and the
+    row counts as listed, so nothing leaves it out of a block before a list has been read.
+    """
+    config = alembic_config(migration_url)
+    command.upgrade(config, "0040")
+    for statement in (
+        "INSERT INTO repositories (id, github_repo_id, repo_name, repo_url, discord_guild_id) "
+        "VALUES (1, 10, 'octocat/hello', 'https://github.com/octocat/hello', 1)",
+        "INSERT INTO tracked_items (id, repository_id, github_object_id, github_object_type, "
+        "github_object_number, github_url, title, github_state, status, priority) VALUES "
+        "(1, 1, 801, 'PR', 1, 'https://github.com/octocat/hello/pull/1', 'One', 'open', "
+        "'BACKLOG', 'UNSET')",
+    ):
+        asyncio.run(_run(migration_url, statement))
+
+    command.upgrade(config, "head")
+
+    placed = (
+        "SELECT coalesce(stack_number, stack_position, stack_size) IS NULL AND stack_native IS NULL"
+        " AND pr_base_ref IS NULL AND pr_head_ref IS NULL"
+        " AND stack_revision = 0 AND stack_shown_revision = 0 AND stack_listed"
+        " AND stack_thread_seen IS NULL AND stack_place_revision = 0"
+        " AND stack_payload_updated_at IS NULL AND stack_payload_delivery_id IS NULL"
+        " FROM tracked_items WHERE id = 1"
+    )
+    assert asyncio.run(_run(migration_url, placed)) is True
+
+
+@pytest.mark.parametrize(
+    "column", ["stack_revision", "stack_shown_revision", "stack_place_revision"]
+)
+def test_every_stack_counter_starts_at_nothing(migration_url: str, column: str) -> None:
+    """0041's defaults, read out of the database: Alembic's comparison ignores server defaults."""
+    command.upgrade(alembic_config(migration_url), "head")
+
+    nullable, default = asyncio.run(_column(migration_url, "tracked_items", column))
+
+    assert nullable == "NO"
+    assert default == "0"
+
+
+def test_a_layer_counts_as_listed_until_a_list_leaves_it_out(migration_url: str) -> None:
+    command.upgrade(alembic_config(migration_url), "head")
+
+    nullable, default = asyncio.run(_column(migration_url, "tracked_items", "stack_listed"))
+
+    assert nullable == "NO"
+    assert default == "true"
+
+
+def test_a_layer_is_placed_whole_or_not_at_all(migration_url: str) -> None:
+    """0041's check, read out of the database: Alembic's comparison does not see CHECK.
+
+    A stack number with no place in it cannot be drawn, and a place outside the stack's size is
+    no place, so the database refuses both rather than leave the reconcile to read one back.
+    """
+    command.upgrade(alembic_config(migration_url), "head")
+
+    definition = asyncio.run(
+        _run(
+            migration_url,
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+            "WHERE conname = 'ck_tracked_items_stack_whole'",
+        )
+    )
+
+    assert isinstance(definition, str), "the check is not there"
+    for clause in (
+        "stack_number IS NULL",
+        "stack_position IS NOT NULL",
+        "stack_size IS NOT NULL",
+        "stack_native IS NOT NULL",
+        "stack_position >= 1",
+        "stack_position <= stack_size",
+    ):
+        assert clause in definition, definition
+
+
 def test_migrations_roll_back(migration_url: str) -> None:
     config = alembic_config(migration_url)
     command.upgrade(config, "head")
