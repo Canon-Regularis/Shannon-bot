@@ -164,6 +164,7 @@ REGISTERED = {
                     ("draft", "draft"),
                     ("people", "people"),
                     ("state", "state"),
+                    ("stack", "stack"),
                 ),
             ),
             Option(

@@ -59,6 +59,9 @@ _COVERS: dict[ObjectType, dict[TrackedEvent, str]] = {
         TrackedEvent.DRAFT: "leaving draft and going back into it",
         TrackedEvent.PEOPLE: "review requests and assignments",
         TrackedEvent.STATE: "closing, merging and reopening",
+        TrackedEvent.STACK: (
+            "joining, leaving and moving in a merge stack, a new bottom, a block and the landing"
+        ),
     },
     ObjectType.ISSUE: {
         TrackedEvent.COMMENTS: "comments",
