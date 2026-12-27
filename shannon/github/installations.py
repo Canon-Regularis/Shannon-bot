@@ -27,7 +27,13 @@ from shannon.github.errors import (
 )
 from shannon.github.mapping import parse_timestamp
 from shannon.github.responses import json_object
-from shannon.github.transport import github_headers, is_rate_limited, retry_after
+from shannon.github.transport import (
+    cut_off,
+    github_headers,
+    holding,
+    is_rate_limited,
+    retry_after,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -177,7 +183,7 @@ class InstallationTokens:
             return held[0]
 
         lock = self._locks.setdefault(installation, asyncio.Lock())
-        async with lock:
+        async with holding(lock):
             # Checked again inside the lock: without it, ten deliveries arriving together
             # each mint a token, and every mint counts against the App's rate limit.
             held = self._minted.get(installation)
@@ -200,7 +206,7 @@ class InstallationTokens:
         request rather than once per command the way `installed_on` does, so the cost is real and
         is the price of the map never getting permanently stuck again.
         """
-        async with self._discovery:
+        async with holding(self._discovery):
             says = await self._directory.installation_for(owner)
             if says.knows is Knows.AN_INSTALLATION:
                 return says.installation_id
@@ -405,7 +411,8 @@ class InstallationTokens:
         """
         headers = {**github_headers(), "Authorization": f"Bearer {jwt}"}
         try:
-            return await self._http.request(method, url, params=params, headers=headers)
+            async with cut_off():
+                return await self._http.request(method, url, params=params, headers=headers)
         except httpx.HTTPError as exc:
             raise GitHubUnavailableError(f"Could not reach GitHub: {exc}") from exc
 

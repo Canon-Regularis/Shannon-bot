@@ -14,10 +14,12 @@ board reader - so every service holding the client could GET anything with an in
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Generator, Mapping
+from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
 from typing import Protocol
 
@@ -67,6 +69,59 @@ class SuppliesTokens(Protocol):
     """
 
     async def token_for(self, owner: str) -> str: ...
+
+
+# When the HTTP calls of reads made in this task have to be over, on the event loop's clock, or
+# None for no limit beyond the client's own timeouts. Issue #289.
+_CUT_OFF_AT: ContextVar[float | None] = ContextVar("github_reads_cut_off_at", default=None)
+
+
+@contextlib.contextmanager
+def reads_cut_off_after(seconds: float) -> Generator[None]:
+    """Every read from GitHub inside the block is over within `seconds`, all its requests together.
+
+    httpx's timeout is per phase (connecting, each chunk read), and one read can be two requests
+    (a token minted, then the read), so nothing else bounds a read as a whole. The HTTP calls are
+    cut off by cancelling them, and so is a wait behind another caller's token mint or discovery,
+    which is a wait on an asyncio lock and safe to cancel. The installation map's queries and
+    writes in Postgres on the way (a lookup per token; on a miss a second lookup and a write; on a
+    mint GitHub refuses, a write) are never cancelled, because a cancel landing in a query is what
+    every wait in the database is bounded there to avoid. A read cut off raises
+    `GitHubUnavailableError`.
+    """
+    token = _CUT_OFF_AT.set(asyncio.get_running_loop().time() + seconds)
+    try:
+        yield
+    finally:
+        _CUT_OFF_AT.reset(token)
+
+
+@contextlib.asynccontextmanager
+async def cut_off() -> AsyncGenerator[None]:
+    """Around one HTTP call of a read: over by the time `reads_cut_off_after` set, if it set one."""
+    at = _CUT_OFF_AT.get()
+    if at is None:
+        yield
+        return
+    try:
+        async with asyncio.timeout_at(at):
+            yield
+    except TimeoutError as exc:
+        raise GitHubUnavailableError("GitHub did not answer in the time this read had") from exc
+
+
+@contextlib.asynccontextmanager
+async def holding(lock: asyncio.Lock) -> AsyncGenerator[None]:
+    """`lock`, waited for no longer than `reads_cut_off_after` set, if it set a time.
+
+    Only the wait is cut off. Once held, the work under the lock is bounded call by call.
+    """
+    async with cut_off():
+        await lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 class GitHubTransport:
@@ -323,7 +378,8 @@ class GitHubTransport:
         """
         try:
             headers = {**await self._authorization(owner, token), **(extra_headers or {})}
-            return await self._client.get(url, params=params, headers=headers)
+            async with cut_off():
+                return await self._client.get(url, params=params, headers=headers)
         except httpx.HTTPError as exc:
             raise _unreachable(exc) from exc
 
