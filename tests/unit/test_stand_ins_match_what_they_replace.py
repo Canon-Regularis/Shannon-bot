@@ -79,6 +79,7 @@ from shannon.github.client import (
     ReadsCommits,
     ReadsFileHistory,
     ReadsReviewComments,
+    ReadsStacks,
     ReadsWhoWroteIt,
 )
 from shannon.github.installations import InstallationTokens, ResolvesInstallations
@@ -267,6 +268,8 @@ IMPLEMENTATIONS: list[tuple[type[Any], type[Any]]] = [
     (ReadsReviewComments, HttpGitHubClient),
     (ReadsFileHistory, FakeGitHubClient),
     (ReadsFileHistory, HttpGitHubClient),
+    (ReadsStacks, FakeGitHubClient),
+    (ReadsStacks, HttpGitHubClient),
     # `ReadsJson` was missing from this table all along, and `get_json` and `get_pages` have just
     # grown a parameter in three places at once. This is exactly the drift the file exists for.
     # Since issue #271 it is the transport that the board reader is built over, and its write half

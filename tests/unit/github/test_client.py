@@ -6,13 +6,14 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from email.utils import format_datetime
-from typing import Any
+from typing import Any, ClassVar
 
 import httpx
 import pytest
 
 from shannon.domain.models import RepositorySnapshot
-from shannon.github.client import HttpGitHubClient
+from shannon.domain.stacks import StackPullRequest, StackSnapshot
+from shannon.github.client import STACKS_API_VERSION, HttpGitHubClient
 from shannon.github.errors import (
     GitHubAuthError,
     GitHubError,
@@ -22,7 +23,13 @@ from shannon.github.errors import (
     GitHubUnavailableError,
 )
 from shannon.github.people import Standing
-from shannon.github.transport import MAX_PAGES, GitHubTransport, SuppliesTokens, github_headers
+from shannon.github.transport import (
+    API_VERSION,
+    MAX_PAGES,
+    GitHubTransport,
+    SuppliesTokens,
+    github_headers,
+)
 from tests.support import github_payloads as payloads
 
 
@@ -2960,3 +2967,172 @@ class TestWritingToAProjectBoard:
                 await transport.patch_json(
                     "/users/monalisa/projectsV2/6/items/99", owner="monalisa", json={}
                 )
+
+
+class TestReadingAStack:
+    """`get_stack`. Issue #289."""
+
+    BODY: ClassVar[dict[str, Any]] = {
+        "id": 9876543,
+        "number": 42,
+        "base": {"ref": "main"},
+        "open": True,
+        "pull_requests": [
+            {
+                "number": 101,
+                "state": "closed",
+                "merged_at": "2026-12-01T00:00:00Z",
+                "head": {"ref": "user-model"},
+                "base": {"ref": "main"},
+            },
+            {
+                "number": 102,
+                "state": "open",
+                "merged_at": None,
+                "head": {"ref": "user-api"},
+                "base": {"ref": "user-model"},
+            },
+        ],
+    }
+
+    async def test_it_reads_the_stack_bottom_first(self) -> None:
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(200, json=self.BODY)
+
+        async with client_with(handler) as client:
+            found = await client.get_stack("acme", "widget", 42)
+
+        assert found == StackSnapshot(
+            number=42,
+            open=True,
+            base_ref="main",
+            layers=(
+                StackPullRequest(
+                    101, open=False, merged=True, head_ref="user-model", base_ref="main"
+                ),
+                StackPullRequest(
+                    102, open=True, merged=False, head_ref="user-api", base_ref="user-model"
+                ),
+            ),
+        )
+        assert seen[0].url.path == "/repos/acme/widget/stacks/42"
+
+    async def test_it_asks_under_the_version_the_stacks_are_documented_under(self) -> None:
+        """Only this read moves forward; every other one keeps the pinned version."""
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            if request.url.path.endswith("/stacks/42"):
+                return httpx.Response(200, json=self.BODY)
+            return httpx.Response(200, json=payloads.repository())
+
+        built = HttpGitHubClient(
+            http_client=httpx.AsyncClient(
+                transport=httpx.MockTransport(handler),
+                base_url="https://api.github.com",
+                headers=github_headers(),
+            )
+        )
+        async with built as client:
+            await client.get_stack("acme", "widget", 42)
+            await client.get_repository("acme", "widget")
+
+        assert seen[0].headers["X-GitHub-Api-Version"] == STACKS_API_VERSION
+        assert seen[1].headers["X-GitHub-Api-Version"] == API_VERSION
+
+    async def test_a_stack_github_has_not_got_is_none(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(404, json={"message": "Not Found"})
+
+        async with client_with(handler) as client:
+            assert await client.get_stack("acme", "widget", 42) is None
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            pytest.param([], id="not an object"),
+            pytest.param({k: v for k, v in BODY.items() if k != "pull_requests"}, id="no layers"),
+            pytest.param({k: v for k, v in BODY.items() if k != "open"}, id="no open"),
+            pytest.param({k: v for k, v in BODY.items() if k != "number"}, id="no number"),
+            pytest.param({**BODY, "number": "42"}, id="number as text"),
+            pytest.param({**BODY, "number": 0}, id="number zero"),
+            pytest.param({**BODY, "number": 43}, id="another stack"),
+            pytest.param({**BODY, "pull_requests": []}, id="open and empty"),
+        ],
+    )
+    async def test_a_body_that_cannot_be_read_is_an_outage(self, body: object) -> None:
+        """Read as empty, it would tell every layer it had left; read as this stack when it is
+        another, it would plan that one's layers as this one's."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=body)
+
+        async with client_with(handler) as client:
+            with pytest.raises(GitHubUnavailableError):
+                await client.get_stack("acme", "widget", 42)
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            pytest.param({"state": "open"}, id="no number"),
+            pytest.param("101", id="not an object"),
+            pytest.param(None, id="null"),
+            pytest.param({"number": 101}, id="no state"),
+            pytest.param({"number": 101, "state": "merged"}, id="unknown state"),
+        ],
+    )
+    async def test_a_layer_that_cannot_be_read_is_an_outage(self, bad: object) -> None:
+        """Dropped, it would count every layer above it one lower and the stack one shorter."""
+        body = {**self.BODY, "pull_requests": [bad, *self.BODY["pull_requests"]]}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=body)
+
+        async with client_with(handler) as client:
+            with pytest.raises(GitHubUnavailableError):
+                await client.get_stack("acme", "widget", 42)
+
+    async def test_a_closed_stack_with_no_layers_left_is_read(self) -> None:
+        """Not open and empty says one thing: nothing is left in it. Read as a stack, not an
+        outage, and no note is said from it."""
+        body = {**self.BODY, "open": False, "pull_requests": []}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=body)
+
+        async with client_with(handler) as client:
+            found = await client.get_stack("acme", "widget", 42)
+
+        assert found is not None
+        assert (found.number, found.open, found.layers) == (42, False, ())
+
+    async def test_a_layer_merged_without_a_merge_time_is_merged(self) -> None:
+        """GitHub says merged either way round, depending on what answers."""
+        layer = {"number": 101, "state": "closed", "merged": True, "head": {"ref": "a"}}
+        body = {**self.BODY, "pull_requests": [layer]}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=body)
+
+        async with client_with(handler) as client:
+            found = await client.get_stack("acme", "widget", 42)
+
+        assert found is not None
+        assert found.layers[0].merged
+
+    async def test_a_slash_in_a_name_stays_inside_its_segment(self) -> None:
+        """Issue #271's rule, for a read that never built its path by hand."""
+        seen: list[bytes] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request.url.raw_path)
+            return httpx.Response(404, json={"message": "Not Found"})
+
+        async with client_with(handler) as client:
+            await client.get_stack("acme", "widget/evil", 42)
+
+        assert seen == [b"/repos/acme/widget%2Fevil/stacks/42"]

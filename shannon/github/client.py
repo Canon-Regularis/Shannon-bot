@@ -38,6 +38,7 @@ from shannon.domain.models import (
     ReviewCommentSnapshot,
     ReviewSnapshot,
 )
+from shannon.domain.stacks import StackSnapshot
 from shannon.github import mapping
 from shannon.github.errors import GitHubNotFoundError, GitHubUnavailableError
 from shannon.github.people import NO_ACCESS, Standing
@@ -48,6 +49,10 @@ logger = logging.getLogger(__name__)
 # GitHub's maximum, and the right end of the range to be at. A backlog is read whole, so round
 # trips are the thing to spend the fewest of; there is no partial answer worth asking for.
 LIST_PAGE_SIZE = 100
+
+# The API version GitHub documents the stacks endpoints under. Issue #289: it is newer than the
+# version every other read pins, and only the stack read asks for it.
+STACKS_API_VERSION = "2026-03-10"
 
 # Constrained rather than bound, so reading the pulls endpoint gives back pull requests and the
 # issues endpoint gives back issues. One paging helper serves both and neither caller has to say
@@ -158,11 +163,23 @@ class ReadsFileHistory(Protocol):
     ) -> Sequence[CommitRef] | None: ...
 
 
+class ReadsStacks(Protocol):
+    """How a merge stack is read whole. Issue #289.
+
+    GitHub sends no event when a pull request leaves a stack or moves in one, so the stack itself
+    is the only place either shows. None means GitHub has no such stack: unstacked, dissolved, or
+    never there.
+    """
+
+    async def get_stack(self, owner: str, name: str, number: int) -> StackSnapshot | None: ...
+
+
 class GitHubClient(
     ListsOpenItems,
     LooksUpUsers,
     ReadsCommits,
     ReadsFileHistory,
+    ReadsStacks,
     ReadsReviewComments,
     ReadsWhoWroteIt,
     Protocol,
@@ -435,6 +452,29 @@ class HttpGitHubClient:
             return None
         parsed = (mapping.commit_ref(row) for row in (body if is_json_list(body) else []))
         return [commit for commit in parsed if commit is not None]
+
+    async def get_stack(self, owner: str, name: str, number: int) -> StackSnapshot | None:
+        """One merge stack, bottom layer first, or None where GitHub has no such stack.
+
+        Asked under the API version the stacks endpoints are documented under, which is newer than
+        the one every other read pins. Only this read moves forward. A body that cannot be read is
+        an outage rather than an empty stack: reading it as empty would tell every layer it left.
+        So is one about another stack, which would be planned as this one.
+        """
+        endpoint = f"{_repository(owner, name)}/stacks/{number}"
+        try:
+            body = await self._transport.read_json(
+                endpoint, owner=owner, headers={"X-GitHub-Api-Version": STACKS_API_VERSION}
+            )
+        except GitHubNotFoundError:
+            logger.info("GitHub has no stack %s on %s/%s", number, owner, name)
+            return None
+        found = mapping.stack(body)
+        if found is None or found.number != number:
+            raise GitHubUnavailableError(
+                f"GitHub returned an unusable stack for {owner}/{name} stack {number}"
+            )
+        return found
 
     async def get_pull_request(self, owner: str, name: str, number: int) -> PullRequestSnapshot:
         payload = await self._get(f"{_repository(owner, name)}/pulls/{number}", owner)
