@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
-from collections.abc import AsyncGenerator
+import math
+from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 
@@ -36,6 +39,26 @@ LOCK_WAIT_SECONDS = 15.0
 
 # Postgres' own code for a wait the session asked to be cut short.
 _LOCK_NOT_AVAILABLE = "55P03"
+
+# When every wait for an item in this task has to be over, on the event loop's clock, or None
+# for no limit beyond the lock's own. Issue #289.
+_WAITS_END_BY: ContextVar[float | None] = ContextVar("shannon_item_waits_end_by", default=None)
+
+
+@contextlib.contextmanager
+def item_waits_end_by(at: float) -> Generator[None]:
+    """Every wait for an item inside the block is over by `at`, or not started.
+
+    For work that runs after its caller's own business is done, close to a deadline that would
+    cancel it: the wait is cut short in Postgres, never by a cancel landing mid-query, and it is
+    worked out once a connection is in hand, so a slow checkout from the pool does not push it
+    past `at`. A wait with no time left raises `ItemBusyError` without asking Postgres.
+    """
+    token = _WAITS_END_BY.set(at)
+    try:
+        yield
+    finally:
+        _WAITS_END_BY.reset(token)
 
 
 class ItemBusyError(ShannonError):
@@ -106,11 +129,18 @@ class ItemLock:
 
         `set_config(..., true)` rather than `SET LOCAL`, which takes no parameter. Both are
         scoped to the transaction the first statement here opens, so the deadline goes back with
-        the connection and no later borrower of it inherits one.
+        the connection and no later borrower of it inherits one. The connection is taken from the
+        pool before the wait is worked out, for `item_waits_end_by`.
         """
-        await session.execute(
-            select(func.set_config("lock_timeout", f"{int(self._wait_for * 1000)}ms", True))
-        )
+        await session.connection()
+        wait = self._wait_for
+        ends_by = _WAITS_END_BY.get()
+        if ends_by is not None:
+            wait = min(wait, ends_by - asyncio.get_running_loop().time())
+            if wait <= 0:
+                raise ItemBusyError(f"No time was left to wait for item {github_object_id}.")
+        milliseconds = max(1, math.ceil(wait * 1000))
+        await session.execute(select(func.set_config("lock_timeout", f"{milliseconds}ms", True)))
         try:
             await session.execute(
                 select(func.pg_advisory_xact_lock(ONE_ITEM_AT_A_TIME, _lock_key(github_object_id)))
@@ -121,8 +151,8 @@ class ItemLock:
             if getattr(error.orig, "sqlstate", None) != _LOCK_NOT_AVAILABLE:
                 raise
             logger.info(
-                "gave up waiting %ss for item %s, which something else is still writing to",
-                self._wait_for,
+                "gave up waiting %.1fs for item %s, which something else is still writing to",
+                wait,
                 github_object_id,
             )
             raise ItemBusyError(
