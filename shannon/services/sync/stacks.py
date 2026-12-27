@@ -1,0 +1,626 @@
+"""Following a pull request's merge stack, and telling each layer what changed. Issue #289.
+
+GitHub sends `stacked` when a pull request joins a stack and nothing at all when one leaves or
+moves, so no single delivery says what happened to a stack. Every lifecycle delivery of a stacked
+pull request reads the stack whole from GitHub instead and sets it against what was written down
+last time: whatever order the deliveries come in, and however many there are, each one compares
+GitHub's current answer with the rows.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import AsyncGenerator, Collection, Iterable, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import timedelta
+from typing import Protocol
+
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from shannon.db.locks import hold_stack
+from shannon.db.stores.pull_request_stacks import PullRequestStackStore
+from shannon.discord_bot.errors import DiscordGatewayError, ThreadNotFoundError
+from shannon.discord_bot.panels import Panel
+from shannon.domain.errors import PermanentError, ShannonError
+from shannon.domain.models import PullRequestSnapshot
+from shannon.domain.stacks import (
+    STACK_ACTIONS,
+    Delivered,
+    Line,
+    StackLayer,
+    StackNote,
+    StackPlan,
+    StackSnapshot,
+    Write,
+    line_key,
+    own_plan,
+    plan,
+)
+from shannon.domain.tracking import TrackedEvent
+from shannon.github.client import ReadsStacks
+from shannon.github.errors import GitHubError
+from shannon.services.sync.announcements import Arrival, ClaimedLine
+from shannon.services.sync.one_at_a_time import item_waits_end_by
+from shannon.services.sync.staleness import is_superseded
+
+logger = logging.getLogger(__name__)
+
+# How long a reconcile waits in all for other reconciles of its stacks, however many stacks and
+# rounds that takes, for the reason `ItemLock` gives for its own wait: bounded in the database,
+# not by cancelling. It follows the sync's own item wait inside one delivery's budget, which
+# test_the_item_wait_fits_the_delivery_budget.py adds up.
+STACK_WAIT_SECONDS = 10.0
+
+# Blocks redrawn per delivery at most. Each is a read from GitHub and an edit in Discord, one
+# after another, inside one delivery's budget. The rest stay owed and the next delivery of the
+# stack pays them.
+MOST_REDRAWS = 5
+
+# How long a redraw waits for an item somebody else is writing to. Short, because a redraw is
+# never urgent: an item that busy is being written by a sync that renders its block anyway, and a
+# block not redrawn stays owed. container.py builds the redraw's syncs with it.
+REDRAW_ITEM_WAIT_SECONDS = 2.0
+
+# How long the HTTP calls of a redraw's read from GitHub may take together: a token minted and
+# the pull request read. container.py cuts them off there (`reads_cut_off_after`), a wait behind
+# another token mint included, never a query or write in Postgres on the way, so no cancel lands
+# in a query. A redraw reads, then waits for its item, so one starts only with room for both; its
+# wait ends by the redraws' time limit (`item_waits_end_by`). What follows (the row written, the
+# edit in Discord) is left to `DEADLINE_MARGIN_SECONDS`.
+REDRAW_FETCH_SECONDS = 5.0
+REDRAW_ROOM_SECONDS = REDRAW_FETCH_SECONDS + REDRAW_ITEM_WAIT_SECONDS
+
+# How long before a delivery's deadline every wait in Postgres has to be over. The handler's
+# clock starts a moment after the worker's, and a write still runs after a wait.
+DEADLINE_MARGIN_SECONDS = 2.0
+
+# The share of one delivery's budget its redraws may take. container.py wires it, and the redraws
+# also stop where the delivery's own budget ends, whichever comes first.
+REDRAW_SHARE = 0.25
+
+# How many times a reconcile takes its locks again because a row it read turned out to sit in a
+# stack it had not locked. The last round plans only the rows its locks cover and leaves the rest
+# to their own stacks' deliveries.
+MOST_LOCK_ROUNDS = 3
+
+# Postgres' own code for a wait the session asked to be cut short.
+_LOCK_NOT_AVAILABLE = "55P03"
+
+
+class StackBusyError(ShannonError):
+    """Another reconcile held this stack for longer than the wait allows, or wrote one of its rows
+    between this one's read and its write.
+
+    Not permanent: the other one is about to finish, and the worker's next attempt reads again.
+    """
+
+
+@dataclass(slots=True)
+class StackWait:
+    """What is left of one reconcile's wait for its stacks, in seconds, and the time on the event
+    loop's clock by which any wait has to be over, where the delivery has a deadline."""
+
+    left: float
+    until: float | None = None
+
+
+class StackLock:
+    """One reconcile at a time per stack, from the first read to the last write."""
+
+    def __init__(
+        self,
+        sessionmaker: async_sessionmaker[AsyncSession],
+        *,
+        wait_for: float = STACK_WAIT_SECONDS,
+    ) -> None:
+        self._sessionmaker = sessionmaker
+        self._wait_for = wait_for
+
+    def wait(self, *, until: float | None = None) -> StackWait:
+        """The waiting one reconcile may do, however many times it takes locks, and never past
+        `until`."""
+        return StackWait(self._wait_for, until)
+
+    @asynccontextmanager
+    async def held(
+        self, *, repository_id: int, keys: Iterable[str], wait: StackWait | None = None
+    ) -> AsyncGenerator[None]:
+        """Hold every one of these stacks until the block ends, or raise `StackBusyError`.
+
+        Taken in sorted order, so two reconciles that each need the same two stacks queue for the
+        first rather than each holding one. Every wait comes out of the one `wait`, so two keys or
+        a second round never wait twice as long. Only time spent waiting for a lock is taken from
+        it: a slow read from GitHub in one round must not leave the next none. A connection is
+        held for the length of the block, Discord calls and the read from GitHub included, for
+        the reason `ItemLock` gives: two reconciles of one stack interleaved could each say what
+        their own answer showed.
+
+        The connection is taken from the pool before any wait is worked out: that can take up to
+        the pool's own timeout, and a lock wait worked out before it would run that much past the
+        deadline it was fitted to.
+        """
+        wait = self.wait() if wait is None else wait
+        loop = asyncio.get_running_loop()
+        async with self._sessionmaker() as session:
+            await session.connection()
+            for key in sorted(set(keys)):
+                left = wait.left if wait.until is None else min(wait.left, wait.until - loop.time())
+                if left <= 0:
+                    raise StackBusyError(f"No time was left to wait for stack {key}.")
+                began = loop.time()
+                try:
+                    await hold_stack(
+                        session, repository_id=repository_id, key=key, wait_seconds=left
+                    )
+                except DBAPIError as error:
+                    if getattr(error.orig, "sqlstate", None) != _LOCK_NOT_AVAILABLE:
+                        raise
+                    logger.info(
+                        "gave up waiting %.1fs for stack %s, which another reconcile still holds",
+                        left,
+                        key,
+                    )
+                    raise StackBusyError(
+                        f"Stack {key} is being reconciled by something else."
+                    ) from error
+                finally:
+                    wait.left -= loop.time() - began
+            yield
+
+
+class RedrawsABlock(Protocol):
+    """Reading one item from GitHub again and rewriting its block, ringing nobody.
+
+    `ItemRegeneration`, the path `/regenerate` takes: its sync has no notifier and an empty
+    allow-list, so redrawing a layer whose people have an unspent claim pings none of them.
+    """
+
+    async def regenerate(self, *, thread_id: int) -> object: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _Widen:
+    """A row read under the locks sits in a stack they do not cover: take these as well."""
+
+    keys: frozenset[int]
+
+
+class StackRenderer(Protocol):
+    def __call__(self, line: Line) -> Panel: ...
+
+
+class NoteRenderer(Protocol):
+    def __call__(self, note: StackNote) -> Panel: ...
+
+
+class StackLine:
+    """Reads a stacked pull request's stack, says what changed, and writes it down."""
+
+    def __init__(
+        self,
+        sessionmaker: async_sessionmaker[AsyncSession],
+        line: ClaimedLine,
+        github: ReadsStacks,
+        *,
+        lock: StackLock,
+        redraw: RedrawsABlock,
+        render: StackRenderer,
+        render_note: NoteRenderer,
+        redraw_within: timedelta,
+        delivery_within: timedelta,
+    ) -> None:
+        self._sessionmaker = sessionmaker
+        self._line = line
+        self._github = github
+        self._lock = lock
+        self._redraw = redraw
+        self._render = render
+        self._render_note = render_note
+        self._redraw_within = redraw_within
+        self._delivery_within = delivery_within
+
+    async def say(self, arrival: Arrival) -> None:
+        snapshot = arrival.snapshot
+        if not isinstance(snapshot, PullRequestSnapshot) or arrival.action not in STACK_ACTIONS:
+            return
+
+        async with self._sessionmaker() as session:
+            me = await PullRequestStackStore(session).get(arrival.tracked_item_id)
+        if me is None:
+            return
+        stored = me.place.number if me.place is not None and me.place.native else None
+
+        # Chosen from a row read before any lock, so whatever is read again under the locks is
+        # checked against them: a row found in a stack they do not cover widens them and starts
+        # over, so no other reconcile can be writing the same row at the same time. That holds
+        # for no stack at all too: an older delivery of its own may be placing it right now, and
+        # this one only sees that under its own key.
+        keys = frozenset(k for k in (stored, snapshot.stack and snapshot.stack.number) if k)
+        # Never waiting into the delivery's deadline: the sync and the lines before this one may
+        # have used most of it, and the worker cancelling a wait in Postgres is what bounding it
+        # there is for. With no time left the delivery goes back, to start afresh.
+        wait = self._lock.wait(until=self._deadline(arrival))
+        written: set[int] = set()
+        rounds = 0
+        # Ends at the last round at the latest: that one plans what its locks cover and widens
+        # nothing.
+        while True:
+            rounds += 1
+            last = rounds >= MOST_LOCK_ROUNDS
+            async with self._lock.held(
+                repository_id=me.repository_id,
+                # Its own key as well: only its own deliveries place it in a stack or move it to
+                # another, and two of them at once could each say so before one write loses.
+                keys=[f"p{snapshot.number}", *(f"n{k}" for k in keys)],
+                wait=wait,
+            ):
+                truths = await self._read(snapshot, sorted(keys))
+                if truths is None:
+                    done = await self._fall_back(arrival, snapshot, keys, last=last)
+                else:
+                    done = await self._reconcile(arrival, snapshot, keys, truths, last=last)
+                if isinstance(done, _Widen):
+                    keys |= done.keys
+                    continue
+                written = done
+            break
+
+        await self._redraw_owed(
+            me.repository_id,
+            keys,
+            written,
+            first=me.tracked_item_id,
+            deadline=self._deadline(arrival),
+        )
+
+    def _deadline(self, arrival: Arrival) -> float | None:
+        """When every wait in Postgres has to be over for this delivery, on the loop's clock."""
+        if arrival.started is None:
+            return None
+        return arrival.started + self._delivery_within.total_seconds() - DEADLINE_MARGIN_SECONDS
+
+    async def _read(
+        self, snapshot: PullRequestSnapshot, keys: Sequence[int]
+    ) -> dict[int, StackSnapshot | None] | None:
+        """GitHub's answer for every stack, or None where any could not be trusted.
+
+        A 404 for the stack the payload itself names is not believed while the pull request is
+        open: the payload was written moments ago and says the stack is there, so the read is what
+        is wrong (a version GitHub does not answer under, a lag, the feature off). Once it has
+        merged or closed, a stack that is gone is what a landing may well look like. Every other
+        404 is a stack that is gone.
+        """
+        repository = snapshot.repository
+        truths: dict[int, StackSnapshot | None] = {}
+        for key in keys:
+            try:
+                truth = await self._github.get_stack(repository.owner, repository.name, key)
+            except GitHubError as error:
+                logger.warning(
+                    "could not read stack %s on %s, so only what its delivery says is kept: %s",
+                    key,
+                    repository.full_name,
+                    error,
+                )
+                return None
+            if (
+                truth is None
+                and snapshot.state == "open"
+                and snapshot.stack is not None
+                and snapshot.stack.number == key
+            ):
+                logger.warning(
+                    "GitHub has no stack %s on %s though #%s says it is in it; keeping what the "
+                    "delivery says",
+                    key,
+                    repository.full_name,
+                    snapshot.number,
+                )
+                return None
+            truths[key] = truth
+        return truths
+
+    async def _reconcile(
+        self,
+        arrival: Arrival,
+        snapshot: PullRequestSnapshot,
+        keys: frozenset[int],
+        truths: dict[int, StackSnapshot | None],
+        *,
+        last: bool,
+    ) -> set[int] | _Widen:
+        repository_id, numbers = None, {snapshot.number}
+        for truth in truths.values():
+            if truth is not None:
+                numbers |= {layer.number for layer in truth.layers}
+        async with self._sessionmaker() as session:
+            store = PullRequestStackStore(session)
+            me = await store.get(arrival.tracked_item_id)
+            if me is None:
+                # Its row went while the stack was read: nothing here to write or to say.
+                return set()
+            current = _current(arrival, me)
+            repository_id = me.repository_id
+            rows = [
+                *await store.in_stacks(repository_id=repository_id, stacks=keys),
+                *await store.by_numbers(repository_id=repository_id, numbers=numbers),
+            ]
+        outside = _outside(rows, keys)
+        if outside and not last:
+            return _Widen(outside)
+        if outside:
+            # Stacks out of date in a chain longer than the rounds allow. The rows in them are
+            # left to their own stacks' deliveries rather than written without their locks.
+            logger.info(
+                "stacks %s are still out of reach after %s rounds; their layers wait for their "
+                "own deliveries",
+                sorted(outside),
+                MOST_LOCK_ROUNDS,
+            )
+            rows = [row for row in rows if not _outside([row], keys)]
+        stored = {row.number: row for row in rows}
+        found = plan(
+            delivered=Delivered(
+                snapshot.number, arrival.action, snapshot.stack, arrival.arrived, current=current
+            ),
+            stored=stored,
+            truths=truths,
+        )
+        return await self._carry_out(arrival, found, stored)
+
+    async def _fall_back(
+        self,
+        arrival: Arrival,
+        snapshot: PullRequestSnapshot,
+        keys: frozenset[int],
+        *,
+        last: bool,
+    ) -> set[int] | _Widen:
+        """Keep what this pull request's own payload says.
+
+        Its own place from the payload, and nothing about the others' places beyond leaving out of
+        the blocks an open row the payload's place now holds. Only from a delivery no newer one
+        that reads the stack has overtaken: an older one retried late would put back a place a
+        newer reconcile has already corrected. A close is not said: only GitHub's list says which
+        layers are above it.
+        """
+        async with self._sessionmaker() as session:
+            store = PullRequestStackStore(session)
+            me = await store.get(arrival.tracked_item_id)
+            others = (
+                await store.in_stacks(repository_id=me.repository_id, stacks=sorted(keys))
+                if me is not None
+                else []
+            )
+        if me is None:
+            return set()
+        outside = _outside([me], keys)
+        if outside and not last:
+            return _Widen(outside)
+        if outside:
+            return set()
+        stored = {row.number: row for row in [*others, me]}
+        if not _current(arrival, me):
+            return set()
+        return await self._carry_out(arrival, own_plan(me, snapshot.stack, stored.values()), stored)
+
+    async def _carry_out(
+        self, arrival: Arrival, found: StackPlan, stored: dict[int, StackLayer]
+    ) -> set[int]:
+        """Say every line and note, then write the places down.
+
+        Said first and written after, so a post that fails leaves the row as it was and the retry
+        plans again. Each line is keyed on the place revision it was planned from (raised only when
+        that layer's own place is written, never by a redraw owed) and on what it says, so the
+        retry finds the ones already said taken and says only the rest. The delivery is noted as
+        worked through with the writes, so an older one retried later is not believed over it.
+        """
+        by_id = {row.tracked_item_id: row for row in stored.values()}
+        for line in found.lines:
+            layer = by_id[line.tracked_item_id]
+            await self._tell(
+                arrival,
+                layer,
+                key=line_key(line, layer.place_revision),
+                panel=lambda line=line: self._render(line),
+            )
+        for note in found.notes:
+            layer = by_id[note.tracked_item_id]
+            await self._tell(
+                arrival, layer, key=note.key, panel=lambda note=note: self._render_note(note)
+            )
+
+        at = arrival.snapshot.updated_at
+        if not found.writes and at is None:
+            return set()
+        writes = {write.tracked_item_id: write for write in found.writes}
+        rows = set(writes)
+        if at is not None:
+            rows.add(arrival.tracked_item_id)
+        async with self._sessionmaker() as session, session.begin():
+            store = PullRequestStackStore(session)
+            # In id order, as every writer of more than one item row takes them, the delivered row
+            # noted at its own turn rather than after the rest. Issue #307.
+            for tracked_item_id in sorted(rows):
+                if tracked_item_id == arrival.tracked_item_id and at is not None:
+                    await store.heard(tracked_item_id, updated_at=at, delivery_id=arrival.arrived)
+                write = writes.get(tracked_item_id)
+                if write is None:
+                    continue
+                # Only over the revision this plan was read at. A row with no place yet is under
+                # no stack's lock, only its own pull request's key; should anything else have
+                # written it in between, that write wins, everything here is rolled back, and the
+                # retry plans from what it wrote.
+                # The thread is the one this plan read: one opened since is not seen yet, and the
+                # next read makes the other blocks owe a redraw for it.
+                expected = by_id[write.tracked_item_id].revision
+                seen = by_id[write.tracked_item_id].thread_id
+                if write.write is Write.REMEMBER:
+                    assert write.place is not None
+                    done = await store.remember(
+                        write.tracked_item_id, write.place, expected, seen=seen
+                    )
+                elif write.write is Write.FORGET:
+                    done = await store.forget(write.tracked_item_id, expected)
+                elif write.write is Write.UNLIST:
+                    done = await store.unlist(write.tracked_item_id, expected, seen=seen)
+                else:
+                    done = await store.touch(write.tracked_item_id, expected, seen=seen)
+                if not done:
+                    raise StackBusyError(
+                        f"Tracked item {write.tracked_item_id} was written by another reconcile."
+                    )
+        return set(writes)
+
+    async def _tell(self, arrival: Arrival, layer: StackLayer, *, key: str, panel: _Panel) -> None:
+        """Say one thing in one layer's thread, if it asked to hear about stacks.
+
+        A sibling whose thread was deleted, or which this bot may no longer post in, is somebody
+        else's problem: waiting would not change it, so it is logged and the reconcile goes on,
+        the other layers still told and everything still written down. Anything that may pass
+        (Discord unreachable, the bot out of the server for the moment) fails the delivery
+        wherever it happens, before anything is written, so the retry says it; what was already
+        said is claimed and not said twice.
+        """
+        if layer.thread_id is None or layer.guild_id is None:
+            return
+        if not layer.tracking.wants(TrackedEvent.STACK):
+            logger.info(
+                "the thread of tracked item %s has stack off, so %s goes unsaid",
+                layer.tracked_item_id,
+                key,
+            )
+            return
+        try:
+            await self._line.say_once(
+                tracked_item_id=layer.tracked_item_id,
+                thread_id=layer.thread_id,
+                guild_id=layer.guild_id,
+                note_key=key,
+                panel=panel(),
+            )
+        except (DiscordGatewayError, PermanentError) as error:
+            lasting = isinstance(error, (PermanentError, ThreadNotFoundError))
+            if layer.tracked_item_id == arrival.tracked_item_id or not lasting:
+                raise
+            logger.warning(
+                "could not tell tracked item %s about its stack (%s), carrying on: %s",
+                layer.tracked_item_id,
+                key,
+                error,
+            )
+
+    async def _redraw_owed(
+        self,
+        repository_id: int,
+        keys: Collection[int],
+        written: Collection[int],
+        *,
+        first: int,
+        deadline: float | None,
+    ) -> None:
+        """Redraw the blocks that show an older place than their rows hold.
+
+        After the stack is let go of, since a redraw takes the item's own lock and a read from
+        GitHub, and inside a time limit of its own: everything this delivery had to say is said
+        and written by now, so running out of time must not fail it. The limit is checked before
+        each redraw rather than by cancelling one, because a cancel landing while the redraw waits
+        for the item's lock in Postgres is the hazard `ItemLock` exists to avoid. One starts only
+        with `REDRAW_ROOM_SECONDS` left, its read from GitHub (cut off at `REDRAW_FETCH_SECONDS`)
+        and its wait for the item, and that wait is over by the limit whatever went before it
+        (`item_waits_end_by`), or not started. What follows the wait (the row written, the edit
+        in Discord) is left to `DEADLINE_MARGIN_SECONDS`. The limit is
+        the redraws' own share, and never past the delivery's deadline less
+        `DEADLINE_MARGIN_SECONDS`, since the sync and the reconcile before them may have used most
+        of the budget. The delivered pull request goes first.
+        Owed blocks this delivery does not reach stay owed: their revision is still ahead of the
+        one they show.
+        """
+        async with self._sessionmaker() as session:
+            store = PullRequestStackStore(session)
+            owed = {
+                row.tracked_item_id: row
+                for row in [
+                    *await store.owed(repository_id=repository_id, stacks=keys),
+                    *await store.owed_by(written),
+                ]
+            }
+        order = sorted(
+            owed.values(), key=lambda row: (row.tracked_item_id != first, row.tracked_item_id)
+        )
+        if len(order) > MOST_REDRAWS:
+            logger.info(
+                "%s blocks owe a redraw in stacks %s; %s now, the rest on a later delivery",
+                len(order),
+                sorted(keys),
+                MOST_REDRAWS,
+            )
+        loop = asyncio.get_running_loop()
+        until = loop.time() + self._redraw_within.total_seconds()
+        if deadline is not None:
+            until = min(until, deadline)
+        for layer in order[:MOST_REDRAWS]:
+            if until - loop.time() < REDRAW_ROOM_SECONDS:
+                logger.info(
+                    "out of time redrawing blocks in stacks %s; the rest stay owed", sorted(keys)
+                )
+                return
+            with item_waits_end_by(until):
+                await self._redraw_one(layer)
+
+    async def _redraw_one(self, layer: StackLayer) -> None:
+        """One block redrawn. A sync that writes it marks it shown, and this does too.
+
+        A failure that waiting will not mend (a permission refused, the channel gone) is counted as
+        paid all the same, so a block that always fails cannot take a place in every delivery's
+        few; it shows its stack right again on its own next sync. Anything else (the item busy,
+        GitHub out, a read older than the row) leaves it owed for the next delivery. A thread
+        somebody deleted is opened again by the sync, as `/regenerate` opens one.
+        """
+        assert layer.thread_id is not None
+        try:
+            await self._redraw.regenerate(thread_id=layer.thread_id)
+        # Any failure: one block failing must not stop the rest.
+        except Exception as error:
+            lasting = isinstance(error, (PermanentError, ThreadNotFoundError))
+            logger.warning(
+                "could not redraw the block of tracked item %s for its stack (%s): %s",
+                layer.tracked_item_id,
+                "it catches up on its own next sync" if lasting else "it stays owed",
+                error,
+            )
+            if not lasting:
+                return
+        async with self._sessionmaker() as session, session.begin():
+            await PullRequestStackStore(session).mark_shown(layer.tracked_item_id, layer.revision)
+
+
+class _Panel(Protocol):
+    def __call__(self) -> Panel: ...
+
+
+def _current(arrival: Arrival, me: StackLayer) -> bool:
+    """Whether no newer delivery of this pull request that reads its stack has been seen.
+
+    Only such a payload says where the pull request is now. One overtaken by a newer delivery that
+    reads the stack says where it was. A newer label or review request is no reason to doubt it:
+    those never read the stack, so the leaving this one sees would go unsaid.
+    """
+    return not is_superseded(
+        arrival.snapshot.updated_at,
+        me.payload_updated_at,
+        arrived=arrival.arrived,
+        applied=me.payload_delivery_id,
+    )
+
+
+def _outside(rows: Iterable[StackLayer], keys: frozenset[int]) -> frozenset[int]:
+    """The native stacks these rows are written down in that the held locks do not cover."""
+    return frozenset(
+        row.place.number
+        for row in rows
+        if row.place is not None and row.place.native and row.place.number not in keys
+    )

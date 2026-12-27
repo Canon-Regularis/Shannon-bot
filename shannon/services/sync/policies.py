@@ -15,6 +15,7 @@ from shannon.domain.models import (
     TicketSnapshot,
     TrackedSnapshot,
 )
+from shannon.domain.stacks import StackView
 from shannon.github.mentions import names_a_note_writes
 
 
@@ -43,6 +44,7 @@ class SyncPolicy(Protocol):
         status: Status,
         priority: Priority,
         mentions: Mapping[str, int],
+        stack: StackView | None = None,
     ) -> Panel: ...
 
     def assignments(self, snapshot: TrackedSnapshot) -> Mapping[ActorRole, Sequence[Actor]]: ...
@@ -100,10 +102,11 @@ class PullRequestPolicy:
         status: Status,
         priority: Priority,
         mentions: Mapping[str, int],
+        stack: StackView | None = None,
     ) -> Panel:
         assert isinstance(snapshot, PullRequestSnapshot)
         return formatting.format_pull_request(
-            snapshot, status=status, priority=priority, mentions=mentions
+            snapshot, status=status, priority=priority, mentions=mentions, stack=stack
         )
 
     def assignments(self, snapshot: TrackedSnapshot) -> Mapping[ActorRole, Sequence[Actor]]:
@@ -163,6 +166,7 @@ class IssuePolicy:
         status: Status,
         priority: Priority,
         mentions: Mapping[str, int],
+        stack: StackView | None = None,
     ) -> Panel:
         assert isinstance(snapshot, IssueSnapshot)
         return formatting.format_issue(
@@ -233,6 +237,7 @@ class TicketPolicy:
         status: Status,
         priority: Priority,
         mentions: Mapping[str, int],
+        stack: StackView | None = None,
     ) -> Panel:
         assert isinstance(snapshot, TicketSnapshot)
         # `mentions` goes through since issue #182, because a card names a creator and assignees

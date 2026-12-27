@@ -53,6 +53,8 @@ from shannon.discord_bot.formatting import (
     format_review,
     format_review_comment,
     format_reviewer_ping,
+    format_stack_change,
+    format_stack_note,
     format_state_change,
     format_team_ping,
 )
@@ -61,11 +63,11 @@ from shannon.discord_bot.roles import ConfiguredRoles
 from shannon.discord_bot.slash import Installable
 from shannon.discord_bot.threads import ThreadGateway
 from shannon.domain.enums import ActorRole, ObjectType
-from shannon.domain.models import ItemNote
+from shannon.domain.models import Fetcher, ItemNote, TrackedSnapshot
 from shannon.github.client import GitHubClient, HttpGitHubClient
 from shannon.github.installations import InstallationTokens
 from shannon.github.projects import HttpProjectBoards, ReadsJson, WritesJson
-from shannon.github.transport import GitHubTransport
+from shannon.github.transport import GitHubTransport, reads_cut_off_after
 from shannon.github.webhooks.checks import heads_a_pull_request, parse_check_suite_event
 from shannon.github.webhooks.comments import parse_comment_event
 from shannon.github.webhooks.issues import parse_issue_event
@@ -99,7 +101,7 @@ from shannon.services.reviews import (
     ReviewRequestLedger,
     is_worth_a_message,
 )
-from shannon.services.sync.announcements import AnnouncesInThread, Arrival
+from shannon.services.sync.announcements import AnnouncesInThread, Arrival, ClaimedLine
 from shannon.services.sync.commit_lines import CommitLine
 from shannon.services.sync.draft_cards import ReadsBoards
 from shannon.services.sync.draft_lines import DRAFTED, READY, DraftSwitchLine
@@ -113,6 +115,7 @@ from shannon.services.sync.items import (
 from shannon.services.sync.label_lines import LabelLine
 from shannon.services.sync.manual import build_issue_link_sync, build_pull_request_link_sync
 from shannon.services.sync.notifications import ActorNotifier
+from shannon.services.sync.one_at_a_time import LOCK_WAIT_SECONDS
 from shannon.services.sync.policies import (
     IssuePolicy,
     PullRequestPolicy,
@@ -123,6 +126,13 @@ from shannon.services.sync.refresh import RepositoryRefresh
 from shannon.services.sync.regenerate import ItemRegeneration
 from shannon.services.sync.relocation import ThreadRelocation
 from shannon.services.sync.shutting import KeepsThreadsShut
+from shannon.services.sync.stacks import (
+    REDRAW_FETCH_SECONDS,
+    REDRAW_ITEM_WAIT_SECONDS,
+    REDRAW_SHARE,
+    StackLine,
+    StackLock,
+)
 from shannon.services.sync.state_lines import StateLine
 from shannon.services.tier_grants import GitHubTierGrants
 from shannon.services.tracking import ThreadTracking
@@ -312,8 +322,10 @@ class _EveryAnnouncer:
     thread gets is a wiring decision, and the handler that runs them should not grow a parameter
     for each. Another line is a longer tuple here and no edit to `items.py`.
 
-    Order is not a behaviour today. Each line answers its own actions, which no other line
-    answers, so at most one of these has anything to say about a given delivery.
+    Order is a behaviour since issue #289. The stack line answers actions the others answer too,
+    and runs last: on a `closed` delivery the closing header comes first and what it did to the
+    stack after it, and a GitHub outage in the stack read cannot cost anybody a line that rings
+    them. Every other line still answers only actions no other one does.
     """
 
     announcers: tuple[AnnouncesInThread, ...]
@@ -458,6 +470,8 @@ def _event_router(
     issue_sync: ItemSyncService,
     *,
     thread_read_within: timedelta,
+    delivery_within: timedelta,
+    regenerate: ItemRegeneration,
 ) -> EventRouter:
     """Which GitHub events reach which handler.
 
@@ -540,12 +554,12 @@ def _event_router(
     # does a close. Given to the item handlers rather than to the sync service: the sync runs for
     # commands and the board as well, and neither of those has a delivery to announce.
     #
-    # The commit line is last because it reads GitHub on a `synchronize` (unless its thread has
-    # commits off), which lets it take a delivery down for a reason outside this process. Today
-    # that guards nothing: each line answers actions no other one does, so at most one speaks on
-    # a given delivery. Should two ever share an action, it keeps whether GitHub answers from
-    # deciding whether people were rung. The approval line reads GitHub too, but here only on
-    # `review_request_removed`, and it rings people, so it sits above.
+    # The commit line is last but one because it reads GitHub on a `synchronize` (unless its
+    # thread has commits off), which lets it take a delivery down for a reason outside this
+    # process. The stack line is last for the same reason: it reads the stack from GitHub on
+    # `synchronize` and `closed` too, so whether GitHub answers never decides whether the lines
+    # above it, which ring people, were said. The approval line reads GitHub too, but here only
+    # on `review_request_removed`, and it rings people, so it sits above.
     #
     # It goes to the issue handler as well, and does nothing there: an issue has no `synchronize`
     # action, which is the first thing it checks. The ready line is in the same position for the
@@ -598,6 +612,17 @@ def _event_router(
             rewritten=format_force_push,
             left=format_commits_left,
             shut_again=shut_again,
+        ),
+        # Issue #289. Last of all: it reads GitHub on every lifecycle action of a stacked pull
+        # request, so an outage there must not decide whether anybody was rung, and on `closed`
+        # the closing header above should come before what the close did to the stack. It rings
+        # nobody itself. Its redraws go through `/regenerate`'s own sync, which has no notifier.
+        _stack_line(
+            sessionmaker,
+            ClaimedLine(sessionmaker, threads, shut_again),
+            github,
+            regenerate,
+            delivery_within=delivery_within,
         ),
     )
     router.register(
@@ -707,7 +732,13 @@ def _refresh(
 
 
 def _regenerate(
-    sessionmaker: async_sessionmaker[AsyncSession], github: GitHubClient, threads: ThreadGateway
+    sessionmaker: async_sessionmaker[AsyncSession],
+    github: GitHubClient,
+    threads: ThreadGateway,
+    *,
+    lock_wait: float = LOCK_WAIT_SECONDS,
+    rearchives: bool = False,
+    fetch_within: float | None = None,
 ) -> ItemRegeneration:
     """The redraw path's own sync services: no notifier, and no allow-list.
 
@@ -732,14 +763,90 @@ def _regenerate(
         sessionmaker,
         {
             ObjectType.PR: ItemKind(
-                fetch=github.get_pull_request,
-                sync=build_item_sync(sessionmaker, threads, PullRequestPolicy(), notifies=False),
+                fetch=_within(github.get_pull_request, fetch_within),
+                sync=build_item_sync(
+                    sessionmaker,
+                    threads,
+                    PullRequestPolicy(),
+                    notifies=False,
+                    lock_wait=lock_wait,
+                    rearchives=rearchives,
+                ),
             ),
             ObjectType.ISSUE: ItemKind(
-                fetch=github.get_issue,
-                sync=build_item_sync(sessionmaker, threads, IssuePolicy(), notifies=False),
+                fetch=_within(github.get_issue, fetch_within),
+                sync=build_item_sync(
+                    sessionmaker,
+                    threads,
+                    IssuePolicy(),
+                    notifies=False,
+                    lock_wait=lock_wait,
+                    rearchives=rearchives,
+                ),
             ),
         },
+    )
+
+
+def _within(fetch: Fetcher, seconds: float | None) -> Fetcher:
+    """A read from GitHub over within `seconds`, a token mint's included.
+
+    Its HTTP calls and any wait behind another token mint are cut off (`reads_cut_off_after`),
+    never the installation map's queries or writes in Postgres, so no cancel lands in a query. A
+    read cut off raises `GitHubUnavailableError`. None leaves the read to the transport's own
+    timeouts.
+    """
+    if seconds is None:
+        return fetch
+
+    async def bounded(owner: str, name: str, number: int) -> TrackedSnapshot:
+        with reads_cut_off_after(seconds):
+            return await fetch(owner, name, number)
+
+    return bounded
+
+
+def _stack_redraws(
+    sessionmaker: async_sessionmaker[AsyncSession], github: GitHubClient, threads: ThreadGateway
+) -> ItemRegeneration:
+    """The stack line's redraws: `/regenerate`'s silent syncs, fitted to a slice of one delivery.
+
+    Each waits only a moment for an item somebody else is writing, and its read from GitHub is
+    cut off at `REDRAW_FETCH_SECONDS`, so `REDRAW_ROOM_SECONDS` is room enough to start one. They
+    put a thread Discord archived for going quiet back to sleep, as `/refresh` does: a sibling
+    redrawn because its stack moved has had no activity of its own.
+    """
+    return _regenerate(
+        sessionmaker,
+        github,
+        threads,
+        lock_wait=REDRAW_ITEM_WAIT_SECONDS,
+        rearchives=True,
+        fetch_within=REDRAW_FETCH_SECONDS,
+    )
+
+
+def _stack_line(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    line: ClaimedLine,
+    github: GitHubClient,
+    regenerate: ItemRegeneration,
+    *,
+    delivery_within: timedelta,
+) -> StackLine:
+    """The stack line, with its redraws given `REDRAW_SHARE` of the delivery's budget: the stack's
+    own read, the lines and the writes come first, and redraws are what can be left for a later
+    delivery. Never past the budget's end, which it is told too."""
+    return StackLine(
+        sessionmaker,
+        line,
+        github,
+        lock=StackLock(sessionmaker),
+        redraw=regenerate,
+        render=format_stack_change,
+        render_note=format_stack_note,
+        redraw_within=delivery_within * REDRAW_SHARE,
+        delivery_within=delivery_within,
     )
 
 
@@ -1095,6 +1202,9 @@ def build_container(
         # thread, and since issue #263 a review asking for changes too: its commits, its inline
         # comments and each file's history, one after another inside the same half.
         thread_read_within=timedelta(seconds=settings.worker_delivery_timeout_seconds / 2),
+        delivery_within=timedelta(seconds=settings.worker_delivery_timeout_seconds),
+        # The stack line's redraws, fitted to a slice of one delivery's budget.
+        regenerate=_stack_redraws(sessionmaker, github, threads),
     )
     # Built here rather than inside `_commands`, because three things hold it: the two commands,
     # the gateway listener that fills it with what people say, and the process that has to load

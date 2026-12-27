@@ -59,6 +59,9 @@ class Arrival:
     # this before it asks GitHub anything or claims anything, so one the thread did not ask for
     # costs nothing and is not recorded as said. Issue #163.
     tracking: Tracking = field(default_factory=Tracking)
+    # When the handler began, on the event loop's clock, so an announcer with work it may leave
+    # for later knows how much of the delivery's budget is gone. None outside a delivery.
+    started: float | None = None
 
 
 class AnnouncesInThread(Protocol):
