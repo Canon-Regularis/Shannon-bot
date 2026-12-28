@@ -40,6 +40,7 @@ from shannon.domain.stacks import (
     plan,
 )
 from shannon.domain.tracking import TrackedEvent
+from shannon.github import mapping
 from shannon.github.client import ReadsStacks
 from shannon.github.errors import GitHubError, GitHubRateLimitError, GitHubUnavailableError
 from shannon.services.sync.announcements import Arrival, ClaimedLine
@@ -196,6 +197,10 @@ class NoteRenderer(Protocol):
     def __call__(self, note: StackNote) -> Panel: ...
 
 
+class BaseRenderer(Protocol):
+    def __call__(self, *, now: str, was: str) -> Panel: ...
+
+
 class StackLine:
     """Reads a stacked pull request's stack, says what changed, and writes it down."""
 
@@ -209,6 +214,7 @@ class StackLine:
         redraw: RedrawsABlock,
         render: StackRenderer,
         render_note: NoteRenderer,
+        render_base: BaseRenderer,
         redraw_within: timedelta,
         delivery_within: timedelta,
     ) -> None:
@@ -219,6 +225,7 @@ class StackLine:
         self._redraw = redraw
         self._render = render
         self._render_note = render_note
+        self._render_base = render_base
         self._redraw_within = redraw_within
         self._delivery_within = delivery_within
 
@@ -232,6 +239,10 @@ class StackLine:
         if me is None:
             return
 
+        # Before any lock and any read from GitHub: it needs neither, so a busy stack or an outage
+        # never decides whether it is said.
+        await self._say_new_base(arrival, snapshot, me)
+
         # Never waiting into the delivery's deadline: the sync and the lines before this one may
         # have used most of it, and the worker cancelling a wait in Postgres is what bounding it
         # there is for. With no time left the delivery goes back, to start afresh.
@@ -243,6 +254,25 @@ class StackLine:
             written,
             first=me.tracked_item_id,
             deadline=self._deadline(arrival),
+        )
+
+    async def _say_new_base(
+        self, arrival: Arrival, snapshot: PullRequestSnapshot, me: StackLayer
+    ) -> None:
+        """Say which branch the pull request targets now, on the delivery that changed it.
+
+        Whether somebody moved it or GitHub did, once the branch it was on had merged. Only while
+        the row still has that base: a newer delivery that moved it again says its own.
+        """
+        was = mapping.base_was(arrival.payload) if arrival.action == "edited" else None
+        now = snapshot.base_ref
+        if was is None or not now or was == now or me.base_ref != now:
+            return
+        await self._tell(
+            arrival,
+            me,
+            key=f"base:{arrival.arrived}",
+            panel=lambda: self._render_base(now=now, was=was),
         )
 
     async def _follow_stacks(

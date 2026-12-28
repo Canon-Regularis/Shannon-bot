@@ -42,6 +42,7 @@ from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.discord_bot.formatting import (
     format_assignee_ping,
     format_back_to_draft,
+    format_base_change,
     format_check_results,
     format_comment,
     format_commit,
@@ -846,6 +847,7 @@ def _stack_line(
         redraw=regenerate,
         render=format_stack_change,
         render_note=format_stack_note,
+        render_base=format_base_change,
         redraw_within=delivery_within * REDRAW_SHARE,
         delivery_within=delivery_within,
     )

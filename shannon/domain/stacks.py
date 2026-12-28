@@ -104,6 +104,10 @@ class StackLayer:
     guild_id: int | None
     tracking: Tracking
     place: Place | None
+    # Its branches, empty where not known. The head is a branch of this same repository, never a
+    # fork's.
+    base_ref: str = ""
+    head_ref: str = ""
     revision: int = 0
     shown_revision: int = 0
     # Raised only when its own place is written or forgotten, never by a redraw owed. Its own lines

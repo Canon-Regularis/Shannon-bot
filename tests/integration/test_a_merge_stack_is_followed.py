@@ -27,7 +27,11 @@ from shannon.discord_bot.errors import (
     DiscordUnreachableError,
     ThreadNotFoundError,
 )
-from shannon.discord_bot.formatting import format_stack_change, format_stack_note
+from shannon.discord_bot.formatting import (
+    format_base_change,
+    format_stack_change,
+    format_stack_note,
+)
 from shannon.domain.stacks import Place, StackLayer, StackPullRequest, StackSnapshot
 from shannon.domain.tracking import TrackedEvent
 from shannon.github import mapping
@@ -979,6 +983,7 @@ def _stack_line(
         redraw=redraw,
         render=format_stack_change,
         render_note=format_stack_note,
+        render_base=format_base_change,
         redraw_within=within,
         delivery_within=timedelta(seconds=60),
     )

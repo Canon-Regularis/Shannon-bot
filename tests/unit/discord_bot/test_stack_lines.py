@@ -10,6 +10,7 @@ from __future__ import annotations
 import pytest
 
 from shannon.discord_bot.formatting import (
+    format_base_change,
     format_stack_change,
     format_stack_note,
     format_stack_row,
@@ -111,3 +112,16 @@ class TestTheBlockRow:
         row = format_stack_row(StackView(Place(42, 1, 2), (Neighbour(102, 2, None),)))
 
         assert row == "#42 · layer 1 of 2 · #102"
+
+
+class TestTheBranchesAround:
+    def test_a_new_base(self) -> None:
+        said = format_base_change(now="main", was="feat-7")
+
+        assert said.text == "### 🎯 Now targets `main`\nWas `feat-7`."
+
+    def test_a_branch_named_like_a_mention_rings_nobody(self) -> None:
+        said = format_base_change(now="<@1>", was="<@2>").text
+
+        assert "<@1>" not in said
+        assert "<@2>" not in said

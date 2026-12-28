@@ -41,6 +41,8 @@ def _layer(item: TrackedItem, guild_id: int | None) -> StackLayer:
         guild_id=guild_id,
         tracking=Tracking.of(item.tracking),
         place=place,
+        base_ref=item.pr_base_ref or "",
+        head_ref=item.pr_head_ref or "",
         revision=item.stack_revision,
         shown_revision=item.stack_shown_revision,
         place_revision=item.stack_place_revision,

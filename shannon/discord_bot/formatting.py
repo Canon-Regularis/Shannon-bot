@@ -1635,3 +1635,11 @@ def format_stack_note(note: StackNote) -> Panel:
     else:
         said = f"All {note.about} layers are merged{into}."
     return _headed(f"### ✅ Stack {stack} landed", said, Accent.MERGED)
+
+
+def format_base_change(*, now: str, was: str) -> Panel:
+    """A pull request targets another branch than it did. Issue #289.
+
+    Both are names somebody typed, so both are fenced and defused.
+    """
+    return _headed(f"### 🎯 Now targets {_fenced(now)}", f"Was {_fenced(was)}.", Accent.SAID)
