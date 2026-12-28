@@ -42,7 +42,8 @@ class TrackedEvent(StrEnum):
     PEOPLE = "people"
     STATE = "state"
     # A pull request joining, leaving or moving in a merge stack, and what happens to the layers
-    # around it. Issue #289.
+    # around it, in a chain made by hand too. And for any pull request, a new base branch, and
+    # another one merged into its own branch. Issue #289.
     STACK = "stack"
 
 

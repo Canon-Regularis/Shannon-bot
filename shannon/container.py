@@ -42,6 +42,7 @@ from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.discord_bot.formatting import (
     format_assignee_ping,
     format_back_to_draft,
+    format_base_change,
     format_check_results,
     format_comment,
     format_commit,
@@ -49,6 +50,7 @@ from shannon.discord_bot.formatting import (
     format_everyone_approved,
     format_force_push,
     format_label_change,
+    format_merged_here,
     format_ready_for_review,
     format_review,
     format_review_comment,
@@ -614,9 +616,10 @@ def _event_router(
             shut_again=shut_again,
         ),
         # Issue #289. Last of all: it reads GitHub on every lifecycle action of a stacked pull
-        # request, so an outage there must not decide whether anybody was rung, and on `closed`
-        # the closing header above should come before what the close did to the stack. It rings
-        # nobody itself. Its redraws go through `/regenerate`'s own sync, which has no notifier.
+        # request, and for the redraws owed, so an outage there must not decide whether anybody was
+        # rung, and on `closed` the closing header above should come before what the close did to
+        # the stack. It rings nobody itself. Its redraws go through `/regenerate`'s own sync, which
+        # has no notifier.
         _stack_line(
             sessionmaker,
             ClaimedLine(sessionmaker, threads, shut_again),
@@ -845,6 +848,8 @@ def _stack_line(
         redraw=regenerate,
         render=format_stack_change,
         render_note=format_stack_note,
+        render_base=format_base_change,
+        render_merge=format_merged_here,
         redraw_within=delivery_within * REDRAW_SHARE,
         delivery_within=delivery_within,
     )

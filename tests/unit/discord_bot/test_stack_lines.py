@@ -10,6 +10,8 @@ from __future__ import annotations
 import pytest
 
 from shannon.discord_bot.formatting import (
+    format_base_change,
+    format_merged_here,
     format_stack_change,
     format_stack_note,
     format_stack_row,
@@ -111,3 +113,53 @@ class TestTheBlockRow:
         row = format_stack_row(StackView(Place(42, 1, 2), (Neighbour(102, 2, None),)))
 
         assert row == "#42 · layer 1 of 2 · #102"
+
+
+class TestAChain:
+    """Pull requests stacked by hand. #7 is a pull request here, never a stack's number."""
+
+    def test_the_row_names_it_after_its_bottom_pull_request(self) -> None:
+        place = Place(7, 2, 3, native=False)
+        row = format_stack_row(StackView(place, (Neighbour(7, 1, 7007), Neighbour(9, 3, None))))
+
+        assert row == "Chain from #7 · layer 2 of 3 · #7 <#7007> · #9"
+
+    def test_the_bottom(self) -> None:
+        said = format_stack_note(StackNote(1, Note.BOTTOM, 7, "k", native=False))
+
+        assert said.text == (
+            "### 📚 Now the bottom of the chain from #7\nEvery layer below it is merged."
+        )
+
+    def test_blocked(self) -> None:
+        said = format_stack_note(StackNote(1, Note.BLOCKED, 7, "k", about=8, native=False))
+
+        assert said.text == (
+            "### ⛔ Blocked: #8 closed without merging\n#8 is below this one in the chain from #7."
+        )
+
+    def test_landed(self) -> None:
+        said = format_stack_note(StackNote(1, Note.LANDED, 7, "k", into="main", native=False))
+
+        assert said.text == (
+            "### ✅ Chain from #7 landed\nEvery layer in it is merged into `main`."
+        )
+
+
+class TestTheBranchesAround:
+    def test_a_new_base(self) -> None:
+        said = format_base_change(now="main", was="feat-7")
+
+        assert said.text == "### 🎯 Now targets `main`\nWas `feat-7`."
+
+    def test_a_branch_named_like_a_mention_rings_nobody(self) -> None:
+        said = format_base_change(now="<@1>", was="<@2>").text
+
+        assert "<@1>" not in said
+        assert "<@2>" not in said
+
+    def test_a_merge_into_this_one_s_branch(self) -> None:
+        assert format_merged_here(13, 7013).text == (
+            "### 🟣 #13 was merged into this branch\n<#7013>"
+        )
+        assert format_merged_here(13, None).text == "### 🟣 #13 was merged into this branch"

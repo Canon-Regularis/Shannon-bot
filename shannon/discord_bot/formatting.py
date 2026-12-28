@@ -160,16 +160,21 @@ def format_pull_request(
 def format_stack_row(stack: StackView) -> str:
     """The block's Stack row: which stack, how high, and a link to every other tracked layer.
 
-    `#42 · layer 2 of 3 · #101 <#t1> · #103 <#t3>`. An untracked layer has no thread to link and
-    is left out of the list, though the size still counts it. No untrusted text: numbers this bot
-    was given and thread ids Discord gave it. Issue #289.
+    `#42 · layer 2 of 3 · #101 <#t1> · #103 <#t3>`, and for a chain made by hand `Chain from #7`
+    in place of the stack's number, since #7 is a pull request. An untracked layer has no thread to
+    link and is left out of the list, though the size still counts it. No untrusted text: numbers
+    this bot was given and thread ids Discord gave it. Issue #289.
     """
-    parts = [_stack_name(stack.place), f"layer {stack.place.position} of {stack.place.size}"]
-    parts += [
-        f"#{other.number} <#{other.thread_id}>" if other.thread_id else f"#{other.number}"
-        for other in stack.others
-    ]
+    place = stack.place
+    name = _stack_name(place) if place.native else f"Chain from #{place.number}"
+    parts = [name, f"layer {place.position} of {place.size}"]
+    parts += [_linked(other.number, other.thread_id) for other in stack.others]
     return " · ".join(parts)
+
+
+def _linked(number: int, thread_id: int | None) -> str:
+    """A pull request's number and its thread, where it has one."""
+    return f"#{number} <#{thread_id}>" if thread_id else f"#{number}"
 
 
 def _stack_name(place: Place) -> str:
@@ -640,7 +645,15 @@ def format_thread_moving(channel_id: int) -> str:
     return _MOVING.format(f"<#{channel_id}>")
 
 
-def format_state_change(change: StateChange, *, shut: bool, refused: bool = False) -> Panel:
+def format_state_change(
+    change: StateChange,
+    *,
+    shut: bool,
+    refused: bool = False,
+    into: str = "",
+    parent: int | None = None,
+    parent_thread_id: int | None = None,
+) -> Panel:
     """Announce an item closing, merging or reopening, and say what became of the thread.
 
     The same silence the tag line answers, one step louder. Closing an issue rewrites the block
@@ -660,9 +673,13 @@ def format_state_change(change: StateChange, *, shut: bool, refused: bool = Fals
     at a closed item in a live thread with no idea why. The refusal is why this reaches here at
     all: the delivery used to be dropped on it, taking the whole announcement with it.
 
-    No untrusted text reaches this, which is why nothing is escaped and nothing is defused. The
-    words are all this module's own and the three headings are constants. Do not add `fit` for
-    symmetry with the block either; two short lines cannot approach the limit.
+    `into` is the branch a merge went into, given only where that is not the default one: work
+    merged into another pull request's branch has not landed, and "Merged" on its own reads as if
+    it had. `parent` is the pull request that branch belongs to, with its thread. Issue #289.
+
+    The branch is the one piece of untrusted text here, a name somebody typed, so it is fenced and
+    defused. The rest is this module's own words, and numbers. Do not add `fit` for symmetry with
+    the block either; three short lines cannot approach the limit, a branch name included.
     """
     heading = _STATE_HEADINGS[change]
     accent = _STATE_ACCENTS[change]
@@ -672,11 +689,20 @@ def format_state_change(change: StateChange, *, shut: bool, refused: bool = Fals
             return _headed(heading, "", accent)
         return _headed(heading, _OPEN_AGAIN, accent)
 
+    if change is StateChange.MERGED:
+        if into:
+            heading = f"{heading} into {_fenced(into)}"
+        whose = _whose_branch(parent, parent_thread_id) if parent is not None else ""
+        became = _SHUT if shut else _WOULD_NOT_SHUT if refused else ""
+        return _headed(heading, "\n".join(line for line in (whose, became) if line), accent)
     if not shut:
         return _headed(heading, _WOULD_NOT_SHUT if refused else "", accent)
-    if change is StateChange.MERGED:
-        return _headed(heading, _SHUT, accent)
     return _headed(heading, _SHUT_UNTIL_REOPENED, accent)
+
+
+def _whose_branch(parent: int, thread_id: int | None) -> str:
+    where = f": <#{thread_id}>" if thread_id else ""
+    return f"That is #{parent}'s branch{where}."
 
 
 def _headed(heading: str, under: str, accent: Accent) -> Panel:
@@ -1613,20 +1639,24 @@ def format_stack_note(note: StackNote) -> Panel:
 
     The branch a stack landed on is a name somebody typed, so it is fenced and defused.
     """
-    stack = f"#{note.stack}"
+    stack = f"stack #{note.stack}" if note.native else f"the chain from #{note.stack}"
     if note.note is Note.BOTTOM:
         return _headed(
-            f"### 📚 Now the bottom of stack {stack}",
+            f"### 📚 Now the bottom of {stack}",
             "Every layer below it is merged.",
             Accent.SAID,
         )
     if note.note is Note.BLOCKED:
         return _headed(
             f"### ⛔ Blocked: #{note.about} closed without merging",
-            f"#{note.about} is below this one in stack {stack}.",
+            f"#{note.about} is below this one in {stack}.",
             Accent.CLOSED,
         )
     into = f" into {_fenced(note.into)}" if note.into else ""
+    if not note.native:
+        # No count: a layer that was merged into the one below it is not in the chain any more.
+        said = f"Every layer in it is merged{into}."
+        return _headed(f"### ✅ Chain from #{note.stack} landed", said, Accent.MERGED)
     if note.about == 0:
         # A layer GitHub lists closed without merging: no count is given.
         said = f"Every layer not closed is merged{into}."
@@ -1634,4 +1664,21 @@ def format_stack_note(note: StackNote) -> Panel:
         said = f"Its one layer is merged{into}."
     else:
         said = f"All {note.about} layers are merged{into}."
-    return _headed(f"### ✅ Stack {stack} landed", said, Accent.MERGED)
+    return _headed(f"### ✅ Stack #{note.stack} landed", said, Accent.MERGED)
+
+
+def format_base_change(*, now: str, was: str) -> Panel:
+    """A pull request targets another branch than it did. Issue #289.
+
+    Both are names somebody typed, so both are fenced and defused.
+    """
+    return _headed(f"### 🎯 Now targets {_fenced(now)}", f"Was {_fenced(was)}.", Accent.SAID)
+
+
+def format_merged_here(number: int, thread_id: int | None) -> Panel:
+    """Another pull request was merged into this one's branch, so its work is in this one now.
+
+    No untrusted text: a pull request number, and a thread id Discord gave this bot. Issue #289.
+    """
+    where = f"<#{thread_id}>" if thread_id else ""
+    return _headed(f"### 🟣 #{number} was merged into this branch", where, Accent.MERGED)

@@ -104,11 +104,23 @@ class StackLayer:
     guild_id: int | None
     tracking: Tracking
     place: Place | None
+    # Its branches, empty where not known. The head is a branch of this same repository, never a
+    # fork's.
+    base_ref: str = ""
+    head_ref: str = ""
+    # Whether a payload of its own named a GitHub stack, and none that reads its stack has come
+    # since without one. True from the first one, before it is placed there.
+    names_stack: bool = False
+    # How many pull requests with a lower number merged into its head branch. One or more marks a
+    # branch work lands on, such as `develop`, rather than one made for this pull request. Only the
+    # read that chains are worked out from fills it in, and only for one that has not merged.
+    merged_before: int = 0
     revision: int = 0
     shown_revision: int = 0
-    # Raised only when its own place is written or forgotten, never by a redraw owed. Its own lines
-    # are keyed on it, so a plan that only owes blocks a redraw does not move the key of a line
-    # already said and still to be written.
+    # Raised only when its own place in a GitHub stack is written or forgotten, never by a redraw
+    # owed and never for a chain. Its own lines are keyed on it, so neither a plan that only owes
+    # blocks a redraw nor a chain written in between moves the key of a line already said and still
+    # to be written.
     place_revision: int = 0
     # False once a list of its stack was read without it, or the stack answered 404, while its row
     # still read open, or, with no list to read, once another layer's own payload took its exact
@@ -197,6 +209,8 @@ class StackNote:
     about: int = 0
     # LANDED: the branch the stack landed on, where known.
     into: str = ""
+    # False for a chain, whose `stack` is its bottom pull request.
+    native: bool = True
 
 
 class Write(StrEnum):
@@ -253,10 +267,18 @@ class Delivered:
 GONE = None
 
 
-def note_key(note: Note, stack: int, *, about: int | None = None, cause: int | None = None) -> str:
-    """The claim key a note is said under. `n` marks a stack GitHub keeps. `cause` is the
-    delivery a note belongs to where each one says it afresh: a BLOCKED note, once per close."""
-    key = f"stack-{note.value}:n{stack}"
+def note_key(
+    note: Note,
+    stack: int,
+    *,
+    about: int | None = None,
+    cause: int | None = None,
+    native: bool = True,
+) -> str:
+    """The claim key a note is said under. `n` marks a stack GitHub keeps and `c` a chain, since
+    stack 7 and the chain from #7 are two things. `cause` is the delivery a note belongs to where
+    each one says it afresh: a BLOCKED note, once per close."""
+    key = f"stack-{note.value}:{'n' if native else 'c'}{stack}"
     if about is not None:
         key = f"{key}:{about}"
     return key if cause is None else f"{key}:d{cause}"
@@ -266,7 +288,8 @@ def line_key(line: Line, revision: int) -> str:
     """The claim key a layer's own line is said under.
 
     The place revision the line was planned from, and what it says. Only a write of the layer's own
-    place raises that revision, never a redraw another plan owes its block. A retry against the same
+    place in a GitHub stack raises that revision, never a redraw another plan owes its block, and
+    never a chain. A retry against the same
     rows says only what was not said yet; a retry after GitHub's answer changed plans a different
     line, which gets a key of its own rather than finding the old one's claim and saying nothing.
     """

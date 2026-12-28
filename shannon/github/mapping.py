@@ -252,6 +252,15 @@ def _ref_or_none(value: object) -> str | None:
     return value
 
 
+def base_was(payload: JsonObject) -> str | None:
+    """The base branch a pull request had before this `edited` delivery, or None where the edit
+    was of something else. `changes` holds only what changed, each with what it was. Issue #289."""
+    changes = payload.get("changes")
+    base = changes.get("base") if is_json_object(changes) else None
+    ref = base.get("ref") if is_json_object(base) else None
+    return _ref_or_none(ref.get("from")) if is_json_object(ref) else None
+
+
 def _own_head_ref(payload: JsonObject) -> str:
     """The head branch, only where it lives in the repository the pull request is in.
 

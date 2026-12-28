@@ -11,13 +11,13 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shannon.db.models import Repository, TrackedItem
 from shannon.db.stores.pull_request_stacks import PullRequestStackStore
 from shannon.domain.enums import ObjectType
-from shannon.domain.stacks import Neighbour, Place
+from shannon.domain.stacks import Neighbour, Place, StackLayer
 
 pytestmark = pytest.mark.integration
 
@@ -38,6 +38,15 @@ async def a_pull_request(session: AsyncSession, repository: Repository, number: 
     return item.id
 
 
+async def another_repository(session: AsyncSession) -> Repository:
+    other = Repository(
+        github_repo_id=999, repo_name="o/other", repo_url="https://x", discord_guild_id=2
+    )
+    session.add(other)
+    await session.commit()
+    return other
+
+
 async def the_counters(session: AsyncSession, tracked_item_id: int) -> tuple[int, int]:
     session.expire_all()
     found = (
@@ -54,37 +63,37 @@ class TestReading:
     async def test_no_stacks_and_no_numbers_read_nothing(
         self, db_session: AsyncSession, registered: Repository
     ) -> None:
-        """Even a layer that left and still owes a redraw: a delivery that reads no stack pays
-        none, the next delivery of any stack does."""
-        gone = await a_pull_request(db_session, registered, 1)
+        placed = await a_pull_request(db_session, registered, 1)
         store = PullRequestStackStore(db_session)
-        await store.remember(gone, Place(42, 1, 1), 0)
-        await store.mark_shown(gone, 1)
-        await store.forget(gone, 1)
+        await store.remember(placed, Place(42, 1, 1), 0)
 
         assert await store.in_stacks(repository_id=registered.id, stacks=[]) == []
         assert await store.by_numbers(repository_id=registered.id, numbers=[]) == []
-        assert await store.owed(repository_id=registered.id, stacks=[]) == []
-        assert await store.owed_by([]) == []
-        assert [
-            row.number for row in await store.owed(repository_id=registered.id, stacks=[7])
-        ] == [1]
 
-    async def test_a_layer_that_left_is_owed_to_any_stack_s_delivery(
+    async def test_every_block_behind_its_row_is_owed_whatever_it_is_in(
         self, db_session: AsyncSession, registered: Repository
     ) -> None:
-        """In no stack, so no stack's number finds it; its block still shows the one it left."""
+        """One that left a stack is in none, and its block still shows the one it left; one in a
+        chain and one in a GitHub stack are paid by the same delivery."""
         gone = await a_pull_request(db_session, registered, 1)
-        never = await a_pull_request(db_session, registered, 2)
+        await a_pull_request(db_session, registered, 2)
+        native = await a_pull_request(db_session, registered, 3)
+        chained = await a_pull_request(db_session, registered, 4)
+        shown = await a_pull_request(db_session, registered, 5)
         store = PullRequestStackStore(db_session)
         await store.remember(gone, Place(42, 1, 1), 0)
         await store.mark_shown(gone, 1)
         await store.forget(gone, 1)
+        await store.remember(native, Place(7, 1, 1), 0)
+        await store.remember(chained, Place(4, 1, 1, native=False), 0)
+        await store.remember(shown, Place(7, 1, 1), 0)
+        await store.mark_shown(shown, 1)
+        away = await a_pull_request(db_session, await another_repository(db_session), 6)
+        await store.remember(away, Place(7, 1, 1), 0)
 
-        owed = await store.owed(repository_id=registered.id, stacks=[7])
+        owed = await store.owed(repository_id=registered.id)
 
-        assert [layer.tracked_item_id for layer in owed] == [gone]
-        assert never not in [layer.tracked_item_id for layer in owed]
+        assert [layer.tracked_item_id for layer in owed] == [gone, native, chained]
 
     async def test_an_item_that_is_not_there_has_no_view(self, db_session: AsyncSession) -> None:
         assert await PullRequestStackStore(db_session).view_of(999_999) == (None, 0)
@@ -130,13 +139,13 @@ class TestWriting:
             assert layer is not None
             return layer.payload_updated_at, layer.payload_delivery_id
 
-        await store.heard(item, updated_at=late, delivery_id=5)
+        await store.heard(item, updated_at=late, delivery_id=5, names_stack=False)
         assert await noted() == (late, 5)
-        await store.heard(item, updated_at=early, delivery_id=9)
+        await store.heard(item, updated_at=early, delivery_id=9, names_stack=False)
         assert await noted() == (late, 5)
-        await store.heard(item, updated_at=late, delivery_id=4)
+        await store.heard(item, updated_at=late, delivery_id=4, names_stack=False)
         assert await noted() == (late, 5)
-        await store.heard(item, updated_at=late, delivery_id=6)
+        await store.heard(item, updated_at=late, delivery_id=6, names_stack=False)
         assert await noted() == (late, 6)
         # Nothing in a block shows it, so no redraw is owed for it.
         assert await the_counters(db_session, item) == (0, 0)
@@ -145,6 +154,7 @@ class TestWriting:
         self, db_session: AsyncSession, registered: Repository
     ) -> None:
         item = await a_pull_request(db_session, registered, 1)
+        repository_id = registered.id
         store = PullRequestStackStore(db_session)
         await store.remember(item, Place(42, 1, 1), 0)
 
@@ -155,7 +165,8 @@ class TestWriting:
         layer = await store.get(item)
         assert layer is not None
         assert layer.place == Place(42, 1, 1)
-        assert [row.tracked_item_id for row in await store.owed_by([item])] == [item]
+        owed = await store.owed(repository_id=repository_id)
+        assert [row.tracked_item_id for row in owed] == [item]
 
     async def test_an_unlisted_layer_keeps_its_place_out_of_the_other_blocks(
         self, db_session: AsyncSession, registered: Repository
@@ -196,6 +207,7 @@ class TestWriting:
     ) -> None:
         """A slow redraw of an older revision finishing last must not look like a debt paid."""
         item = await a_pull_request(db_session, registered, 1)
+        repository_id = registered.id
         store = PullRequestStackStore(db_session)
         for revision in range(3):
             await store.touch(item, revision)
@@ -205,7 +217,7 @@ class TestWriting:
         await db_session.commit()
 
         assert await the_counters(db_session, item) == (3, 3)
-        assert await store.owed_by([item]) == []
+        assert await store.owed(repository_id=repository_id) == []
 
     async def test_a_write_over_a_revision_somebody_else_moved_on_writes_nothing(
         self, db_session: AsyncSession, registered: Repository
@@ -247,6 +259,22 @@ class TestWriting:
         await store.forget(item, 3)
         assert await seen() is None
 
+    async def test_a_chain_never_moves_what_its_lines_are_keyed_on(
+        self, db_session: AsyncSession, registered: Repository
+    ) -> None:
+        """A stack's line may be posted and not written yet when a chain is written over the row.
+        The retry has to find the same key, or it says the line a second time."""
+        item = await a_pull_request(db_session, registered, 1)
+        store = PullRequestStackStore(db_session)
+
+        assert await store.remember(item, Place(1, 1, 2, native=False), 0)
+        assert await store.forget(item, 1)
+        await db_session.commit()
+
+        layer = await store.get(item)
+        assert layer is not None
+        assert (layer.revision, layer.place_revision) == (2, 0)
+
     async def test_only_a_written_place_moves_what_its_lines_are_keyed_on(
         self, db_session: AsyncSession, registered: Repository
     ) -> None:
@@ -268,3 +296,297 @@ class TestWriting:
         assert await keyed_on() == 1
         await store.forget(item, 3)
         assert await keyed_on() == 2
+
+
+class TestWhoseABranchIs:
+    async def _on(self, session: AsyncSession, item: int, **fields: object) -> None:
+        await session.execute(update(TrackedItem).where(TrackedItem.id == item).values(**fields))
+        await session.commit()
+
+    async def test_the_open_pull_request_from_it_where_one_alone_is(
+        self, db_session: AsyncSession, registered: Repository
+    ) -> None:
+        one = await a_pull_request(db_session, registered, 1)
+        two = await a_pull_request(db_session, registered, 2)
+        repository_id = registered.id
+        store = PullRequestStackStore(db_session)
+
+        async def owner(besides: int = 0) -> int | None:
+            found = await store.open_owner(
+                repository_id=repository_id, branch="shared", besides=besides
+            )
+            return None if found is None else found.number
+
+        assert await owner() is None
+        await self._on(db_session, one, pr_head_ref="shared")
+        assert await owner() == 1
+        assert await owner(besides=one) is None
+        await self._on(db_session, two, pr_head_ref="shared")
+        assert await owner() is None
+        await self._on(db_session, two, github_state="merged")
+        assert await owner() == 1
+
+    async def test_never_another_repository_s(
+        self, db_session: AsyncSession, registered: Repository
+    ) -> None:
+        """The two may be in two servers, and the merge would be told in the wrong one."""
+        repository_id = registered.id
+        away = await a_pull_request(db_session, await another_repository(db_session), 1)
+        await self._on(db_session, away, pr_head_ref="shared")
+
+        found = await PullRequestStackStore(db_session).open_owner(
+            repository_id=repository_id, branch="shared", besides=0
+        )
+
+        assert found is None
+
+
+class TestTheRowsChainsAreMadeOf:
+    """`chain_rows` reads what `domain/chains.py` needs and leaves the rest of the repository."""
+
+    async def _rows(
+        self,
+        session: AsyncSession,
+        repository: Repository,
+        *rows: tuple[int, dict[str, object]],
+        delivered: int,
+    ) -> dict[int, StackLayer]:
+        ids: dict[int, int] = {}
+        for number, fields in rows:
+            ids[number] = await a_pull_request(session, repository, number)
+            named = {"pr_head_ref": f"feat-{number}", "pr_base_ref": "main", **fields}
+            await session.execute(
+                update(TrackedItem).where(TrackedItem.id == ids[number]).values(**named)
+            )
+        await session.commit()
+        found = await PullRequestStackStore(session).chain_rows(
+            repository_id=repository.id, tracked_item_id=ids[delivered], default_branch="main"
+        )
+        assert len(found) == len({row.number for row in found})
+        return {row.number: row for row in found}
+
+    async def test_both_ends_of_a_link_and_the_delivered_one(
+        self, db_session: AsyncSession, registered: Repository
+    ) -> None:
+        found = await self._rows(
+            db_session,
+            registered,
+            (1, {}),
+            (2, {"pr_base_ref": "feat-1"}),
+            (3, {}),
+            (4, {}),
+            delivered=4,
+        )
+
+        assert sorted(found) == [1, 2, 4]
+        assert (found[2].base_ref, found[2].head_ref) == ("feat-1", "feat-2")
+
+    async def test_nobody_for_the_default_branch(
+        self, db_session: AsyncSession, registered: Repository
+    ) -> None:
+        """`main` into `production` would bring in every pull request in the repository."""
+        found = await self._rows(
+            db_session,
+            registered,
+            (1, {"pr_head_ref": "main", "pr_base_ref": "production"}),
+            (2, {}),
+            (3, {}),
+            delivered=3,
+        )
+
+        assert sorted(found) == [3]
+
+    async def test_a_chain_whole_while_a_layer_is_open_and_the_delivered_one_s_always(
+        self, db_session: AsyncSession, registered: Repository
+    ) -> None:
+        def at(chain: int, position: int, state: str) -> dict[str, object]:
+            return {
+                "stack_number": chain,
+                "stack_position": position,
+                "stack_size": 2,
+                "stack_native": False,
+                "github_state": state,
+            }
+
+        found = await self._rows(
+            db_session,
+            registered,
+            (1, at(1, 1, "merged")),
+            (2, at(1, 2, "open")),
+            (3, at(3, 1, "merged")),
+            (4, at(3, 2, "merged")),
+            (5, at(5, 1, "merged")),
+            (6, at(5, 2, "merged")),
+            delivered=4,
+        )
+
+        assert sorted(found) == [1, 2, 3, 4]
+
+    async def test_an_open_layer_of_a_github_stack_only_as_a_branch_s_owner(
+        self, db_session: AsyncSession, registered: Repository
+    ) -> None:
+        native = {"stack_position": 1, "stack_size": 1, "stack_native": True}
+        found = await self._rows(
+            db_session,
+            registered,
+            (1, {**native, "stack_number": 42}),
+            (2, {"pr_base_ref": "feat-1"}),
+            (3, {**native, "stack_number": 43}),
+            (4, {}),
+            delivered=4,
+        )
+
+        assert sorted(found) == [1, 2, 4]
+        assert found[1].place == Place(42, 1, 1)
+
+    async def test_the_open_owner_of_what_a_merged_layer_went_into(
+        self, db_session: AsyncSession, registered: Repository
+    ) -> None:
+        """Without it, the layer above the merged one would be told nothing open is below."""
+        chain = {"stack_number": 2, "stack_size": 2, "stack_native": False}
+        found = await self._rows(
+            db_session,
+            registered,
+            (1, {}),
+            (
+                2,
+                {
+                    **chain,
+                    "stack_position": 1,
+                    "pr_base_ref": "feat-1",
+                    "github_state": "merged",
+                },
+            ),
+            (3, {**chain, "stack_position": 2, "pr_base_ref": "feat-2"}),
+            delivered=3,
+        )
+
+        assert sorted(found) == [1, 2, 3]
+
+    async def test_the_closed_owner_of_a_branch_only_for_a_layer_of_a_live_chain(
+        self, db_session: AsyncSession, registered: Repository
+    ) -> None:
+        """#3 went into the branch of #2, which then closed. #6 is in no chain, and the chain from
+        #8 has nothing open in it, so whose branch either is on makes no difference."""
+        chain = {"stack_size": 2, "stack_native": False}
+        found = await self._rows(
+            db_session,
+            registered,
+            (1, {"pr_base_ref": "feat-2", "github_state": "merged"}),
+            (2, {"github_state": "closed"}),
+            (
+                3,
+                {
+                    **chain,
+                    "stack_number": 3,
+                    "stack_position": 1,
+                    "pr_base_ref": "feat-2",
+                    "github_state": "merged",
+                },
+            ),
+            (4, {**chain, "stack_number": 3, "stack_position": 2, "pr_base_ref": "feat-2"}),
+            (5, {"github_state": "closed"}),
+            (6, {"pr_base_ref": "feat-5"}),
+            (7, {"github_state": "closed"}),
+            (
+                8,
+                {
+                    **chain,
+                    "stack_number": 8,
+                    "stack_position": 1,
+                    "pr_base_ref": "feat-7",
+                    "github_state": "merged",
+                },
+            ),
+            delivered=4,
+        )
+
+        assert sorted(found) == [2, 3, 4]
+        assert found[2].merged_before == 1
+
+    async def test_with_the_layers_of_that_owner_s_own_chain(
+        self, db_session: AsyncSession, registered: Repository
+    ) -> None:
+        """#6 went into #7's branch. Unread, it would count as work from outside the two chains,
+        and #10 would be told nothing below it is open or closed."""
+
+        def at(chain: int, position: int, base: str, state: str) -> dict[str, object]:
+            return {
+                "stack_number": chain,
+                "stack_position": position,
+                "stack_size": 2,
+                "stack_native": False,
+                "pr_base_ref": base,
+                "github_state": state,
+            }
+
+        found = await self._rows(
+            db_session,
+            registered,
+            (6, at(7, 2, "feat-7", "merged")),
+            (7, at(7, 1, "main", "closed")),
+            (9, at(9, 1, "feat-7", "merged")),
+            (10, at(9, 2, "feat-7", "open")),
+            (20, at(20, 1, "main", "merged")),
+            (21, at(20, 2, "feat-20", "merged")),
+            delivered=9,
+        )
+
+        assert sorted(found) == [6, 7, 9, 10]
+
+    async def test_a_branch_a_lower_numbered_one_merged_into_was_in_use(
+        self, db_session: AsyncSession, registered: Repository
+    ) -> None:
+        """Not one that a later pull request merged into, which is a chain from the top down, nor
+        one that a lower-numbered pull request still open targets."""
+        found = await self._rows(
+            db_session,
+            registered,
+            (1, {"pr_base_ref": "develop", "github_state": "merged"}),
+            (2, {"pr_head_ref": "develop"}),
+            (3, {"pr_base_ref": "develop"}),
+            (4, {}),
+            (5, {"pr_base_ref": "feat-4"}),
+            (6, {"pr_base_ref": "feat-4", "github_state": "merged"}),
+            (7, {"pr_base_ref": "feat-8"}),
+            (8, {}),
+            delivered=3,
+        )
+
+        assert {number: row.merged_before for number, row in found.items()} == {
+            2: 1,
+            3: 0,
+            4: 0,
+            5: 0,
+            7: 0,
+            8: 0,
+        }
+
+    async def test_another_repository_s_are_never_read(
+        self, db_session: AsyncSession, registered: Repository
+    ) -> None:
+        """Nor is a merge there one into this repository's branch of that name, and a chain of the
+        same name there is another chain."""
+        other = await another_repository(db_session)
+        chain = {"stack_number": 3, "stack_size": 2, "stack_native": False}
+        for number, values in (
+            (50, {"pr_head_ref": "feat-50"}),
+            (1, {"pr_base_ref": "feat-3", "github_state": "merged"}),
+            (60, {**chain, "stack_position": 1}),
+        ):
+            away = await a_pull_request(db_session, other, number)
+            await db_session.execute(
+                update(TrackedItem).where(TrackedItem.id == away).values(**values)
+            )
+
+        found = await self._rows(
+            db_session,
+            registered,
+            (2, {"pr_base_ref": "feat-50"}),
+            (3, {**chain, "stack_position": 1}),
+            (4, {**chain, "stack_position": 2}),
+            delivered=3,
+        )
+
+        assert sorted(found) == [3, 4]
+        assert found[3].merged_before == 0

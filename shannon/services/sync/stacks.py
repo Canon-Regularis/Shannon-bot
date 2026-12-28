@@ -5,6 +5,12 @@ moves, so no single delivery says what happened to a stack. Every lifecycle deli
 pull request reads the stack whole from GitHub instead and sets it against what was written down
 last time: whatever order the deliveries come in, and however many there are, each one compares
 GitHub's current answer with the rows.
+
+Pull requests stacked by hand, each on the branch of the one below, have no stack on GitHub to
+read. Every lifecycle delivery of any pull request works those chains out from the rows instead,
+after the stacks. The two never mix: a row GitHub has in a stack is in no chain, and nothing about
+a GitHub stack is decided from the rows. And two things need neither: a pull request given another
+base says so, and one whose branch another was merged into hears it.
 """
 
 from __future__ import annotations
@@ -24,6 +30,7 @@ from shannon.db.locks import hold_stack
 from shannon.db.stores.pull_request_stacks import PullRequestStackStore
 from shannon.discord_bot.errors import DiscordGatewayError, ThreadNotFoundError
 from shannon.discord_bot.panels import Panel
+from shannon.domain.chains import chain_plan
 from shannon.domain.errors import PermanentError, ShannonError
 from shannon.domain.models import PullRequestSnapshot
 from shannon.domain.stacks import (
@@ -39,9 +46,11 @@ from shannon.domain.stacks import (
     own_plan,
     plan,
 )
+from shannon.domain.state_changes import merged_into
 from shannon.domain.tracking import TrackedEvent
+from shannon.github import mapping
 from shannon.github.client import ReadsStacks
-from shannon.github.errors import GitHubError
+from shannon.github.errors import GitHubError, GitHubRateLimitError, GitHubUnavailableError
 from shannon.services.sync.announcements import Arrival, ClaimedLine
 from shannon.services.sync.one_at_a_time import item_waits_end_by
 from shannon.services.sync.staleness import is_superseded
@@ -55,8 +64,8 @@ logger = logging.getLogger(__name__)
 STACK_WAIT_SECONDS = 10.0
 
 # Blocks redrawn per delivery at most. Each is a read from GitHub and an edit in Discord, one
-# after another, inside one delivery's budget. The rest stay owed and the next delivery of the
-# stack pays them.
+# after another, inside one delivery's budget. The rest stay owed and the repository's next
+# lifecycle delivery of a pull request pays them.
 MOST_REDRAWS = 5
 
 # How long a redraw waits for an item somebody else is writing to. Short, because a redraw is
@@ -85,6 +94,10 @@ REDRAW_SHARE = 0.25
 # stack it had not locked. The last round plans only the rows its locks cover and leaves the rest
 # to their own stacks' deliveries.
 MOST_LOCK_ROUNDS = 3
+
+# The one key a repository's chains are worked out under. One for all of them: which rows are in
+# which chain is what is being worked out, so there is nothing narrower to hold.
+_CHAINS = "chains"
 
 # Postgres' own code for a wait the session asked to be cut short.
 _LOCK_NOT_AVAILABLE = "55P03"
@@ -196,8 +209,16 @@ class NoteRenderer(Protocol):
     def __call__(self, note: StackNote) -> Panel: ...
 
 
+class BaseRenderer(Protocol):
+    def __call__(self, *, now: str, was: str) -> Panel: ...
+
+
+class MergeRenderer(Protocol):
+    def __call__(self, number: int, thread_id: int | None) -> Panel: ...
+
+
 class StackLine:
-    """Reads a stacked pull request's stack, says what changed, and writes it down."""
+    """Follows a pull request's stack or chain: says what changed, and writes it down."""
 
     def __init__(
         self,
@@ -209,6 +230,8 @@ class StackLine:
         redraw: RedrawsABlock,
         render: StackRenderer,
         render_note: NoteRenderer,
+        render_base: BaseRenderer,
+        render_merge: MergeRenderer,
         redraw_within: timedelta,
         delivery_within: timedelta,
     ) -> None:
@@ -219,6 +242,8 @@ class StackLine:
         self._redraw = redraw
         self._render = render
         self._render_note = render_note
+        self._render_base = render_base
+        self._render_merge = render_merge
         self._redraw_within = redraw_within
         self._delivery_within = delivery_within
 
@@ -231,6 +256,81 @@ class StackLine:
             me = await PullRequestStackStore(session).get(arrival.tracked_item_id)
         if me is None:
             return
+
+        # Before any lock and any read from GitHub: neither needs one, so a busy stack or an
+        # outage never decides whether they are said.
+        await self._say_new_base(arrival, snapshot, me)
+        await self._tell_parent(arrival, snapshot, me)
+
+        # Never waiting into the delivery's deadline: the sync and the lines before this one may
+        # have used most of it, and the worker cancelling a wait in Postgres is what bounding it
+        # there is for. With no time left the delivery goes back, to start afresh. One wait for
+        # the stacks and the chains together, which is what the delivery's budget has room for.
+        wait = self._lock.wait(until=self._deadline(arrival))
+        written = await self._follow_stacks(arrival, snapshot, me, wait)
+        # With the stacks' locks let go of, so no reconcile ever holds both kinds.
+        written |= await self._follow_chains(arrival, snapshot, me, wait)
+
+        await self._redraw_owed(
+            me.repository_id,
+            written,
+            first=me.tracked_item_id,
+            deadline=self._deadline(arrival),
+        )
+
+    async def _say_new_base(
+        self, arrival: Arrival, snapshot: PullRequestSnapshot, me: StackLayer
+    ) -> None:
+        """Say which branch the pull request targets now, on the delivery that changed it.
+
+        Whether somebody moved it or GitHub did, once the branch it was on had merged. Only while
+        the row still has that base: a newer delivery that moved it again says its own.
+        """
+        was = mapping.base_was(arrival.payload) if arrival.action == "edited" else None
+        now = snapshot.base_ref
+        if was is None or not now or was == now or me.base_ref != now:
+            return
+        await self._tell(
+            arrival,
+            me,
+            key=f"base:{arrival.arrived}",
+            panel=lambda: self._render_base(now=now, was=was),
+        )
+
+    async def _tell_parent(
+        self, arrival: Arrival, snapshot: PullRequestSnapshot, me: StackLayer
+    ) -> None:
+        """Tell the open pull request whose branch this one was merged into.
+
+        The merge is in its branch from now on, and GitHub says that in neither thread. Keyed on
+        the merged pull request, since one merges once.
+        """
+        if arrival.action != "closed":
+            return
+        into = merged_into(snapshot, native=me.place is not None and me.place.native)
+        if not into:
+            return
+        async with self._sessionmaker() as session:
+            parent = await PullRequestStackStore(session).open_owner(
+                repository_id=me.repository_id, branch=into, besides=me.tracked_item_id
+            )
+        if parent is None:
+            return
+        await self._tell(
+            arrival,
+            parent,
+            key=f"merged-in:{me.number}",
+            panel=lambda: self._render_merge(me.number, me.thread_id),
+        )
+
+    async def _follow_stacks(
+        self,
+        arrival: Arrival,
+        snapshot: PullRequestSnapshot,
+        me: StackLayer,
+        wait: StackWait,
+    ) -> set[int]:
+        """Read every GitHub stack this pull request is or was in, and carry out what changed."""
         stored = me.place.number if me.place is not None and me.place.native else None
 
         # Chosen from a row read before any lock, so whatever is read again under the locks is
@@ -239,11 +339,6 @@ class StackLine:
         # for no stack at all too: an older delivery of its own may be placing it right now, and
         # this one only sees that under its own key.
         keys = frozenset(k for k in (stored, snapshot.stack and snapshot.stack.number) if k)
-        # Never waiting into the delivery's deadline: the sync and the lines before this one may
-        # have used most of it, and the worker cancelling a wait in Postgres is what bounding it
-        # there is for. With no time left the delivery goes back, to start afresh.
-        wait = self._lock.wait(until=self._deadline(arrival))
-        written: set[int] = set()
         rounds = 0
         # Ends at the last round at the latest: that one plans what its locks cover and widens
         # nothing.
@@ -265,16 +360,46 @@ class StackLine:
                 if isinstance(done, _Widen):
                     keys |= done.keys
                     continue
-                written = done
-            break
+                return done
 
-        await self._redraw_owed(
-            me.repository_id,
-            keys,
-            written,
-            first=me.tracked_item_id,
-            deadline=self._deadline(arrival),
-        )
+    async def _follow_chains(
+        self,
+        arrival: Arrival,
+        snapshot: PullRequestSnapshot,
+        me: StackLayer,
+        wait: StackWait,
+    ) -> set[int]:
+        """Work out the repository's chains again from the rows, and carry out what changed.
+
+        On every lifecycle delivery and always under the lock, with no look beforehand at whether
+        there is anything to do. A pass already holding it may have read the rows before this
+        delivery's sync committed; one that looked first would find that pass's answer not
+        written yet, leave, and nobody would read this delivery's row again.
+
+        Every chain, not only this pull request's: a link another delivery taught, or a
+        `/refresh`, is written here too. Only this pull request's own is told anything. Without
+        the default branch's name every pull request on it could read as stacked on one from it,
+        so nothing is worked out.
+        """
+        default_branch = snapshot.repository.default_branch
+        if default_branch is None:
+            return set()
+        async with self._lock.held(repository_id=me.repository_id, keys=[_CHAINS], wait=wait):
+            async with self._sessionmaker() as session:
+                rows = await PullRequestStackStore(session).chain_rows(
+                    repository_id=me.repository_id,
+                    tracked_item_id=me.tracked_item_id,
+                    default_branch=default_branch,
+                )
+            stored = {row.number: row for row in rows}
+            found = chain_plan(
+                delivered=Delivered(snapshot.number, arrival.action, arrived=arrival.arrived),
+                rows=stored,
+                default_branch=default_branch,
+            )
+            if found.empty:
+                return set()
+            return await self._carry_out(arrival, found, stored)
 
     def _deadline(self, arrival: Arrival) -> float | None:
         """When every wait in Postgres has to be over for this delivery, on the loop's clock."""
@@ -414,9 +539,10 @@ class StackLine:
 
         Said first and written after, so a post that fails leaves the row as it was and the retry
         plans again. Each line is keyed on the place revision it was planned from (raised only when
-        that layer's own place is written, never by a redraw owed) and on what it says, so the
-        retry finds the ones already said taken and says only the rest. The delivery is noted as
-        worked through with the writes, so an older one retried later is not believed over it.
+        that layer's own place in a GitHub stack is written, never by a redraw owed or a chain) and
+        on what it says, so the retry finds the ones already said taken and says only the rest. The
+        delivery is noted as worked through with the writes, so an older one retried later is not
+        believed over it.
         """
         by_id = {row.tracked_item_id: row for row in stored.values()}
         for line in found.lines:
@@ -433,7 +559,9 @@ class StackLine:
                 arrival, layer, key=note.key, panel=lambda note=note: self._render_note(note)
             )
 
-        at = arrival.snapshot.updated_at
+        snapshot = arrival.snapshot
+        at = snapshot.updated_at
+        names_stack = isinstance(snapshot, PullRequestSnapshot) and snapshot.stack is not None
         if not found.writes and at is None:
             return set()
         writes = {write.tracked_item_id: write for write in found.writes}
@@ -446,7 +574,12 @@ class StackLine:
             # noted at its own turn rather than after the rest. Issue #307.
             for tracked_item_id in sorted(rows):
                 if tracked_item_id == arrival.tracked_item_id and at is not None:
-                    await store.heard(tracked_item_id, updated_at=at, delivery_id=arrival.arrived)
+                    await store.heard(
+                        tracked_item_id,
+                        updated_at=at,
+                        delivery_id=arrival.arrived,
+                        names_stack=names_stack,
+                    )
                 write = writes.get(tracked_item_id)
                 if write is None:
                     continue
@@ -516,7 +649,6 @@ class StackLine:
     async def _redraw_owed(
         self,
         repository_id: int,
-        keys: Collection[int],
         written: Collection[int],
         *,
         first: int,
@@ -535,27 +667,26 @@ class StackLine:
         in Discord) is left to `DEADLINE_MARGIN_SECONDS`. The limit is
         the redraws' own share, and never past the delivery's deadline less
         `DEADLINE_MARGIN_SECONDS`, since the sync and the reconcile before them may have used most
-        of the budget. The delivered pull request goes first.
+        of the budget. The delivered pull request goes first, then the ones this delivery wrote,
+        then whatever earlier ones left owing.
         Owed blocks this delivery does not reach stay owed: their revision is still ahead of the
-        one they show.
+        one they show. The first read GitHub does not answer ends the redraws, since every pull
+        request's delivery pays them and an outage would cost each one several timeouts.
         """
         async with self._sessionmaker() as session:
-            store = PullRequestStackStore(session)
-            owed = {
-                row.tracked_item_id: row
-                for row in [
-                    *await store.owed(repository_id=repository_id, stacks=keys),
-                    *await store.owed_by(written),
-                ]
-            }
+            owed = await PullRequestStackStore(session).owed(repository_id=repository_id)
         order = sorted(
-            owed.values(), key=lambda row: (row.tracked_item_id != first, row.tracked_item_id)
+            owed,
+            key=lambda row: (
+                row.tracked_item_id != first,
+                row.tracked_item_id not in written,
+                row.tracked_item_id,
+            ),
         )
         if len(order) > MOST_REDRAWS:
             logger.info(
-                "%s blocks owe a redraw in stacks %s; %s now, the rest on a later delivery",
+                "%s blocks owe a redraw for their stacks; %s now, the rest on a later delivery",
                 len(order),
-                sorted(keys),
                 MOST_REDRAWS,
             )
         loop = asyncio.get_running_loop()
@@ -564,15 +695,15 @@ class StackLine:
             until = min(until, deadline)
         for layer in order[:MOST_REDRAWS]:
             if until - loop.time() < REDRAW_ROOM_SECONDS:
-                logger.info(
-                    "out of time redrawing blocks in stacks %s; the rest stay owed", sorted(keys)
-                )
+                logger.info("out of time redrawing blocks for their stacks; the rest stay owed")
                 return
             with item_waits_end_by(until):
-                await self._redraw_one(layer)
+                if not await self._redraw_one(layer):
+                    return
 
-    async def _redraw_one(self, layer: StackLayer) -> None:
-        """One block redrawn. A sync that writes it marks it shown, and this does too.
+    async def _redraw_one(self, layer: StackLayer) -> bool:
+        """One block redrawn, and whether the next is worth trying: not once GitHub did not answer.
+        A sync that writes it marks it shown, and this does too.
 
         A failure that waiting will not mend (a permission refused, the channel gone) is counted as
         paid all the same, so a block that always fails cannot take a place in every delivery's
@@ -593,9 +724,10 @@ class StackLine:
                 error,
             )
             if not lasting:
-                return
+                return not _github_is_out(error)
         async with self._sessionmaker() as session, session.begin():
             await PullRequestStackStore(session).mark_shown(layer.tracked_item_id, layer.revision)
+        return True
 
 
 class _Panel(Protocol):
@@ -615,6 +747,15 @@ def _current(arrival: Arrival, me: StackLayer) -> bool:
         arrived=arrival.arrived,
         applied=me.payload_delivery_id,
     )
+
+
+def _github_is_out(error: Exception) -> bool:
+    """Whether the next read would fail too: GitHub down, or asking for a wait. One that turned
+    down this read alone says nothing of the next, and stopping there would let one pull request
+    keep every block after it waiting."""
+    if isinstance(error, GitHubUnavailableError):
+        return error.status is None or error.status >= 500
+    return isinstance(error, GitHubRateLimitError)
 
 
 def _outside(rows: Iterable[StackLayer], keys: frozenset[int]) -> frozenset[int]:

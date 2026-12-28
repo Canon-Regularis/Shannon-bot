@@ -9763,6 +9763,53 @@ feature end to end rather than assuming a predecessor the file never recorded.
   limit and is worked out once its connection is out of the pool, and the redraws and the stack line
   are wired to what the budget counts. Migration 0041's defaults and check are read out of the
   database.
+
+## Chains made by hand are followed, and a new base or a merge into a branch is said
+
+- **Pull requests stacked by hand looked unrelated** (#289). The second part of merge stacks. Each
+  one is opened on the branch of the one below, with no stack on GitHub, and no thread or block said
+  so.
+- **Their blocks have the `Stack` row too:** `Chain from #7 · layer 2 of 3`, with a link to each
+  other layer. A chain is named after its bottom pull request, never shown as a stack number.
+- **Three notes, as for a GitHub stack:** now the bottom, blocked by a close, and landed. Joining,
+  moving in or leaving a chain posts nothing: the pull request's own opening, closing or new base
+  shows it already.
+- **A chain is worked out from the rows,** since GitHub keeps no list of one: from each pull
+  request's branches and state, on every lifecycle delivery of any pull request in the repository,
+  under one lock. Nothing is read from GitHub for it. A layer GitHub moves onto the merged one's own
+  base keeps its place. Where two target one branch, the one already in the chain keeps the place.
+  A branch work landed on before its pull request was opened, such as `develop`, starts no chain.
+- **A pull request given another base says so:** ``Now targets `main` ``, ``Was `feat-a` ``. It was
+  a redraw nobody saw.
+- **A merge into another branch names it.** "Merged" alone read as landed. The header now says
+  ``Merged into `feat-a` `` and whose branch that is, with a link, and that pull request's thread
+  hears `#13 was merged into this branch`. A merge into the default branch reads as before, and so
+  does one in a repository whose default branch the delivery does not give. The thread is shut and
+  the board left alone, as for any merge.
+- **Redraws owed are paid by any pull request's next lifecycle delivery,** not only by one of a
+  GitHub stack, still five at most. They end at the first read GitHub does not answer, so an outage
+  costs a delivery one timeout.
+- **`/track stack` covers a new base and a merge into this branch as well.** The merged header stays
+  under `/track state`.
+- **For whoever deploys it.** Migration 0042 adds one empty column to `tracked_items`,
+  `pr_names_stack`. No App permission, webhook event or setting changes. Chains appear on the first
+  lifecycle delivery in each repository, for the pull requests whose branches are known by then:
+  those with a delivery since 0041. Nothing is posted for one found that way, and its blocks are
+  redrawn five per delivery. Going back to 0041 clears the places in chains, which the build before
+  this would show as GitHub stacks. A release pull request that is open already, onto which
+  `develop` has had no merge this bot saw, can read as the bottom of a chain until the next one is
+  opened. GitHub does not document whether the `edited` it sends for a base it changed itself
+  carries the old one; if not, that line is not said, and the chain is still right. Check one such
+  delivery.
+- **Tests.** The chain rules on their own: any order, forks (one waiting beside a layer that merges
+  or closes included), shared branches, loops, branches kept, moved or used again, splits, joins,
+  and a second pass that writes nothing. Each note and what keeps it unsaid, and a landing in every
+  order. The rows one read brings, which writes move the counter a stack's line is keyed on, and
+  what a payload's `changes` may hold. End to end: a chain formed, landed, blocked, made into a
+  GitHub stack and back, stack 7 beside the chain from #7, a stack not read yet, a chain written
+  between a stack's line and its retry, a delivery waiting for another's pass, GitHub down during
+  the redraws, a base changed, overtaken or retried, and a merge into a branch with its parent open,
+  finished, shared or its thread deleted.
 ## Another site can run on the same server
 
 - **Shannon's Caddy was the only site the server could have.** It holds ports 80 and 443, and

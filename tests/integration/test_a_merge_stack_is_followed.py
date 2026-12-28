@@ -27,7 +27,12 @@ from shannon.discord_bot.errors import (
     DiscordUnreachableError,
     ThreadNotFoundError,
 )
-from shannon.discord_bot.formatting import format_stack_change, format_stack_note
+from shannon.discord_bot.formatting import (
+    format_base_change,
+    format_merged_here,
+    format_stack_change,
+    format_stack_note,
+)
 from shannon.domain.stacks import Place, StackLayer, StackPullRequest, StackSnapshot
 from shannon.domain.tracking import TrackedEvent
 from shannon.github import mapping
@@ -979,6 +984,8 @@ def _stack_line(
         redraw=redraw,
         render=format_stack_change,
         render_note=format_stack_note,
+        render_base=format_base_change,
+        render_merge=format_merged_here,
         redraw_within=within,
         delivery_within=timedelta(seconds=60),
     )
@@ -1614,6 +1621,29 @@ class TestTheLock:
             await _stack_line(db_sessionmaker, threads, github, _Redraws()).say(spent)
 
         assert github.stack_calls == []
+
+    async def test_the_chains_are_waited_for_out_of_the_same_wait(
+        self,
+        client: DeliveryClient,
+        github: FakeGitHubClient,
+        threads: FakeThreadGateway,
+        db_session: AsyncSession,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """A wait of its own would run past the delivery's deadline, where the worker cancels it
+        in the middle of a query."""
+        loop = asyncio.get_running_loop()
+        arrival = await _arrival(db_session, "synchronize", 1)
+        repository = (await _row(db_session, 1)).repository_id
+        line = _stack_line(db_sessionmaker, threads, github, _Redraws())
+
+        async with StackLock(db_sessionmaker).held(repository_id=repository, keys=["chains"]):
+            began = loop.time()
+            # The budget is 60 seconds, and every wait is over two before its end.
+            with pytest.raises(StackBusyError):
+                await line.say(replace(arrival, started=began - 56))
+
+        assert loop.time() - began < 6
 
     async def test_a_wait_shorter_than_a_millisecond_still_ends(
         self, db_sessionmaker: async_sessionmaker[AsyncSession]

@@ -33,9 +33,12 @@ from shannon.services.delivery.queue import WebhookDeliveryQueue
 from shannon.services.sync.items import ItemSyncService, build_item_sync
 from shannon.services.sync.notifications import ActorNotifier
 from shannon.services.sync.policies import IssuePolicy, PullRequestPolicy
+from tests.fakes.github import FakeGitHubClient
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
 from tests.support.db import map_channel, register_repository
+from tests.support.layers import Layers
+from tests.support.stack import registered_stack
 
 # Every table, and it has to stay every table: one left out here is one whose rows survive into
 # the next test, which shows up as a test passing or failing according to what ran before it.
@@ -131,6 +134,19 @@ async def registered(db_session: AsyncSession) -> Repository:
 @pytest.fixture
 def threads() -> FakeThreadGateway:
     return FakeThreadGateway()
+
+
+@pytest_asyncio.fixture
+async def layers(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+    threads: FakeThreadGateway,
+) -> AsyncIterator[Layers]:
+    """A registered repository taking deliveries, with no pull request in it yet. Issue #289."""
+    github = FakeGitHubClient()
+    async with registered_stack(db_engine, db_session, threads, github=github) as client:
+        yield Layers(client, github, threads, db_sessionmaker)
 
 
 @pytest.fixture

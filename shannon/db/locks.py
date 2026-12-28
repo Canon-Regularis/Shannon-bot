@@ -36,8 +36,8 @@ ONE_ACCOUNT_AT_A_TIME: Final = 8_532
 # One link at a time per project board (`services.boards`, through `hold_board`). Issue #308.
 ONE_BOARD_AT_A_TIME: Final = 8_533
 
-# One reconcile at a time per merge stack (`services.sync.stacks`, through `hold_stack`).
-# Issue #289.
+# One reconcile at a time per merge stack, and one at a time per repository for the chains made by
+# hand (`services.sync.stacks`, through `hold_stack`). Issue #289.
 ONE_STACK_AT_A_TIME: Final = 8_534
 
 
@@ -74,7 +74,9 @@ async def hold_stack(
 
     The reconcile reads the stored layers, asks GitHub for the stack, says what changed and then
     writes it down. Two of those running at once for one stack could each say what their own
-    answer showed and keep whichever wrote last, so the second waits for the first.
+    answer showed and keep whichever wrote last, so the second waits for the first. A repository's
+    chains share one key, taken on every lifecycle delivery of a pull request in it: those are
+    worked out from the rows, with no read from GitHub.
 
     Keyed on the repository row and the stack's key there, hashed to fit the second integer: two
     stacks that hash alike only take turns. The wait is bounded here, in the database, for the

@@ -7,10 +7,11 @@ from typing import Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from shannon.db.stores.pull_request_stacks import PullRequestStackStore
 from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.discord_bot.panels import Panel
 from shannon.domain.enums import StateChange
-from shannon.domain.state_changes import state_change_of
+from shannon.domain.state_changes import merged_into, state_change_of
 from shannon.domain.tracking import TrackedEvent
 from shannon.services.sync.announcements import Arrival, ClaimedLine, PostsAndKnowsItsServers
 from shannon.services.sync.shutting import KeepsThreadsShut
@@ -21,12 +22,21 @@ logger = logging.getLogger(__name__)
 class Renderer(Protocol):
     """The words, which are the one thing this does not decide.
 
-    A protocol rather than a `Callable` alias, because `shut` is keyword only and a `Callable`
-    cannot say so. The disagreement would show up nowhere until a TypeError inside a Discord
-    phase failed the delivery, on every retry.
+    A protocol rather than a `Callable` alias, because all but the first are keyword only and a
+    `Callable` cannot say so. The disagreement would show up nowhere until a TypeError inside a
+    Discord phase failed the delivery, on every retry.
     """
 
-    def __call__(self, change: StateChange, *, shut: bool, refused: bool = False) -> Panel: ...
+    def __call__(
+        self,
+        change: StateChange,
+        *,
+        shut: bool,
+        refused: bool = False,
+        into: str = "",
+        parent: int | None = None,
+        parent_thread_id: int | None = None,
+    ) -> Panel: ...
 
 
 class StateLine:
@@ -74,8 +84,17 @@ class StateLine:
             )
             return
 
+        into, parent = "", None
         async with self._sessionmaker() as session:
             item = await TrackedItemStore(session).get_by_id(arrival.tracked_item_id)
+            if item is not None and change is StateChange.MERGED:
+                # Issue #289. A merge into another pull request's branch has not landed, so the
+                # header names the branch and whose it is.
+                into = merged_into(arrival.snapshot, native=item.stack_native is True)
+                if into:
+                    parent = await PullRequestStackStore(session).open_owner(
+                        repository_id=item.repository_id, branch=into, besides=item.id
+                    )
 
         # The row cannot be missing here, since the delivery only reached a thread by way of
         # it. Checked anyway, because the cost of being wrong is an attribute read on None inside
@@ -106,5 +125,12 @@ class StateLine:
             thread_id=arrival.thread_id,
             guild_id=arrival.guild_id,
             note_key=f"state:{arrival.arrived}",
-            panel=self._render(change, shut=shut, refused=arrival.shut_refused),
+            panel=self._render(
+                change,
+                shut=shut,
+                refused=arrival.shut_refused,
+                into=into,
+                parent=parent.number if parent is not None else None,
+                parent_thread_id=parent.thread_id if parent is not None else None,
+            ),
         )

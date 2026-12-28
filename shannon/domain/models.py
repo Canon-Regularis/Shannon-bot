@@ -73,8 +73,8 @@ class RepositorySnapshot:
     owner_id: int | None = None
     # The branch pull requests land on unless they say otherwise, or None where GitHub did not
     # say. Never stored: read from each delivery, so a renamed default branch is current at once.
-    # Kept for issue #289's second part, which tells a merge that reached the default branch from
-    # one into another pull request's branch; nothing reads it yet.
+    # Tells a merge that reached it from one into another branch, and is nobody's branch when the
+    # chains made by hand are worked out. Where it is None, neither is done. Issue #289.
     default_branch: str | None = None
 
     @property
