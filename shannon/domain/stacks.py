@@ -201,6 +201,8 @@ class StackNote:
     about: int = 0
     # LANDED: the branch the stack landed on, where known.
     into: str = ""
+    # False for a chain, whose `stack` is its bottom pull request.
+    native: bool = True
 
 
 class Write(StrEnum):
@@ -257,10 +259,18 @@ class Delivered:
 GONE = None
 
 
-def note_key(note: Note, stack: int, *, about: int | None = None, cause: int | None = None) -> str:
-    """The claim key a note is said under. `n` marks a stack GitHub keeps. `cause` is the
-    delivery a note belongs to where each one says it afresh: a BLOCKED note, once per close."""
-    key = f"stack-{note.value}:n{stack}"
+def note_key(
+    note: Note,
+    stack: int,
+    *,
+    about: int | None = None,
+    cause: int | None = None,
+    native: bool = True,
+) -> str:
+    """The claim key a note is said under. `n` marks a stack GitHub keeps and `c` a chain, since
+    stack 7 and the chain from #7 are two things. `cause` is the delivery a note belongs to where
+    each one says it afresh: a BLOCKED note, once per close."""
+    key = f"stack-{note.value}:{'n' if native else 'c'}{stack}"
     if about is not None:
         key = f"{key}:{about}"
     return key if cause is None else f"{key}:d{cause}"

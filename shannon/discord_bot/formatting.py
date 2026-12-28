@@ -160,16 +160,21 @@ def format_pull_request(
 def format_stack_row(stack: StackView) -> str:
     """The block's Stack row: which stack, how high, and a link to every other tracked layer.
 
-    `#42 · layer 2 of 3 · #101 <#t1> · #103 <#t3>`. An untracked layer has no thread to link and
-    is left out of the list, though the size still counts it. No untrusted text: numbers this bot
-    was given and thread ids Discord gave it. Issue #289.
+    `#42 · layer 2 of 3 · #101 <#t1> · #103 <#t3>`, and for a chain made by hand `Chain from #7`
+    in place of the stack's number, since #7 is a pull request. An untracked layer has no thread to
+    link and is left out of the list, though the size still counts it. No untrusted text: numbers
+    this bot was given and thread ids Discord gave it. Issue #289.
     """
-    parts = [_stack_name(stack.place), f"layer {stack.place.position} of {stack.place.size}"]
-    parts += [
-        f"#{other.number} <#{other.thread_id}>" if other.thread_id else f"#{other.number}"
-        for other in stack.others
-    ]
+    place = stack.place
+    name = _stack_name(place) if place.native else f"Chain from #{place.number}"
+    parts = [name, f"layer {place.position} of {place.size}"]
+    parts += [_linked(other.number, other.thread_id) for other in stack.others]
     return " · ".join(parts)
+
+
+def _linked(number: int, thread_id: int | None) -> str:
+    """A pull request's number and its thread, where it has one."""
+    return f"#{number} <#{thread_id}>" if thread_id else f"#{number}"
 
 
 def _stack_name(place: Place) -> str:
@@ -1634,20 +1639,24 @@ def format_stack_note(note: StackNote) -> Panel:
 
     The branch a stack landed on is a name somebody typed, so it is fenced and defused.
     """
-    stack = f"#{note.stack}"
+    stack = f"stack #{note.stack}" if note.native else f"the chain from #{note.stack}"
     if note.note is Note.BOTTOM:
         return _headed(
-            f"### 📚 Now the bottom of stack {stack}",
+            f"### 📚 Now the bottom of {stack}",
             "Every layer below it is merged.",
             Accent.SAID,
         )
     if note.note is Note.BLOCKED:
         return _headed(
             f"### ⛔ Blocked: #{note.about} closed without merging",
-            f"#{note.about} is below this one in stack {stack}.",
+            f"#{note.about} is below this one in {stack}.",
             Accent.CLOSED,
         )
     into = f" into {_fenced(note.into)}" if note.into else ""
+    if not note.native:
+        # No count: a layer that was merged into the one below it is not in the chain any more.
+        said = f"Every layer in it is merged{into}."
+        return _headed(f"### ✅ Chain from #{note.stack} landed", said, Accent.MERGED)
     if note.about == 0:
         # A layer GitHub lists closed without merging: no count is given.
         said = f"Every layer not closed is merged{into}."
@@ -1655,7 +1664,7 @@ def format_stack_note(note: StackNote) -> Panel:
         said = f"Its one layer is merged{into}."
     else:
         said = f"All {note.about} layers are merged{into}."
-    return _headed(f"### ✅ Stack {stack} landed", said, Accent.MERGED)
+    return _headed(f"### ✅ Stack #{note.stack} landed", said, Accent.MERGED)
 
 
 def format_base_change(*, now: str, was: str) -> Panel:
