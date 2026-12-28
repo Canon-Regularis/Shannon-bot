@@ -17,6 +17,8 @@ from shannon.discord_bot.errors import (
     ThreadNotFoundError,
 )
 from shannon.discord_bot.panels import Panel
+from shannon.domain.stacks import StackPullRequest, StackSnapshot
+from shannon.github.errors import GitHubUnavailableError
 from tests.fakes.github import FakeGitHubClient
 from tests.fakes.threads import FakeThread, FakeThreadGateway
 
@@ -312,3 +314,31 @@ async def test_a_label_nobody_defined_goes_on_as_it_was_typed_and_comes_out_grey
 
     assert github.labels[ITEM] == ["needs-triage"]
     assert github.label_colours_by_repo["acme/widgets"] == {"needs-triage": "ededed"}
+
+
+class TestReadingAStack:
+    """`get_stack`, answered as the real client answers it. Issue #289."""
+
+    async def test_a_stack_github_has_not_got_is_none_as_a_404_is(self) -> None:
+        github = FakeGitHubClient()
+
+        assert await github.get_stack("acme", "widgets", 42) is None
+
+    async def test_it_is_addressed_by_a_lowered_full_name(self) -> None:
+        github = FakeGitHubClient()
+        stack = StackSnapshot(
+            42, open=True, base_ref="main", layers=(StackPullRequest(7, True, False),)
+        )
+        github.stacks[("acme/widgets", 42)] = stack
+
+        assert await github.get_stack("ACME", "Widgets", 42) == stack
+        assert github.stack_calls == [("acme/widgets", 42)]
+
+    async def test_a_failure_is_raised_after_the_call_is_recorded(self) -> None:
+        github = FakeGitHubClient()
+        github.stack_error = GitHubUnavailableError("GitHub is down")
+
+        with pytest.raises(GitHubUnavailableError):
+            await github.get_stack("acme", "widgets", 42)
+
+        assert github.stack_calls == [("acme/widgets", 42)]

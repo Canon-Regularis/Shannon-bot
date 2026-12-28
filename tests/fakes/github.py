@@ -19,6 +19,7 @@ from shannon.domain.models import (
     ReviewCommentSnapshot,
     ReviewSnapshot,
 )
+from shannon.domain.stacks import StackSnapshot
 from shannon.github.errors import GitHubNotFoundError, GitHubRefusedError
 from shannon.github.paging import PagedRead
 from shannon.github.people import NO_ACCESS, Standing
@@ -178,6 +179,13 @@ class FakeGitHubClient:
         # Raised by this read alone, for the reason `review_comment_error` gives: a refused file
         # read is the case worth showing, and `error` would refuse the reads before it as well.
         self.file_history_error: Exception | None = None
+        # Merge stacks, keyed the way the real read is addressed: a lowered full name and the
+        # stack's number. Issue #289. A missing key answers None, the real client's answer for a
+        # 404, which reads as a stack that is gone.
+        self.stacks: dict[tuple[str, int], StackSnapshot] = {}
+        self.stack_calls: list[tuple[str, int]] = []
+        # Raised by this read alone, for the reason `review_comment_error` gives.
+        self.stack_error: Exception | None = None
 
     async def get_repository(self, owner: str, name: str) -> RepositorySnapshot:
         full_name = f"{owner}/{name}"
@@ -282,6 +290,15 @@ class FakeGitHubClient:
         if self.error is not None:
             raise self.error
         return self.file_history.get(key)
+
+    async def get_stack(self, owner: str, name: str, number: int) -> StackSnapshot | None:
+        key = (f"{owner}/{name}".lower(), number)
+        self.stack_calls.append(key)
+        if self.stack_error is not None:
+            raise self.stack_error
+        if self.error is not None:
+            raise self.error
+        return self.stacks.get(key)
 
     async def list_open_pull_requests(
         self, repository: RepositorySnapshot

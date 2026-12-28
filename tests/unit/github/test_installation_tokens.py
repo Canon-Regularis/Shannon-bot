@@ -39,7 +39,7 @@ from shannon.github.installations import (
     Knows,
     MapSays,
 )
-from shannon.github.transport import GitHubTransport
+from shannon.github.transport import GitHubTransport, reads_cut_off_after
 
 pytestmark = pytest.mark.unit
 
@@ -1504,3 +1504,40 @@ class TestSigningOnlyWhatIsSent:
                 await tokens.token_for("octocat")
 
         assert directory.calls == []
+
+
+class TestACutOffRead:
+    """Issue #289. A stack redraw's read is cut off whole, token and all."""
+
+    async def test_a_mint_that_hangs_is_cut_off(self) -> None:
+        async def hangs(request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(60)
+            raise AssertionError("not cut off")
+
+        async with minting(hangs) as tokens:
+            with pytest.raises(GitHubUnavailableError), reads_cut_off_after(0.05):
+                await tokens.token_for("octocat")
+
+    async def test_a_wait_behind_another_mint_is_cut_off(self) -> None:
+        handler, seen = answers()
+
+        async with minting(handler) as tokens:
+            held = tokens._locks.setdefault(42, asyncio.Lock())
+            await held.acquire()
+            with pytest.raises(GitHubUnavailableError), reads_cut_off_after(0.05):
+                await tokens.token_for("octocat")
+            held.release()
+
+            assert seen == []
+            assert await tokens.token_for("octocat") == "ghs_abc-1"
+
+    async def test_a_wait_behind_another_discovery_is_cut_off(self) -> None:
+        handler, seen = answers()
+
+        async with minting(handler, directory=FakeDirectory()) as tokens:
+            await tokens._discovery.acquire()
+            with pytest.raises(GitHubUnavailableError), reads_cut_off_after(0.05):
+                await tokens.token_for("octocat")
+            tokens._discovery.release()
+
+        assert seen == []

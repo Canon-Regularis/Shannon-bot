@@ -53,6 +53,7 @@ def repository(**overrides: Any) -> dict[str, Any]:
         "html_url": f"https://github.com/{OWNER}/{REPO}",
         "owner": user(OWNER, OWNER_ID),
         "private": False,
+        "default_branch": "main",
     }
     payload.update(overrides)
     return payload
@@ -77,7 +78,7 @@ def pull_request(**overrides: Any) -> dict[str, Any]:
         # Both carried because GitHub sends both and issue #112 reads both: the head to tell a CI
         # result about this commit from one about a commit the branch has moved off, and the draft
         # flag to decide whether anybody is rung at all.
-        "head": {"ref": "feature", "sha": CHECKED_SHA},
+        "head": {"ref": "feature", "sha": CHECKED_SHA, "repo": repository()},
         "draft": False,
     }
     payload.update(overrides)

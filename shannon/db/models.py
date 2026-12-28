@@ -5,6 +5,7 @@ from datetime import datetime
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
@@ -149,6 +150,21 @@ class TrackedItem(TimestampMixin, Base):
         Index("ix_tracked_items_discord_thread_id", "discord_thread_id"),
         # The sweep that lets go of a whole channel's threads searches by this and nothing else.
         Index("ix_tracked_items_discord_channel_id", "discord_channel_id"),
+        # Issue #289. A pull request stacked on another targets that one's branch, so finding
+        # the layer above or below in a chain GitHub does not keep is a search by branch name.
+        # Built with the columns; the chains that search them come in the issue's second part.
+        Index("ix_tracked_items_repo_head_ref", "repository_id", "pr_head_ref"),
+        Index("ix_tracked_items_repo_base_ref", "repository_id", "pr_base_ref"),
+        # And every layer of one stack, for the reconcile and for the block's links.
+        Index("ix_tracked_items_repo_stack", "repository_id", "stack_number"),
+        # A layer is placed whole or not at all: a stack number with no place in it cannot be
+        # drawn, and a place outside the stack's size is no place.
+        CheckConstraint(
+            "stack_number IS NULL OR ("
+            "stack_position IS NOT NULL AND stack_size IS NOT NULL AND stack_native IS NOT NULL"
+            " AND stack_position BETWEEN 1 AND stack_size)",
+            name="stack_whole",
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -230,6 +246,63 @@ class TrackedItem(TimestampMixin, Base):
     # the fixtures. No unique index: a card id is unique per board, and that stops being true
     # the day a repository carries two.
     project_item_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    # A pull request's base and head branches, as of its last delivery. Null until one arrives
+    # after migration 0041, and on an issue for good. The head is kept only for a branch in this
+    # same repository, because a fork's branch name means nothing here. Issue #289. The second
+    # part of the issue finds chains by both.
+    pr_base_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pr_head_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Where this pull request sits in a merge stack, or all null for one that is in none.
+    # Written only by the stack service under the stack's lock, never by a sync: from GitHub's list
+    # of the whole stack where it could be read, and otherwise from the pull request's own payload,
+    # for a join or a move to another stack only. A layer that merges or closes keeps its place as
+    # history.
+    stack_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # One-based, and 1 is the bottom.
+    stack_position: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    stack_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # True for a stack GitHub keeps. False is kept for a chain found by branch names, which the
+    # second part of issue #289 adds; nothing writes it yet.
+    stack_native: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # Raised by one on every write to the four above, and on every redraw a write owes another
+    # layer's block; the block records the revision it last showed. A layer whose block shows an
+    # older revision is owed a redraw, which a later delivery pays if this one is cut short. Every
+    # write is made only over the revision its plan read, so a reconcile that lost a race writes
+    # nothing.
+    stack_revision: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    stack_shown_revision: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    # Raised by one only when the place itself is written or forgotten. The line said for a change
+    # is keyed on it and on what the line says, so a retry against the same answer from GitHub
+    # repeats nothing, even after another reconcile has owed this block a redraw in between.
+    stack_place_revision: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    # False once a list of the stack was read without this layer, or the stack answered 404, while
+    # its row still read open, or, with no list to read, once another layer's own payload took its
+    # exact place: it left, or it merged and its own delivery is on the way, and only that delivery
+    # can say which. It keeps its place meanwhile, and the other layers' blocks leave it out until
+    # a list holds it.
+    stack_listed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true"), default=True
+    )
+    # The thread the stack service last saw this layer in, written with every write to its place.
+    # The other layers' blocks link that thread, so once `discord_thread_id` differs (a deleted
+    # thread opened again, a thread moved to another channel), the next read of the stack makes
+    # their blocks owed a redraw.
+    stack_thread_seen: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # The newest delivery of this pull request that reads its stack, by GitHub's `updated_at`
+    # and then the queue's number, as `last_delivery_id` is for the whole row. Only a payload no
+    # newer one has overtaken is believed about leaving a stack. `last_delivery_id` is no guide
+    # there: a label or a review request moves it and never reads the stack. Only ever raised.
+    stack_payload_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    stack_payload_delivery_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     # Never read: see the comment on Repository's relationships.
     repository: Mapped[Repository] = relationship(back_populates="tracked_items", lazy="raise")

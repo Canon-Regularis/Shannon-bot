@@ -35,6 +35,12 @@ PULL_REQUEST_ACTIONS = frozenset(
         # colour and the silence of whichever state it was last told about. Issue #132.
         "ready_for_review",
         "converted_to_draft",
+        # The pull request joined a GitHub stack. An action inside the Pull requests event the App
+        # already takes, so nothing in its settings changes. Leaving or moving has no action of
+        # its own: that shows as `pull_request.stack` changing on a later one, so `opened`,
+        # `reopened`, `edited`, `closed` and `synchronize` read the stack too (`STACK_ACTIONS` in
+        # domain/stacks.py). Issue #289.
+        "stacked",
     }
 )
 

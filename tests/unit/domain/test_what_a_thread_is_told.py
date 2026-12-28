@@ -26,6 +26,7 @@ class TestTheKinds:
             "draft",
             "people",
             "state",
+            "stack",
         ]
 
     def test_only_labels_and_commits_start_off(self) -> None:

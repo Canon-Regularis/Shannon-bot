@@ -21,6 +21,7 @@ from shannon.services.sync.one_at_a_time import (
     ItemBusyError,
     ItemLock,
     _lock_key,
+    item_waits_end_by,
 )
 
 pytestmark = pytest.mark.integration
@@ -293,3 +294,45 @@ async def test_a_database_error_that_is_not_the_timeout_arrives_as_itself(
 
     let_go.set()
     await held
+
+
+async def test_a_wait_set_to_end_by_a_time_ends_by_it(
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A stack's redraw runs close to the worker's cancel: its wait ends by the time it was given,
+    not after the lock's own fifteen seconds. Issue #289."""
+    await warm_the_pool(db_sessionmaker)
+    holding, let_go = asyncio.Event(), asyncio.Event()
+
+    async def holder() -> None:
+        async with ItemLock(db_sessionmaker).held(ONE):
+            holding.set()
+            await let_go.wait()
+
+    held = asyncio.create_task(holder())
+    await holding.wait()
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    with item_waits_end_by(started + 0.3), pytest.raises(ItemBusyError):
+        async with ItemLock(db_sessionmaker).held(ONE):
+            pass
+    assert loop.time() - started < 5
+
+    let_go.set()
+    await held
+
+
+async def test_a_wait_with_no_time_left_is_not_started(
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Nobody holds the item, so only the time gone can refuse it."""
+    with (
+        item_waits_end_by(asyncio.get_running_loop().time() - 1),
+        pytest.raises(ItemBusyError),
+    ):
+        async with ItemLock(db_sessionmaker).held(ONE):
+            pass
+
+    async with ItemLock(db_sessionmaker).held(ONE):
+        assert await postgres_holds(db_sessionmaker, ONE)

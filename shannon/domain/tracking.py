@@ -41,6 +41,9 @@ class TrackedEvent(StrEnum):
     DRAFT = "draft"
     PEOPLE = "people"
     STATE = "state"
+    # A pull request joining, leaving or moving in a merge stack, and what happens to the layers
+    # around it. Issue #289.
+    STACK = "stack"
 
 
 # What a thread is told when nobody there has said. Off for the two that ring nobody and arrive by
@@ -57,6 +60,7 @@ DEFAULTS: Final[Mapping[TrackedEvent, bool]] = {
     TrackedEvent.DRAFT: True,
     TrackedEvent.PEOPLE: True,
     TrackedEvent.STATE: True,
+    TrackedEvent.STACK: True,
 }
 
 # Which kinds can happen to each kind of item at all, in the order they are listed. An issue has

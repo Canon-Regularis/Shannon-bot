@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime
-from typing import TypedDict
+from typing import TypedDict, TypeGuard
 
 from shannon.domain.enums import ObjectType
 from shannon.domain.json import JsonObject, is_json_list, is_json_object
@@ -20,6 +20,7 @@ from shannon.domain.models import (
     ReviewCommentSnapshot,
     ReviewSnapshot,
 )
+from shannon.domain.stacks import StackPullRequest, StackRef, StackSnapshot
 from shannon.domain.time import as_utc
 
 
@@ -150,6 +151,7 @@ def repository(payload: object) -> RepositorySnapshot | None:
         html_url=html_url,
         private=private if isinstance(private, bool) else None,
         owner_id=owner_id,
+        default_branch=_ref_or_none(payload.get("default_branch")),
     )
 
 
@@ -218,6 +220,9 @@ def pull_request(
         merged=bool(payload.get("merged")) or payload.get("merged_at") is not None,
         head_sha=_head_sha(payload),
         draft=payload.get("draft") is True,
+        base_ref=_ref_or_none(_end(payload, "base").get("ref")) or "",
+        head_ref=_own_head_ref(payload),
+        stack=stack_ref(payload.get("stack")),
     )
 
 
@@ -225,6 +230,68 @@ def _head_sha(payload: JsonObject) -> str:
     """The issues shape of a pull request carries no head, so this can come back empty."""
     head = payload.get("head")
     return _str_or_empty(head.get("sha") if is_json_object(head) else None)
+
+
+def _end(payload: JsonObject, which: str) -> JsonObject:
+    """A pull request's `base` or `head` block, or an empty one where it has none."""
+    found = payload.get(which)
+    return found if is_json_object(found) else {}
+
+
+# The longest branch name kept. Git sets no limit, and a btree entry over about 2.7 kB fails the
+# insert that writes it, so a longer name is read as no name rather than stall the delivery.
+LONGEST_REF = 255
+
+
+def _ref_or_none(value: object) -> str | None:
+    """A branch name, or None for anything that is not one this bot will keep."""
+    if not isinstance(value, str) or not value:
+        return None
+    if len(value.encode()) > LONGEST_REF:
+        return None
+    return value
+
+
+def _own_head_ref(payload: JsonObject) -> str:
+    """The head branch, only where it lives in the repository the pull request is in.
+
+    A fork's branch is a name in somebody else's repository, so two pull requests can share it by
+    accident, and a fork's head is very often called `main`. Kept only where the head and base
+    repositories are the same one; a deleted fork sends a null repository, which is not.
+    """
+    head, base = _end(payload, "head"), _end(payload, "base")
+    head_repo, base_repo = head.get("repo"), base.get("repo")
+    if not is_json_object(head_repo) or not is_json_object(base_repo):
+        return ""
+    head_id, base_id = head_repo.get("id"), base_repo.get("id")
+    if not isinstance(head_id, int) or head_id != base_id:
+        return ""
+    return _ref_or_none(head.get("ref")) or ""
+
+
+def stack_ref(payload: object) -> StackRef | None:
+    """The `stack` object GitHub puts on a stacked pull request, or None.
+
+    The number is what matters: it names the stack to read whole. The position and size are kept
+    only both together and only when they make sense, for placing the pull request when the stack
+    cannot be read; a place that is half there or out of range is dropped, and the number kept.
+    Issue #289.
+    """
+    if not is_json_object(payload):
+        return None
+    number, position, size = payload.get("number"), payload.get("position"), payload.get("size")
+    if not _whole_number(number):
+        return None
+    base = payload.get("base")
+    base_ref = _ref_or_none(base.get("ref")) if is_json_object(base) else None
+    if not _whole_number(position) or not _whole_number(size) or position > size:
+        return StackRef(number=number, base_ref=base_ref or "")
+    return StackRef(number=number, position=position, size=size, base_ref=base_ref or "")
+
+
+def _whole_number(value: object) -> TypeGuard[int]:
+    """One or more, and not a bool, which Python counts as an int."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
 
 
 def _shared_fields(
@@ -460,3 +527,54 @@ def check_runs(payload: object) -> list[CheckRun]:
     if not is_json_object(payload):
         return []
     return list(_each(payload.get("check_runs"), check_run))
+
+
+def stack(payload: object) -> StackSnapshot | None:
+    """A whole stack from `GET /repos/{owner}/{repo}/stacks/{number}`. Issue #289.
+
+    The layers keep GitHub's order, bottom first, which is the only position GitHub gives here.
+    Whole or nothing, as `stack_ref` is: a body with no number, no list of layers or no `open` is
+    None, and so is one with a layer that has no usable number or a state other than open or
+    closed. Guessing at the first three would decide which layers are told they left, dropping one
+    layer would count every layer above it one lower and the stack one shorter, and reading an
+    unknown state as closed would tell the layers above it they are blocked.
+    """
+    if not is_json_object(payload):
+        return None
+    number, is_open, layers = (
+        payload.get("number"),
+        payload.get("open"),
+        payload.get("pull_requests"),
+    )
+    if not _whole_number(number) or not isinstance(is_open, bool) or not is_json_list(layers):
+        return None
+    if is_open and not layers:
+        # An open stack with nothing in it says two things at once. Read as empty, it would tell
+        # every layer it left.
+        return None
+    read = [_stack_layer(row) for row in layers]
+    if not _all_read(read):
+        return None
+    base = payload.get("base")
+    base_ref = _ref_or_none(base.get("ref")) if is_json_object(base) else None
+    return StackSnapshot(number=number, open=is_open, base_ref=base_ref or "", layers=tuple(read))
+
+
+def _all_read(layers: list[StackPullRequest | None]) -> TypeGuard[list[StackPullRequest]]:
+    return all(layer is not None for layer in layers)
+
+
+def _stack_layer(payload: object) -> StackPullRequest | None:
+    if not is_json_object(payload):
+        return None
+    number, state = payload.get("number"), payload.get("state")
+    if not _whole_number(number) or state not in ("open", "closed"):
+        return None
+    return StackPullRequest(
+        number=number,
+        open=state == "open",
+        # Either way round, as `pull_request` reads it.
+        merged=payload.get("merged") is True or payload.get("merged_at") is not None,
+        head_ref=_ref_or_none(_end(payload, "head").get("ref")) or "",
+        base_ref=_ref_or_none(_end(payload, "base").get("ref")) or "",
+    )

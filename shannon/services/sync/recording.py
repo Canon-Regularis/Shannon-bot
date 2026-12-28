@@ -18,11 +18,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from shannon.db.models import Repository, TrackedItem
 from shannon.db.stores.assignments import ItemAssignmentStore
 from shannon.db.stores.channel_mappings import ChannelMappingStore
+from shannon.db.stores.pull_request_stacks import PullRequestStackStore
 from shannon.db.stores.repositories import RepositoryStore
 from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.discord_bot.panels import Panel
 from shannon.domain.enums import ActorRole, ObjectType, Status
-from shannon.domain.models import Actor, TrackedSnapshot
+from shannon.domain.models import Actor, PullRequestSnapshot, TrackedSnapshot
+from shannon.domain.stacks import STACK_ACTIONS
 from shannon.domain.tracking import Tracking
 from shannon.services.sync.notifications import who_rings
 from shannon.services.sync.policies import SyncPolicy
@@ -303,6 +305,7 @@ class ItemRecorder:
             # would tell the guard that an older delivery is the newest thing applied.
             if arrived is not None:
                 item.last_delivery_id = arrived
+                _heard(item, snapshot, arrived)
             named = self._policy.names_written(snapshot)
 
         rings = await who_rings(
@@ -340,10 +343,19 @@ class ItemRecorder:
             if superseded
             else snapshot
         )
+        # Issue #289. Where it sits in a merge stack, as its row and its neighbours' rows hold it,
+        # since only they know which thread each other layer is in. Written by the stack
+        # reconcile, never by a sync, so this reads the place the last reconcile left. Read too
+        # for one that left a stack and whose block still shows it, so the block that drops the
+        # row is counted as shown.
+        stack, stack_revision = None, None
+        if item.stack_number is not None or item.stack_shown_revision < item.stack_revision:
+            stack, stack_revision = await PullRequestStackStore(session).view_of(item.id)
         metadata = self._policy.render(
-            shown, status=item.status, priority=item.priority, mentions=mentions
+            shown, status=item.status, priority=item.priority, mentions=mentions, stack=stack
         )
         return SyncState(
+            stack_revision=stack_revision,
             tracked_item_id=item.id,
             guild_id=placement.repository.discord_guild_id,
             channel_id=placement.channel_id,
@@ -359,7 +371,7 @@ class ItemRecorder:
                 metadata
                 if not mentions
                 else self._policy.render(
-                    shown, status=item.status, priority=item.priority, mentions={}
+                    shown, status=item.status, priority=item.priority, mentions={}, stack=stack
                 )
             ),
             thread_name=self._policy.thread_name(shown),
@@ -380,6 +392,14 @@ class ItemRecorder:
         item.github_state = snapshot.display_state
         item.status = self._policy.status_for(snapshot, item.status)
         item.priority = snapshot.priority
+        if isinstance(snapshot, PullRequestSnapshot):
+            # Issue #289. Only a name the snapshot carries: the ISSUES shape of a pull request has
+            # neither branch, and reading that as "no branch" would forget one learned earlier. A
+            # fork's head arrives empty for the same reason and is left as it was.
+            if snapshot.base_ref:
+                item.pr_base_ref = snapshot.base_ref
+            if snapshot.head_ref:
+                item.pr_head_ref = snapshot.head_ref
         if snapshot.updated_at is not None:
             # Only a current delivery reaches here. One older than the locked row has already been
             # turned away, or sent down the rebuild branch in `_write`, so on this path the mark
@@ -432,6 +452,11 @@ class ItemRecorder:
                     role.value,
                 )
 
+    async def stack_shown(self, tracked_item_id: int, revision: int) -> None:
+        """The block now shows this stack revision, so it owes no redraw for it. Issue #289."""
+        async with self._sessionmaker() as session, session.begin():
+            await PullRequestStackStore(session).mark_shown(tracked_item_id, revision)
+
     async def reopen_new_requests(self, tracked_item_id: int, snapshot: TrackedSnapshot) -> None:
         """Hand back the ping on a request this payload made, even where it is out of date.
 
@@ -477,6 +502,29 @@ class ItemRecorder:
                         ", ".join(reopened),
                         role.value,
                     )
+
+
+def _heard(item: TrackedItem, snapshot: TrackedSnapshot, arrived: int) -> None:
+    """Note a pull request delivery that reads its stack as the newest one seen, where it is.
+
+    The stack reconcile notes the ones it works through as well. Noting it here too covers a
+    delivery whose reconcile has not run yet, waits for a lock or is rolled back: an older payload
+    of it retried after this one is then not believed about joining or leaving. Issue #289.
+    """
+    if (
+        not isinstance(snapshot, PullRequestSnapshot)
+        or snapshot.action not in STACK_ACTIONS
+        or snapshot.updated_at is None
+        or is_superseded(
+            snapshot.updated_at,
+            item.stack_payload_updated_at,
+            arrived=arrived,
+            applied=item.stack_payload_delivery_id,
+        )
+    ):
+        return
+    item.stack_payload_updated_at = snapshot.updated_at
+    item.stack_payload_delivery_id = arrived
 
 
 @dataclass(frozen=True, slots=True)
@@ -551,6 +599,9 @@ class SyncState:
     notify: tuple[int, ...]
     # Which lines the thread asked for, off the row this sync holds locked. Issue #163.
     tracking: Tracking
+    # Issue #289. The stack revision the block was rendered at, for a pull request in a stack or
+    # one whose block still owed a redraw; None where neither. Marked shown once the block is out.
+    stack_revision: int | None = None
 
     @property
     def target(self) -> ThreadTarget:

@@ -7,6 +7,7 @@ from typing import Protocol, Self
 
 from shannon.domain.enums import ObjectType, Priority
 from shannon.domain.priority import parse_priority
+from shannon.domain.stacks import StackRef
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +71,11 @@ class RepositorySnapshot:
     # login changes when an account is renamed and moves when a repository is transferred, and
     # only the id tells those two apart. Found reviewing #201.
     owner_id: int | None = None
+    # The branch pull requests land on unless they say otherwise, or None where GitHub did not
+    # say. Never stored: read from each delivery, so a renamed default branch is current at once.
+    # Kept for issue #289's second part, which tells a merge that reached the default branch from
+    # one into another pull request's branch; nothing reads it yet.
+    default_branch: str | None = None
 
     @property
     def full_name(self) -> str:
@@ -155,6 +161,17 @@ class PullRequestSnapshot(ItemSnapshot):
     head_sha: str = ""
     # GitHub runs CI on a draft like any other pull request, so the checks path has to know.
     draft: bool = False
+
+    # The branch this pull request merges into, and the branch it merges from. Empty on the
+    # ISSUES shape, which carries neither. The head is kept only for a branch in this same
+    # repository: a fork's branch is often called `main`, and every pull request targeting `main`
+    # would otherwise read as stacked on it. Issue #289.
+    base_ref: str = ""
+    head_ref: str = ""
+    # The GitHub stack this pull request is in, as its own payload says, or None where it says
+    # nothing. A REST read may leave it off even for a stacked pull request, so nothing decides a
+    # pull request has left a stack from a snapshot that did not come from a webhook.
+    stack: StackRef | None = None
 
     object_type: ObjectType = field(default=ObjectType.PR, init=False)
 

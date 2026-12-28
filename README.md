@@ -171,6 +171,53 @@ A review that asks for changes reaches whoever has to make them.
 - A close this bot was not allowed to lock is said anyway. The header is the only place that
   refusal shows, and somebody has to grant the permission.
 
+### Merge stacks
+
+GitHub stacks pull requests: an ordered chain in one repository, each one's base the branch of the
+one below, landing from the bottom up. A stacked pull request's block has a `Stack` row, for example
+`#42 · layer 2 of 3 · #101 · #103`, with a link to the thread of every other tracked layer. A layer
+opened in a new thread is linked in the other blocks from the next read of its stack.
+
+- Joining a stack, moving in it, moving to another stack and leaving it each post a line in that
+  layer's thread. Joining a stack and moving to another are told on that layer's own delivery only:
+  GitHub sends one to a pull request that joins a stack, and a list cannot show whether it is
+  behind. On that delivery the stack its payload names is believed, even when GitHub's list does not
+  hold the layer yet. A layer tracked after it joined is placed from its next own delivery.
+- When every layer below it has merged, the lowest layer still open is told it is now the bottom.
+- When a layer closes without merging, the open layers GitHub lists after it are told it is blocked.
+  Only GitHub's list says this: GitHub sends no event when a layer leaves or moves, so what was
+  written down cannot say which layers are above. So nothing is said when the list cannot be read on
+  the closing delivery, when it no longer holds the closing layer, when it shows the layer open
+  again, or when it holds it in another stack than its payload names. Each close is told once, if
+  the layer still reads closed when its delivery is worked through, so a layer that reopens and
+  closes again blocks them again.
+- When every layer has merged, each layer is told the stack landed. Only GitHub's list says this. If
+  GitHub no longer answers for the stack, or lists nothing in it, nothing is said: the stack may
+  have dissolved rather than landed, and what was written down cannot show which layers left with no
+  event before they merged.
+- GitHub sends an event when a pull request joins a stack, and none when one leaves or moves. So
+  every `opened`, `reopened`, `edited`, `closed`, `synchronize` and `stacked` delivery for a
+  stacked pull request reads the whole stack from GitHub and compares it with what was written
+  down. The order the deliveries arrive in does not matter. A label, a review request or a draft
+  switch does not read it.
+- Only a layer's own delivery tells it that it left a stack, and only one no newer delivery of it
+  that reads the stack has overtaken. A newer label, review request or draft switch does not count,
+  since none of them reads the stack. Merging the top layer merges every layer below at once, so a
+  layer missing from GitHub's answer may be one that merged and whose own delivery is still on the
+  way. It keeps its place until then, but the other layers' blocks leave it out.
+- If GitHub cannot be asked, the pull request's own delivery still places it in a stack it joined or
+  moved to, and an open layer written down at that same place leaves the other layers' blocks. The
+  other layers' blocks in both stacks are redrawn. A close is not told. A new position in the same
+  stack, and every other layer's place, wait for the next delivery that can ask.
+- The bottom note is read off GitHub's list, which keeps merged layers. If GitHub drops them, the
+  layers above are counted again without a line, the bottom note goes unsaid, and a landing is told
+  only to the layers still listed and counted from them: a landed stack that lists nothing says no
+  landing.
+- An untracked layer counts towards the size, but is not listed. A layer not placed in a list's
+  stack (in no stack yet, or in another) is told no note from that list; where it is that list's
+  lowest open layer, nobody is told they are the bottom.
+- These lines are on until a thread says `/track stack off`. The `Stack` row stays either way.
+
 ### What CI made of a commit
 
 - When every job on a commit has finished, its thread says how many passed and links the logs of
@@ -251,6 +298,7 @@ The block always keeps up whatever you pick.
 | `draft` | on | leaving draft and going back into it | - | - |
 | `people` | on | review requests and assignments | assignments | - |
 | `state` | on | closing, merging and reopening | closing and reopening | the card being archived, restored, deleted or converted |
+| `stack` | on | joining, leaving and moving in a merge stack, a new bottom, a block and the landing | - | - |
 
 - Labels and commits start off, because an item can be tagged a dozen times in a minute and a
   branch pushed to all afternoon.
@@ -1010,7 +1058,7 @@ before you point Shannon at one, and when somebody asks what a backup contains.
 | Where | What |
 | --- | --- |
 | `webhook_events.payload` | The whole delivery body: titles, descriptions, comment and review text, author names. Pruned seven days (`SHANNON_DELIVERY_RETENTION_DAYS`) after a delivery finishes |
-| `tracked_items` | `title`, `github_url`, `shown_labels`, `project_column` and, for board tickets, `shown_fields` (the text of each board field), kept for as long as the repository is registered |
+| `tracked_items` | `title`, `github_url`, `shown_labels`, `project_column`, a pull request's branch names (`pr_base_ref`, `pr_head_ref`) and, for board tickets, `shown_fields` (the text of each board field), kept for as long as the repository is registered |
 | `item_assignments` | GitHub logins of authors, assignees and reviewers |
 | The Discord channel | Everything a thread shows. A thread's NAME is the item's title, and anybody who can see the channel can see it |
 | The log | Repository full name and item number on every delivery retry, and item titles at INFO from the project board poller |
@@ -1057,7 +1105,7 @@ role, when a server turns that on. See "GitHub can let somebody in" below.
 | `/issue <issue_link>` | Developer, Project Manager, *or GitHub write* | Fetches an issue and mirrors it |
 | `/refresh [scope]` | Developer, Project Manager, *or GitHub write* | Opens a thread for every open pull request, issue and board ticket that has none yet, and redraws every open pull request and issue that has one, from the same listing. Scope is `all`, `pull requests`, `issues` or `tickets`; no scope means `all`. Nobody is pinged: people are named as real mentions, and Discord is told to ring none of them. A thread Discord archived for going quiet is archived again after its redraw. Closed items are left to `/regenerate`, and tickets that already have a thread are left to the board. Each run opens at most 25 new threads across all kinds, then redraws for up to five minutes, starting with the items whose record this bot changed longest ago; the reply says how many of each are left. One run at a time per server, and the next one a minute after the last one finished. Admins wait too, and the reply says how long. `tickets` needs `/board link` and `/set_channel project tickets`; without either, `all` covers the other kinds and says which command is missing. An archived card is never offered |
 | `/regenerate` | Developer, Project Manager, *or GitHub write* | Run it inside an item's thread, with no argument. It reads the item from GitHub again and redraws the block, also for a closed item whose thread is locked and archived, which `/refresh` never redraws. Nobody is pinged. It is also what turns a name into a mention for somebody who linked after the thread was opened. One run at a time per thread, and the next five seconds after the last one finished |
-| `/track [event] [state]` | Developer, Project Manager, *or GitHub write* | Run it inside an item's thread. It sets which kinds of line that thread gets besides its block: `comments`, `labels`, `commits`, `checks`, `approvals`, `draft`, `people` and `state`. Give a kind and `on` or `off` to change it; leave out the state to see one kind; leave out both to see every kind the item can get. Labels and commits start off, and the rest start on. A kind an issue or a board card never gets is refused, and the reply says which ones it does get. The answer is private, and nothing is posted in the thread |
+| `/track [event] [state]` | Developer, Project Manager, *or GitHub write* | Run it inside an item's thread. It sets which kinds of line that thread gets besides its block: `comments`, `labels`, `commits`, `checks`, `approvals`, `draft`, `people`, `state` and `stack`. Give a kind and `on` or `off` to change it; leave out the state to see one kind; leave out both to see every kind the item can get. Labels and commits start off, and the rest start on. A kind an issue or a board card never gets is refused, and the reply says which ones it does get. The answer is private, and nothing is posted in the thread |
 | `/link [member]` | Anyone, for their own account; Admin or Project Manager to ask somebody else | Connects your GitHub account, so pings become mentions. Run it, open the link, and you are done. GitHub decides which account it is, so nobody types a login and nobody can be connected to an account that is not theirs. It replaces whatever was linked before, including a login somebody else had claimed: a proof beats a claim. Naming a member posts a public note asking them to run it, and connects nobody. That half stays with the role even where GitHub access counts elsewhere, because the note has to be the command's first answer |
 | `/linked` | Anyone, about their own account | Says whether you are linked to a GitHub account in this server: which one, since when, whether GitHub has vouched that it is yours, and which repository the server mirrors. It reads what this bot already holds and asks GitHub nothing, so it does not see a GitHub rename since the link, and the answer says to run `/link` after one. Where something is still owed, it says what, and to run `/link`. That covers: a link nothing proves, because it was made without signing in, or a later sign-in as another account replaced its proof; a link whose name GitHub has since given to another account; a link by name alone, from before this bot asked GitHub whose a login was; and a sign-in for `/register`, `/unregister` or `/board`, which links no account to you. Where `/link` cannot run, it says an admin has to finish setting up sign-in instead. There is no member argument, because another member's link names their GitHub account |
 | `/link_team <github_team> <role>` | Admin, Project Manager, *or GitHub admin* | Points a Discord role at a GitHub team, so a review asked of that team pings the role. Refused where the registered repository belongs to a personal account: teams belong to an organisation, so GitHub would never ask one for a review there, and the mapping could never match anything |
@@ -1302,9 +1350,9 @@ do the action twice.
 | --- | --- |
 | `repositories` | One row per registered repository. Unique on guild (server) and on GitHub id, so a webhook resolves to exactly one server |
 | `channel_mappings` | Which channel each kind of item threads into |
-| `tracked_items` | One row per mirrored PR, issue or draft card: its thread, its message and its state. A card's state is where it stands on the board: open, archived or deleted. Also the high water mark, `github_updated_at`: the newest GitHub update time already applied to the item, so an older delivery cannot overwrite a newer one. `tracking` holds only what `/track` was told in that thread. A kind nobody chose is not written, so it follows the default |
+| `tracked_items` | One row per mirrored PR, issue or draft card: its thread, its message and its state. A card's state is where it stands on the board: open, archived or deleted. Also the high water mark, `github_updated_at`: the newest GitHub update time already applied to the item, so an older delivery cannot overwrite a newer one. `tracking` holds only what `/track` was told in that thread. A kind nobody chose is not written, so it follows the default. A pull request also keeps its base and head branch names, and its place in a merge stack: the stack's number, its position (1 is the bottom), the stack's size, three counters (one raised on every write, the one its block last showed, so a block that shows an older place owes a redraw, and one raised only when its own place is written or forgotten, which its lines are keyed on), whether the other layers' blocks list it, the thread the stack last saw it in, and the newest delivery of it that reads the stack (`stack_payload_updated_at`, `stack_payload_delivery_id`) |
 | `item_assignments` | Who is on an item and in what capacity. `notified_at` is the claim on the ping. `fulfilled_at` closes a review request |
-| `mirrored_notes` | Comments, reviews and thread announcement lines (commits, check reports, approvals, force pushes, commits left, label, draft and state changes) already posted. Each is claimed before posting, so a retry cannot repeat one |
+| `mirrored_notes` | Comments, reviews and thread announcement lines (commits, check reports, approvals, force pushes, commits left, label, draft, state and merge stack changes) already posted. Each is claimed before posting, so a retry cannot repeat one |
 | `webhook_events` | The queue: payload, status, attempts, backoff (when to retry), lease (how long a worker holds it), last error |
 | `user_links` | GitHub login to Discord account, per server. `created_at` is the day `/linked` shows for a link. It is kept when the same login is linked again or a rename is followed. It starts again when a different login is linked |
 | `muted_members` | Who asked not to be notified, per server. A row is the whole fact: no row means pinged |
@@ -1322,7 +1370,7 @@ Enums are stored as `VARCHAR`, not as native PostgreSQL types, so adding a statu
 `shannon/db/base.py`) leaves SQLAlchemy's `create_constraint` at its default of off, so no `CHECK`
 is emitted. The column accepts any string that fits, and only the application enforces the values.
 
-Alembic revisions `0001` to `0040`. Two tests keep this section true:
+Alembic revisions `0001` to `0041`. Two tests keep this section true:
 
 - one applies the revisions to an empty database and compares the result with the models, so the
   two cannot drift apart;

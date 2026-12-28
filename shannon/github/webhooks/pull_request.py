@@ -32,6 +32,13 @@ def parse_pull_request_event(action: str, payload: JsonObject) -> PullRequestSna
         logger.warning("pull_request.%s arrived without a usable pull request", action)
         return None
 
+    if snapshot.stack is None:
+        # `stacked` may carry the stack beside the pull request as well as on it. Read from
+        # either, the one on the pull request first. Issue #289.
+        top = mapping.stack_ref(payload.get("stack"))
+        if top is not None:
+            snapshot = replace(snapshot, stack=top)
+
     if action == REVIEW_REQUESTED:
         return _with_event_reviewer(snapshot, payload)
     return snapshot

@@ -167,6 +167,8 @@ class TestTheListing:
             "- Leaving draft and going back into it: on (`draft`)\n"
             "- Review requests and assignments: on (`people`)\n"
             "- Closing, merging and reopening: on (`state`)\n"
+            "- Joining, leaving and moving in a merge stack, a new bottom, a block and the landing:"
+            " on (`stack`)\n"
             "-# Pick a kind, and on or off, to change one."
         )
 

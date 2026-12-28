@@ -9642,6 +9642,127 @@ feature end to end rather than assuming a predecessor the file never recorded.
   Each still fires on a thread that is there, and `fail_next_update` survives a call to a thread
   that is gone and fails the next one that is not.
 
+## Merge stacks are followed in their threads
+
+- **A merge stack was invisible** (#289). GitHub stacks pull requests: an ordered chain in one
+  repository, each one's base the branch of the one below, landing from the bottom up. `stacked` was
+  turned away at the endpoint, the payload's `stack`, `base` and `head` were dropped, and no layer's
+  thread heard anything about the others.
+- **A stacked pull request's block has a `Stack` row**: the stack's number, its layer and the
+  stack's size, and a link to the thread of every other tracked layer. A layer opened in a new
+  thread (its old one deleted, or moved to another channel) is linked in the other blocks from the
+  next read of its stack.
+- **A layer is told when it joins, moves, moves to another stack or leaves.** Joining a stack and
+  moving to another are told on that layer's own delivery only, which GitHub sends to a pull request
+  that joins a stack; a layer tracked after it joined is placed from its next one. GitHub sends an
+  event for joining only, so every `opened`, `reopened`, `edited`, `closed`, `synchronize` and
+  `stacked` delivery of a stacked pull request reads the whole stack (`GET
+  /repos/{owner}/{repo}/stacks/{number}`) and compares it with what was written down. The order and
+  number of deliveries do not matter. Positions shifting because a layer below merged, left or was
+  dropped from GitHub's list, or one was added on top, say nothing.
+- **Only a layer's own delivery tells it that it left,** and only one no newer delivery of it that
+  reads the stack has overtaken. A newer label, review request or draft switch does not count.
+  Merging the top layer merges every layer below at once, so a layer missing from GitHub's answer
+  may have merged with its own delivery still on the way. It keeps its place until then, and the
+  other layers' blocks leave it out. Nor is a layer told it left while its own payload still names
+  the stack.
+- **The layers around it are told too.** The lowest open layer hears it is now the bottom once every
+  layer below has merged. Every open layer GitHub lists after one that closed without merging hears
+  it is blocked, once per close while its row still reads closed, so a layer that reopens and closes
+  again blocks them again. Only GitHub's list read on the closing delivery says it, since GitHub
+  sends no event when a layer leaves or moves and the rows cannot show which layers are above.
+  Nothing is said when that list cannot be read, no longer holds the closing layer, shows it open
+  again, or holds it in another stack than its payload names. A layer not placed in a list's stack
+  (in no stack yet, or in another) is told nothing from that list. Every layer hears once that its
+  stack landed, and only once its own thread already shows it merged. Only GitHub's list says it: a
+  stack GitHub no longer answers for, or closed with nothing listed, is not said to have landed,
+  since it may have dissolved, and the rows cannot show which layers left with no event before they
+  merged.
+- **A sibling's thread that is gone or refused does not fail the delivery.** It is logged, and its
+  place is still written down. A failure that may pass, such as Discord being unreachable, fails the
+  delivery before anything is written, so the retry says the line. A retry against the same answer
+  from GitHub repeats nothing, even after another reconcile has owed the blocks a redraw in between.
+- **When the stack cannot be read**, the pull request's own payload still places it in a stack it
+  joined or moved to, and an open layer written down at that same place leaves the other layers'
+  blocks. The other layers of both stacks have their blocks redrawn. A close is not said. A new
+  position in the same stack, and every other layer's place, wait for the next delivery that can
+  read it. A 404 for the stack the payload itself names is not believed while the pull request is
+  open. A stack read that is open with no layers, or lists a layer it cannot read, is an outage.
+- **Two reconciles never write over each other.** Each takes its stacks' advisory locks, waiting ten
+  seconds in all and never into the delivery's deadline, and widens them when a row it reads sits in
+  another stack. Every write is made only over the revision its plan read, so the loser writes
+  nothing and is tried again.
+- **Blocks whose place changed are redrawn** through `/regenerate`'s silent sync, five per delivery
+  at most. Each starts only inside a quarter of the delivery's time and never past its deadline,
+  with room for its read from GitHub, cut off whole at five seconds (its HTTP calls and any wait
+  behind another token mint, but never a query or write in Postgres), and two seconds' wait for an
+  item somebody else is writing. That wait ends by the time limit, and what follows it (the row
+  written, the edit in Discord) is left to a margin kept before the deadline. A thread Discord
+  archived is archived again afterwards. A row records which revision its block shows, and every
+  sync that renders the block pays it, so a redraw not reached stays owed rather than lost. A layer
+  that left is in no stack, so the next delivery of any stack in the repository pays its redraw. A
+  redraw that fails for good counts as done, and that block catches up on its own next sync.
+- **A new `/track` kind, `stack`,** on by default, turns the lines and notes off. The `Stack` row
+  stays.
+- **For whoever deploys it.** Migration 0041 adds columns to `tracked_items` and fills none: a pull
+  request's branches are learned from its next delivery, and its place from its own next `opened`,
+  `reopened`, `edited`, `closed`, `synchronize` or `stacked` delivery. No App permission or event
+  changes: `stacked` is an action inside Pull requests, and reading a stack needs Pull requests
+  read. The stack read asks for API version `2026-03-10`, the one GitHub documents the stacks
+  endpoints under; every other read keeps its pinned version. Check one stack read against a real
+  stack after deploying. If GitHub refuses it, the payload fallback still places a layer in a stack
+  it joins or moves to, takes an open layer written down at that same place out of the other blocks,
+  and says no close; a new position or size in the same stack, and every other layer's place, stay
+  as they were until a read succeeds. If it answers 404 instead, the 404 is believed for every
+  delivery except an open pull request's whose payload names that stack: a closed or merged layer's
+  delivery (`closed`, or `edited` on a closed one), or an open pull request's delivery whose payload
+  names no stack while its row is in one, takes the stack as gone. The other open layers then leave
+  the blocks until a read succeeds. In the second case the delivered layer is also told it left. No
+  landing is said off a 404. An open pull request whose payload names another stack falls back to
+  the payload, as above, when that stack answers 404 too.
+- **Tests.** The comparison is tested on its own: joining, leaving, moving, moving stacks, quiet
+  shifts (a merged layer dropped from the list included), a gone stack, a top layer landing, a
+  landing said only from a list, a late delivery telling nobody it left, a shorter list and a
+  payload that still names the stack, notes, the fallback (both stacks' other blocks owed a redraw),
+  a layer in a new thread owing the other blocks one, a pull request GitHub lists in two stacks
+  (placed by its own newest payload, any other layer kept where its row is, and told no note from
+  the other list), the block's neighbours, unlisted layers, one key per close, a close said only
+  from a list that holds it closed in the stack its payload names, a layer the plan leaves in no
+  stack told no note from a list, a delivery that did not read its own stack saying nothing of
+  leaving it, a payload naming a stack GitHub answered 404 for placing nothing, and the line keys.
+  Every line's and note's wording is pinned, and a branch named after a mention rings nobody. The
+  mapping keeps a fork's head out, keeps a stack's number when its place is unusable, and treats an
+  open empty stack as an outage. The client reads a stack under its own version and reads `merged`
+  either way round. The store's writes are pinned over a moved revision, `unlist` included, and each
+  notes the thread its plan read; the newest delivery that reads the stack is only ever raised. End
+  to end: a `stacked` delivery is taken and each layer told once, blocks link each other and owe
+  nothing once redrawn, the same delivery again is quiet, a layer GitHub drops is told it left, also
+  when only a draft switch was taken after its delivery, while a delivery older than one taken or
+  worked through is not believed about leaving (one older than a delivery that read no stack
+  included), two layers that swap are each told, only its own delivery places a layer in a stack or
+  moves it to another, and two of them never reconcile at once (one naming no stack included, which
+  reads its row again under its own key and is told it left where an older one placed it meanwhile),
+  a delivery whose stack line never ran is still noted as it is taken, a layer found in a stack not
+  yet locked is read with both locked and moved only by its own delivery, nor moved into a list
+  behind its own stack's, a chain longer than the rounds leaves its last link alone, every row is
+  written in id order with the delivered one's own note among them, a 404 the payload contradicts is
+  not believed, and the payload still places the layer, an outage falls back to the payload and says
+  no close, a close of a layer never placed still blocks, a close retried after its layer moved to
+  another stack is not said, a layer placed during an outage takes a stale row out of the other
+  layers' blocks, a layer opened in a new thread is linked in the other blocks from the next read, a
+  layer GitHub lists again is back in the other blocks, a second close worked through before its
+  reopen is still said, a stack landing tells each layer once, a deleted sibling thread does not
+  fail the delivery, an unreachable one is told on the retry, a failed or lost write says no line
+  twice, nor does a retry after a fall back owed the blocks a redraw, and a thread with stacks off
+  is not told. No stack wait runs into the delivery's deadline, and a delivery out of time goes back
+  before taking a lock. The redraws stop at five, at their time and at the delivery's deadline, a
+  layer that left and missed its redraw is paid by the next delivery, a block that fails for good
+  gives up its place, one that may pass stays owed, and an ordinary sync pays what its block owed.
+  The budget test adds the stack waits to the item wait, a redraw's HTTP calls are cut off together,
+  a token mint's included and a wait behind another, a redraw's wait for its item ends by its time
+  limit and is worked out once its connection is out of the pool, and the redraws and the stack line
+  are wired to what the budget counts. Migration 0041's defaults and check are read out of the
+  database.
 ## Another site can run on the same server
 
 - **Shannon's Caddy was the only site the server could have.** It holds ports 80 and 443, and

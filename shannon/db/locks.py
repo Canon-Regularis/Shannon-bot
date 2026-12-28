@@ -21,6 +21,7 @@ are the same locks they were before this module existed.
 
 from __future__ import annotations
 
+import math
 from typing import Final
 
 from sqlalchemy import func, select
@@ -34,6 +35,10 @@ ONE_ACCOUNT_AT_A_TIME: Final = 8_532
 
 # One link at a time per project board (`services.boards`, through `hold_board`). Issue #308.
 ONE_BOARD_AT_A_TIME: Final = 8_533
+
+# One reconcile at a time per merge stack (`services.sync.stacks`, through `hold_stack`).
+# Issue #289.
+ONE_STACK_AT_A_TIME: Final = 8_534
 
 
 async def hold_guild(session: AsyncSession, guild_id: int) -> None:
@@ -59,4 +64,32 @@ async def hold_board(session: AsyncSession, *, owner: str, project_number: int) 
     key = f"{owner.lower()}#{project_number}"
     await session.execute(
         select(func.pg_advisory_xact_lock(ONE_BOARD_AT_A_TIME, func.hashtext(key)))
+    )
+
+
+async def hold_stack(
+    session: AsyncSession, *, repository_id: int, key: str, wait_seconds: float
+) -> None:
+    """Hold one merge stack until this transaction ends, waiting no longer than given. Issue #289.
+
+    The reconcile reads the stored layers, asks GitHub for the stack, says what changed and then
+    writes it down. Two of those running at once for one stack could each say what their own
+    answer showed and keep whichever wrote last, so the second waits for the first.
+
+    Keyed on the repository row and the stack's key there, hashed to fit the second integer: two
+    stacks that hash alike only take turns. The wait is bounded here, in the database, for the
+    reason `ItemLock` gives: cancelling a task parked in `pg_advisory_xact_lock` has asyncpg wait
+    on a second socket with nothing bounding it. A wait cut short raises the driver's lock-not-
+    available error, which the caller turns into its own.
+
+    `set_config(..., true)` scopes the deadline to this transaction, so it goes back with the
+    connection and no later borrower inherits it. Rounded up to a whole millisecond and never
+    below one, because Postgres reads `0` as no limit at all.
+    """
+    milliseconds = max(1, math.ceil(wait_seconds * 1000))
+    await session.execute(select(func.set_config("lock_timeout", f"{milliseconds}ms", True)))
+    await session.execute(
+        select(
+            func.pg_advisory_xact_lock(ONE_STACK_AT_A_TIME, func.hashtext(f"{repository_id}#{key}"))
+        )
     )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -26,7 +27,7 @@ from shannon.domain.models import Fetcher, TrackedSnapshot
 from shannon.domain.tracking import TrackedEvent, Tracking
 from shannon.github.webhooks.events import EventHandler, WebhookOutcome
 from shannon.services.sync.announcements import AnnouncesInThread, Arrival
-from shannon.services.sync.one_at_a_time import ItemLock
+from shannon.services.sync.one_at_a_time import LOCK_WAIT_SECONDS, ItemLock
 from shannon.services.sync.policies import SyncPolicy
 from shannon.services.sync.recording import ItemRecorder, Stale, SyncState
 from shannon.services.sync.staleness import is_superseded
@@ -211,6 +212,10 @@ class RecordsItems(Protocol):
         """Hand back the ping on a request a stale delivery made again."""
         ...
 
+    async def stack_shown(self, tracked_item_id: int, revision: int) -> None:
+        """The block now shows this stack revision. Issue #289."""
+        ...
+
 
 class ThreadBinding(Protocol):
     """Keeping one item pointed at one thread, whatever Discord does in between."""
@@ -264,9 +269,12 @@ class ItemSyncService:
         notifier: Notifier | None = None,
         *,
         archives: ArchivesThreads | None = None,
+        lock_wait: float = LOCK_WAIT_SECONDS,
     ) -> None:
         self._sessionmaker = sessionmaker
-        self._one_item = ItemLock(sessionmaker)
+        # How long a sync waits for another writer of the item. Only the stack redraws shorten
+        # it: a redraw is never urgent, and its time is a slice of somebody else's delivery.
+        self._one_item = ItemLock(sessionmaker, wait_for=lock_wait)
         self._threads = threads
         self._binding = binding
         self._policy = policy
@@ -331,7 +339,7 @@ class ItemSyncService:
         state = recorded
 
         try:
-            return await self._show_it(state, snapshot, settles_the_lock)
+            shown = await self._show_it(state, snapshot, settles_the_lock)
         except PermanentError:
             # A refusal that looks like a permission, from a bot that may simply not be in the
             # server any more. discord.py empties the guild from its cache the moment it is
@@ -351,6 +359,9 @@ class ItemSyncService:
                 f"this bot is not in server {state.guild_id} at the moment, so nothing about "
                 f"{snapshot.repository.full_name}#{snapshot.number} could be written"
             ) from None
+        if state.stack_revision is not None:
+            await self._recorder.stack_shown(state.tracked_item_id, state.stack_revision)
+        return shown
 
     async def _show_it(
         self, state: SyncState, snapshot: TrackedSnapshot, settles_the_lock: bool
@@ -696,6 +707,7 @@ def build_item_sync(
     notifies: bool = True,
     rearchives: bool = False,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    lock_wait: float = LOCK_WAIT_SECONDS,
 ) -> ItemSyncService:
     """Assemble a sync service and the thread binding it drives.
 
@@ -709,11 +721,15 @@ def build_item_sync(
 
     `rearchives` on puts a thread Discord archived for going quiet back that way after writing to
     it, at the price of asking about it first. Only the wiring behind `/refresh` turns it on, issue
-    #185: everything else that writes is activity, and should leave the thread awake.
+    #185, and the stack redraws', issue #289: everything else that writes is activity, and should
+    leave the thread awake.
 
     `now` is the clock an item's age is read against, issue #259, and only a test passes one: it
     holds the clock still so an item stands exactly either side of `DESCRIBED_RINGS_FOR`, in
     `notifications`.
+
+    `lock_wait` is how long a sync waits for another writer of the item. Only the stack redraws
+    shorten it, issue #289.
     """
     return ItemSyncService(
         sessionmaker,
@@ -723,6 +739,7 @@ def build_item_sync(
         ItemRecorder(sessionmaker, policy, mentions=mentions, notifies=notifies, now=now),
         notifier,
         archives=threads if rearchives else None,
+        lock_wait=lock_wait,
     )
 
 
@@ -750,6 +767,7 @@ def build_item_handler(
     async def handle(
         action: str, payload: JsonObject, arrived: int | None = None
     ) -> WebhookOutcome:
+        started = asyncio.get_running_loop().time()
         snapshot = parse(action, payload)
         if snapshot is None:
             return WebhookOutcome.IGNORED
@@ -784,6 +802,7 @@ def build_item_handler(
                     arrived=arrived,
                     shut_refused=result.shut_refused,
                     tracking=result.tracking,
+                    started=started,
                 )
             )
 
