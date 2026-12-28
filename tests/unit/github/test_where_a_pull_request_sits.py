@@ -195,3 +195,26 @@ class TestTheDefaultBranch:
 
         assert found is not None
         assert found.default_branch is None
+
+
+class TestTheBaseItHad:
+    def test_it_is_read_from_what_changed(self) -> None:
+        assert mapping.base_was({"changes": {"base": {"ref": {"from": "feat-a"}}}}) == "feat-a"
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {},
+            {"changes": None},
+            {"changes": {"title": {"from": "An older title"}}},
+            {"changes": {"base": "feat-a"}},
+            {"changes": {"base": {"sha": {"from": "a" * 40}}}},
+            {"changes": {"base": {"ref": "feat-a"}}},
+            {"changes": {"base": {"ref": {}}}},
+            {"changes": {"base": {"ref": {"from": 7}}}},
+            {"changes": {"base": {"ref": {"from": ""}}}},
+            {"changes": {"base": {"ref": {"from": "b" * (LONGEST_REF + 1)}}}},
+        ],
+    )
+    def test_anything_else_is_no_change_of_base(self, payload: dict[str, Any]) -> None:
+        assert mapping.base_was(payload) is None
