@@ -134,3 +134,12 @@ class TestWhatCaddysAccessLogKeeps:
         assert re.search(r"resp_headers>Location\s+delete\b", caddyfile()), (
             "Caddy's access log keeps the Location a sign-in redirects to, sealed state and all"
         )
+
+
+def test_another_site_on_the_host_can_be_added_without_a_change_here() -> None:
+    """Caddy holds ports 80 and 443, so any other site on the host has to go through it. The import
+    stands outside Shannon's own block, and the directory it names is the one that is mounted."""
+    compose = (Path(__file__).parents[2] / "compose.prod.yaml").read_text(encoding="utf-8")
+
+    assert re.search(r"^import /etc/caddy/sites/\*\.caddy$", caddyfile(), re.MULTILINE)
+    assert re.search(r"^\s+- /opt/sites:/etc/caddy/sites:ro$", compose, re.MULTILINE)
