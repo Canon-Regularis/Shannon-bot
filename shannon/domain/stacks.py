@@ -108,6 +108,13 @@ class StackLayer:
     # fork's.
     base_ref: str = ""
     head_ref: str = ""
+    # Whether a payload of its own named a GitHub stack, and none that reads its stack has come
+    # since without one. True from the first one, before it is placed there.
+    names_stack: bool = False
+    # How many pull requests with a lower number merged into its head branch. One or more marks a
+    # branch work lands on, such as `develop`, rather than one made for this pull request. Only the
+    # read that chains are worked out from fills it in, and only for one that has not merged.
+    merged_before: int = 0
     revision: int = 0
     shown_revision: int = 0
     # Raised only when its own place is written or forgotten, never by a redraw owed. Its own lines

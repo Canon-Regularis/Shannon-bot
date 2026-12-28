@@ -43,6 +43,7 @@ def _layer(item: TrackedItem, guild_id: int | None) -> StackLayer:
         place=place,
         base_ref=item.pr_base_ref or "",
         head_ref=item.pr_head_ref or "",
+        names_stack=item.pr_names_stack is True,
         revision=item.stack_revision,
         shown_revision=item.stack_shown_revision,
         place_revision=item.stack_place_revision,
