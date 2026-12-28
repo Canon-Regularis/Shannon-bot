@@ -17,3 +17,4 @@
 # cut from a key generated at runtime, so the marker is not in the tree any more, but it is still
 # in the commit below.
 9128d1c0c65d5aa949a51d7a884d3e6deaf48988:tests/unit/github/test_app_auth.py:private-key:160
+5c16fabdc75e84273629c5f31aa8d834cb477770:shannon/services/sync/stacks.py:generic-api-key:156
