@@ -38,6 +38,15 @@ async def a_pull_request(session: AsyncSession, repository: Repository, number: 
     return item.id
 
 
+async def another_repository(session: AsyncSession) -> Repository:
+    other = Repository(
+        github_repo_id=999, repo_name="o/other", repo_url="https://x", discord_guild_id=2
+    )
+    session.add(other)
+    await session.commit()
+    return other
+
+
 async def the_counters(session: AsyncSession, tracked_item_id: int) -> tuple[int, int]:
     session.expire_all()
     found = (
@@ -54,37 +63,37 @@ class TestReading:
     async def test_no_stacks_and_no_numbers_read_nothing(
         self, db_session: AsyncSession, registered: Repository
     ) -> None:
-        """Even a layer that left and still owes a redraw: a delivery that reads no stack pays
-        none, the next delivery of any stack does."""
-        gone = await a_pull_request(db_session, registered, 1)
+        placed = await a_pull_request(db_session, registered, 1)
         store = PullRequestStackStore(db_session)
-        await store.remember(gone, Place(42, 1, 1), 0)
-        await store.mark_shown(gone, 1)
-        await store.forget(gone, 1)
+        await store.remember(placed, Place(42, 1, 1), 0)
 
         assert await store.in_stacks(repository_id=registered.id, stacks=[]) == []
         assert await store.by_numbers(repository_id=registered.id, numbers=[]) == []
-        assert await store.owed(repository_id=registered.id, stacks=[]) == []
-        assert await store.owed_by([]) == []
-        assert [
-            row.number for row in await store.owed(repository_id=registered.id, stacks=[7])
-        ] == [1]
 
-    async def test_a_layer_that_left_is_owed_to_any_stack_s_delivery(
+    async def test_every_block_behind_its_row_is_owed_whatever_it_is_in(
         self, db_session: AsyncSession, registered: Repository
     ) -> None:
-        """In no stack, so no stack's number finds it; its block still shows the one it left."""
+        """One that left a stack is in none, and its block still shows the one it left; one in a
+        chain and one in a GitHub stack are paid by the same delivery."""
         gone = await a_pull_request(db_session, registered, 1)
-        never = await a_pull_request(db_session, registered, 2)
+        await a_pull_request(db_session, registered, 2)
+        native = await a_pull_request(db_session, registered, 3)
+        chained = await a_pull_request(db_session, registered, 4)
+        shown = await a_pull_request(db_session, registered, 5)
         store = PullRequestStackStore(db_session)
         await store.remember(gone, Place(42, 1, 1), 0)
         await store.mark_shown(gone, 1)
         await store.forget(gone, 1)
+        await store.remember(native, Place(7, 1, 1), 0)
+        await store.remember(chained, Place(4, 1, 1, native=False), 0)
+        await store.remember(shown, Place(7, 1, 1), 0)
+        await store.mark_shown(shown, 1)
+        away = await a_pull_request(db_session, await another_repository(db_session), 6)
+        await store.remember(away, Place(7, 1, 1), 0)
 
-        owed = await store.owed(repository_id=registered.id, stacks=[7])
+        owed = await store.owed(repository_id=registered.id)
 
-        assert [layer.tracked_item_id for layer in owed] == [gone]
-        assert never not in [layer.tracked_item_id for layer in owed]
+        assert [layer.tracked_item_id for layer in owed] == [gone, native, chained]
 
     async def test_an_item_that_is_not_there_has_no_view(self, db_session: AsyncSession) -> None:
         assert await PullRequestStackStore(db_session).view_of(999_999) == (None, 0)
@@ -145,6 +154,7 @@ class TestWriting:
         self, db_session: AsyncSession, registered: Repository
     ) -> None:
         item = await a_pull_request(db_session, registered, 1)
+        repository_id = registered.id
         store = PullRequestStackStore(db_session)
         await store.remember(item, Place(42, 1, 1), 0)
 
@@ -155,7 +165,8 @@ class TestWriting:
         layer = await store.get(item)
         assert layer is not None
         assert layer.place == Place(42, 1, 1)
-        assert [row.tracked_item_id for row in await store.owed_by([item])] == [item]
+        owed = await store.owed(repository_id=repository_id)
+        assert [row.tracked_item_id for row in owed] == [item]
 
     async def test_an_unlisted_layer_keeps_its_place_out_of_the_other_blocks(
         self, db_session: AsyncSession, registered: Repository
@@ -196,6 +207,7 @@ class TestWriting:
     ) -> None:
         """A slow redraw of an older revision finishing last must not look like a debt paid."""
         item = await a_pull_request(db_session, registered, 1)
+        repository_id = registered.id
         store = PullRequestStackStore(db_session)
         for revision in range(3):
             await store.touch(item, revision)
@@ -205,7 +217,7 @@ class TestWriting:
         await db_session.commit()
 
         assert await the_counters(db_session, item) == (3, 3)
-        assert await store.owed_by([item]) == []
+        assert await store.owed(repository_id=repository_id) == []
 
     async def test_a_write_over_a_revision_somebody_else_moved_on_writes_nothing(
         self, db_session: AsyncSession, registered: Repository

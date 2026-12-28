@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable
+from collections.abc import Collection
 from datetime import datetime
 
 from sqlalchemy import Select, and_, func, or_, select, update
@@ -168,39 +168,18 @@ class PullRequestStackStore:
         )
         return written is not None
 
-    async def owed(self, *, repository_id: int, stacks: Iterable[int]) -> list[StackLayer]:
-        """The open layers of these stacks whose block shows an older place than the row holds,
-        and this repository's open rows in no stack whose block still shows one.
+    async def owed(self, *, repository_id: int) -> list[StackLayer]:
+        """This repository's open rows whose block shows an older place than the row holds, or
+        still shows one for a row in no stack any more.
 
-        Only open ones with a thread: a merged layer's thread is shut and archived, and redrawing
-        it would wake it for a link nobody is reading. A layer that left is in no stack any more,
-        so no stack's delivery would find it by number. A redraw its own delivery did not reach is
-        paid by the next delivery of any stack in the repository, rather than only by its own next
-        sync. A row only ever owes one in no stack once it was forgotten, so there are few. With no
-        stacks given, nothing: a delivery that reads no stack pays no redraw, not even one a row in
-        no stack owes.
+        Whichever stack or chain they are in, so a redraw one delivery did not reach is paid by
+        the next that comes, not only by one of the same stack. Only open ones with a thread: a
+        merged layer's thread is shut and archived, and redrawing it would wake it for a link
+        nobody is reading.
         """
-        wanted = set(stacks)
-        if not wanted:
-            return []
         rows = await self._session.execute(
             _layers().where(
                 TrackedItem.repository_id == repository_id,
-                TrackedItem.github_state == "open",
-                TrackedItem.discord_thread_id.is_not(None),
-                TrackedItem.stack_shown_revision < TrackedItem.stack_revision,
-                or_(TrackedItem.stack_number.in_(wanted), TrackedItem.stack_number.is_(None)),
-            )
-        )
-        return [_layer(row[0], row[1]) for row in rows]
-
-    async def owed_by(self, tracked_item_ids: Collection[int]) -> list[StackLayer]:
-        """The same, for rows named outright: a layer that has just left a stack is in none."""
-        if not tracked_item_ids:
-            return []
-        rows = await self._session.execute(
-            _layers().where(
-                TrackedItem.id.in_(tracked_item_ids),
                 TrackedItem.github_state == "open",
                 TrackedItem.discord_thread_id.is_not(None),
                 TrackedItem.stack_shown_revision < TrackedItem.stack_revision,

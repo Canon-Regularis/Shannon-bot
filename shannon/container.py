@@ -614,9 +614,10 @@ def _event_router(
             shut_again=shut_again,
         ),
         # Issue #289. Last of all: it reads GitHub on every lifecycle action of a stacked pull
-        # request, so an outage there must not decide whether anybody was rung, and on `closed`
-        # the closing header above should come before what the close did to the stack. It rings
-        # nobody itself. Its redraws go through `/regenerate`'s own sync, which has no notifier.
+        # request, and for the redraws owed, so an outage there must not decide whether anybody was
+        # rung, and on `closed` the closing header above should come before what the close did to
+        # the stack. It rings nobody itself. Its redraws go through `/regenerate`'s own sync, which
+        # has no notifier.
         _stack_line(
             sessionmaker,
             ClaimedLine(sessionmaker, threads, shut_again),

@@ -41,7 +41,7 @@ from shannon.domain.stacks import (
 )
 from shannon.domain.tracking import TrackedEvent
 from shannon.github.client import ReadsStacks
-from shannon.github.errors import GitHubError
+from shannon.github.errors import GitHubError, GitHubRateLimitError, GitHubUnavailableError
 from shannon.services.sync.announcements import Arrival, ClaimedLine
 from shannon.services.sync.one_at_a_time import item_waits_end_by
 from shannon.services.sync.staleness import is_superseded
@@ -55,8 +55,8 @@ logger = logging.getLogger(__name__)
 STACK_WAIT_SECONDS = 10.0
 
 # Blocks redrawn per delivery at most. Each is a read from GitHub and an edit in Discord, one
-# after another, inside one delivery's budget. The rest stay owed and the next delivery of the
-# stack pays them.
+# after another, inside one delivery's budget. The rest stay owed and the repository's next
+# lifecycle delivery of a pull request pays them.
 MOST_REDRAWS = 5
 
 # How long a redraw waits for an item somebody else is writing to. Short, because a redraw is
@@ -231,6 +231,28 @@ class StackLine:
             me = await PullRequestStackStore(session).get(arrival.tracked_item_id)
         if me is None:
             return
+
+        # Never waiting into the delivery's deadline: the sync and the lines before this one may
+        # have used most of it, and the worker cancelling a wait in Postgres is what bounding it
+        # there is for. With no time left the delivery goes back, to start afresh.
+        wait = self._lock.wait(until=self._deadline(arrival))
+        written = await self._follow_stacks(arrival, snapshot, me, wait)
+
+        await self._redraw_owed(
+            me.repository_id,
+            written,
+            first=me.tracked_item_id,
+            deadline=self._deadline(arrival),
+        )
+
+    async def _follow_stacks(
+        self,
+        arrival: Arrival,
+        snapshot: PullRequestSnapshot,
+        me: StackLayer,
+        wait: StackWait,
+    ) -> set[int]:
+        """Read every GitHub stack this pull request is or was in, and carry out what changed."""
         stored = me.place.number if me.place is not None and me.place.native else None
 
         # Chosen from a row read before any lock, so whatever is read again under the locks is
@@ -239,11 +261,6 @@ class StackLine:
         # for no stack at all too: an older delivery of its own may be placing it right now, and
         # this one only sees that under its own key.
         keys = frozenset(k for k in (stored, snapshot.stack and snapshot.stack.number) if k)
-        # Never waiting into the delivery's deadline: the sync and the lines before this one may
-        # have used most of it, and the worker cancelling a wait in Postgres is what bounding it
-        # there is for. With no time left the delivery goes back, to start afresh.
-        wait = self._lock.wait(until=self._deadline(arrival))
-        written: set[int] = set()
         rounds = 0
         # Ends at the last round at the latest: that one plans what its locks cover and widens
         # nothing.
@@ -265,16 +282,7 @@ class StackLine:
                 if isinstance(done, _Widen):
                     keys |= done.keys
                     continue
-                written = done
-            break
-
-        await self._redraw_owed(
-            me.repository_id,
-            keys,
-            written,
-            first=me.tracked_item_id,
-            deadline=self._deadline(arrival),
-        )
+                return done
 
     def _deadline(self, arrival: Arrival) -> float | None:
         """When every wait in Postgres has to be over for this delivery, on the loop's clock."""
@@ -516,7 +524,6 @@ class StackLine:
     async def _redraw_owed(
         self,
         repository_id: int,
-        keys: Collection[int],
         written: Collection[int],
         *,
         first: int,
@@ -535,27 +542,26 @@ class StackLine:
         in Discord) is left to `DEADLINE_MARGIN_SECONDS`. The limit is
         the redraws' own share, and never past the delivery's deadline less
         `DEADLINE_MARGIN_SECONDS`, since the sync and the reconcile before them may have used most
-        of the budget. The delivered pull request goes first.
+        of the budget. The delivered pull request goes first, then the ones this delivery wrote,
+        then whatever earlier ones left owing.
         Owed blocks this delivery does not reach stay owed: their revision is still ahead of the
-        one they show.
+        one they show. The first read GitHub does not answer ends the redraws, since every pull
+        request's delivery pays them and an outage would cost each one several timeouts.
         """
         async with self._sessionmaker() as session:
-            store = PullRequestStackStore(session)
-            owed = {
-                row.tracked_item_id: row
-                for row in [
-                    *await store.owed(repository_id=repository_id, stacks=keys),
-                    *await store.owed_by(written),
-                ]
-            }
+            owed = await PullRequestStackStore(session).owed(repository_id=repository_id)
         order = sorted(
-            owed.values(), key=lambda row: (row.tracked_item_id != first, row.tracked_item_id)
+            owed,
+            key=lambda row: (
+                row.tracked_item_id != first,
+                row.tracked_item_id not in written,
+                row.tracked_item_id,
+            ),
         )
         if len(order) > MOST_REDRAWS:
             logger.info(
-                "%s blocks owe a redraw in stacks %s; %s now, the rest on a later delivery",
+                "%s blocks owe a redraw for their stacks; %s now, the rest on a later delivery",
                 len(order),
-                sorted(keys),
                 MOST_REDRAWS,
             )
         loop = asyncio.get_running_loop()
@@ -564,15 +570,15 @@ class StackLine:
             until = min(until, deadline)
         for layer in order[:MOST_REDRAWS]:
             if until - loop.time() < REDRAW_ROOM_SECONDS:
-                logger.info(
-                    "out of time redrawing blocks in stacks %s; the rest stay owed", sorted(keys)
-                )
+                logger.info("out of time redrawing blocks for their stacks; the rest stay owed")
                 return
             with item_waits_end_by(until):
-                await self._redraw_one(layer)
+                if not await self._redraw_one(layer):
+                    return
 
-    async def _redraw_one(self, layer: StackLayer) -> None:
-        """One block redrawn. A sync that writes it marks it shown, and this does too.
+    async def _redraw_one(self, layer: StackLayer) -> bool:
+        """One block redrawn, and whether the next is worth trying: not once GitHub did not answer.
+        A sync that writes it marks it shown, and this does too.
 
         A failure that waiting will not mend (a permission refused, the channel gone) is counted as
         paid all the same, so a block that always fails cannot take a place in every delivery's
@@ -593,9 +599,10 @@ class StackLine:
                 error,
             )
             if not lasting:
-                return
+                return not _github_is_out(error)
         async with self._sessionmaker() as session, session.begin():
             await PullRequestStackStore(session).mark_shown(layer.tracked_item_id, layer.revision)
+        return True
 
 
 class _Panel(Protocol):
@@ -615,6 +622,15 @@ def _current(arrival: Arrival, me: StackLayer) -> bool:
         arrived=arrival.arrived,
         applied=me.payload_delivery_id,
     )
+
+
+def _github_is_out(error: Exception) -> bool:
+    """Whether the next read would fail too: GitHub down, or asking for a wait. One that turned
+    down this read alone says nothing of the next, and stopping there would let one pull request
+    keep every block after it waiting."""
+    if isinstance(error, GitHubUnavailableError):
+        return error.status is None or error.status >= 500
+    return isinstance(error, GitHubRateLimitError)
 
 
 def _outside(rows: Iterable[StackLayer], keys: frozenset[int]) -> frozenset[int]:
