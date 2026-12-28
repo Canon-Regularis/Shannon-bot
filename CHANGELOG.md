@@ -9641,3 +9641,15 @@ feature end to end rather than assuming a predecessor the file never recorded.
 - **Tests.** Each switch, on a thread that is gone, is not found; they fail on the old stand-in.
   Each still fires on a thread that is there, and `fail_next_update` survives a call to a thread
   that is gone and fails the next one that is not.
+
+## Another site can run on the same server
+
+- **Shannon's Caddy was the only site the server could have.** It holds ports 80 and 443, and
+  `scripts/deploy.sh` keeps the stack files as they are in this repository, so a second site had
+  nowhere to go.
+- **Caddy now also reads `/opt/sites/*.caddy` on the host.** Each file is one site. Shannon's own
+  block has not changed, and with no files there everything is as before.
+- **For whoever deploys it.** Nothing, unless there is another site. A file in `/opt/sites` that does
+  not parse stops Caddy from starting, and Shannon with it, so run `caddy validate` in the `caddy`
+  container after every change there.
+- **Tests.** The import and the mount name the same directory; it fails on the old files.
