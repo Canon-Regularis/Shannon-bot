@@ -153,7 +153,12 @@ A review that asks for changes reaches whoever has to make them.
   ordinary labels.
 - A tag the opening block already listed says nothing. GitHub sends those as their own deliveries
   a moment after the block.
-- Closing, merging or reopening posts a header saying what became of the thread.
+- Closing, merging or reopening posts a header saying what became of the thread. A merge into any
+  branch but the default one names it, and the open pull request it belongs to with a link to its
+  thread: ``Merged into `feat-a` ``, `That is #12's branch`. That thread is told too: `#13 was
+  merged into this branch`. Where two open pull requests share the branch, neither is named or told.
+- A pull request given another base says so, whoever changed it: ``Now targets `main` ``,
+  ``Was `feat-a` ``. GitHub changes it by itself once a merged pull request's branch is deleted.
 - A finished item's thread is shut: locked, and archived out of the channel. It opens again if the
   item does.
 - A draft card's thread follows its card off the board the same way:
@@ -167,11 +172,16 @@ A review that asks for changes reaches whoever has to make them.
 - Tag lines, and a card's line for its fields, are off until a thread asks with
   `/track labels on`.
 - The headers are on until a thread says `/track state off`. That drops the header, and the bot
-  still shuts and reopens the thread.
+  still shuts and reopens the thread. A new base, and a merge into this branch, go with
+  `/track stack off`.
 - A close this bot was not allowed to lock is said anyway. The header is the only place that
   refusal shows, and somebody has to grant the permission.
 
 ### Merge stacks
+
+Pull requests can be stacked two ways: with GitHub's own stacks, or by hand, each one opened on the
+branch of the one below ([below](#chains-made-by-hand)). A pull request is in one or the other,
+never both.
 
 GitHub stacks pull requests: an ordered chain in one repository, each one's base the branch of the
 one below, landing from the bottom up. A stacked pull request's block has a `Stack` row, for example
@@ -217,6 +227,42 @@ opened in a new thread is linked in the other blocks from the next read of its s
   stack (in no stack yet, or in another) is told no note from that list; where it is that list's
   lowest open layer, nobody is told they are the bottom.
 - These lines are on until a thread says `/track stack off`. The `Stack` row stays either way.
+
+#### Chains made by hand
+
+A pull request whose base is another open pull request's branch stands on that one. Two or more make
+a chain, named after the bottom one and never shown as a stack number. The `Stack` row reads
+`Chain from #7 · layer 2 of 3 · #7 · #9`, with the same links.
+
+GitHub keeps no list of a chain, so it is worked out from the branches this bot has seen, on every
+`opened`, `reopened`, `edited`, `closed`, `synchronize` and `stacked` delivery of any pull request
+in the repository. Nothing is read from GitHub for it.
+
+- When every layer below it has merged, the lowest layer still open is told it is now the bottom.
+- When a layer closes without merging, the open layers above it are told they are blocked, once per
+  close.
+- When the last layer merges, each layer is told the chain landed. Not where the layers went into
+  different branches, as they do when a chain is merged from the top down: each of those merges was
+  told as it happened.
+- Joining, moving in or leaving a chain posts nothing. The pull request's own opening, closing or
+  new base shows it, and the block of every open layer is redrawn. A merged or closed layer's block
+  keeps the place it last showed until its next sync or a `/regenerate` in its thread.
+- A merged or closed layer stays in the chain while an open one stands on it. When GitHub moves a
+  layer onto the merged one's own base, it keeps its place.
+- Where two pull requests target the same branch, the one already in the chain keeps the place. With
+  neither in it yet, neither is placed until one of them goes. One that merged into the branch
+  while the other had the place still takes it then, with the layers on it. Nothing new is placed on
+  a branch two open pull requests share.
+- A branch work already landed on is not one to stack on: `develop`, with a pull request into `main`
+  always open. This bot knows it by an earlier merge, one with a lower number than that pull
+  request, so a release that was open before this bot saw any such merge can still read as the
+  bottom of a chain.
+- If GitHub changes a layer's base and that is worked through before the merge below it, the layer
+  leaves the chain. It is not told it is the bottom, and the layers left can be told the chain
+  landed while it is still open.
+- A pull request whose payload names a GitHub stack is in no chain, even before the stack is read. A
+  fork's branch is nobody's parent. Where a delivery does not say the repository's default branch,
+  chains are left as they are.
 
 ### What CI made of a commit
 
@@ -1350,9 +1396,9 @@ do the action twice.
 | --- | --- |
 | `repositories` | One row per registered repository. Unique on guild (server) and on GitHub id, so a webhook resolves to exactly one server |
 | `channel_mappings` | Which channel each kind of item threads into |
-| `tracked_items` | One row per mirrored PR, issue or draft card: its thread, its message and its state. A card's state is where it stands on the board: open, archived or deleted. Also the high water mark, `github_updated_at`: the newest GitHub update time already applied to the item, so an older delivery cannot overwrite a newer one. `tracking` holds only what `/track` was told in that thread. A kind nobody chose is not written, so it follows the default. A pull request also keeps its base and head branch names, and its place in a merge stack: the stack's number, its position (1 is the bottom), the stack's size, three counters (one raised on every write, the one its block last showed, so a block that shows an older place owes a redraw, and one raised only when its own place is written or forgotten, which its lines are keyed on), whether the other layers' blocks list it, the thread the stack last saw it in, and the newest delivery of it that reads the stack (`stack_payload_updated_at`, `stack_payload_delivery_id`) |
+| `tracked_items` | One row per mirrored PR, issue or draft card: its thread, its message and its state. A card's state is where it stands on the board: open, archived or deleted. Also the high water mark, `github_updated_at`: the newest GitHub update time already applied to the item, so an older delivery cannot overwrite a newer one. `tracking` holds only what `/track` was told in that thread. A kind nobody chose is not written, so it follows the default. A pull request also keeps its base and head branch names, whether its payload named a GitHub stack (`pr_names_stack`), and its place in a merge stack or a chain made by hand: the stack's number (a chain's is its bottom pull request), its position (1 is the bottom), the stack's size, three counters (one raised on every write, the one its block last showed, so a block that shows an older place owes a redraw, and one raised only when its own place in a GitHub stack is written or forgotten, which its lines are keyed on), whether the other layers' blocks list it, the thread the stack last saw it in, and the newest delivery of it that reads the stack (`stack_payload_updated_at`, `stack_payload_delivery_id`) |
 | `item_assignments` | Who is on an item and in what capacity. `notified_at` is the claim on the ping. `fulfilled_at` closes a review request |
-| `mirrored_notes` | Comments, reviews and thread announcement lines (commits, check reports, approvals, force pushes, commits left, label, draft, state and merge stack changes) already posted. Each is claimed before posting, so a retry cannot repeat one |
+| `mirrored_notes` | Comments, reviews and thread announcement lines (commits, check reports, approvals, force pushes, commits left, label, draft, state, base branch and merge stack changes, merges into a branch) already posted. Each is claimed before posting, so a retry cannot repeat one |
 | `webhook_events` | The queue: payload, status, attempts, backoff (when to retry), lease (how long a worker holds it), last error |
 | `user_links` | GitHub login to Discord account, per server. `created_at` is the day `/linked` shows for a link. It is kept when the same login is linked again or a rename is followed. It starts again when a different login is linked |
 | `muted_members` | Who asked not to be notified, per server. A row is the whole fact: no row means pinged |

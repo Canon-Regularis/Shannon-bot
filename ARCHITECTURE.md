@@ -239,7 +239,13 @@ stack line ([stacks.py](shannon/services/sync/stacks.py), #289) runs last:
 - it reads GitHub, so an outage there cannot cost a line that rings somebody;
 - on `closed`, the closing header comes before what the close did to the stack.
 
-GitHub sends no event when a pull request leaves or moves in a stack, so that line reads the whole
+It does five things in order: a new base said in the pull request's own thread, a merge told to the
+pull request whose branch it went into, GitHub's stacks, the chains made by hand, and the redraws
+owed. The first two take no lock and read nothing from GitHub. The stacks and the chains share one
+wait for their locks, and the stacks' are let go of before the chains' is taken.
+
+**GitHub's stacks** come from GitHub, never from working out who targets whom. It sends no event when
+a pull request leaves or moves in a stack, so that line reads the whole
 stack on `opened`, `reopened`, `edited`, `closed`, `synchronize` and `stacked`, and compares it
 with the rows:
 
@@ -254,7 +260,8 @@ with the rows:
   stack yet, under only its own pull request's key: should anything else have written it, the
   reconcile that lost writes nothing and is tried again.
 - It posts first and writes after. Each line is keyed on the place revision it was planned from,
-  which only a write of that layer's own place raises (a redraw owed does not), and on what it says,
+  which only a write of that layer's own place in a GitHub stack raises (a redraw owed does not, nor
+  does a chain), and on what it says,
   so a retry says only what was not said, and a retry against a changed stack says the new line. A
   sibling thread that is gone or refused is skipped; any other Discord failure fails the delivery
   before anything is written. A block note is keyed on its stack and cause, a blocked note also on
@@ -287,10 +294,40 @@ with the rows:
   once its connection is out of the pool, and is not started with no time left. What follows the
   wait (the row written, the edit in Discord) is left to a margin kept before the deadline. A redraw
   this delivery does not reach stays owed for the next one, and any sync that renders the block pays
-  it. A layer that left is in no stack, so the next delivery of any stack in the repository pays it.
+  it. Whichever stack or chain a row is in, or none, the next lifecycle delivery of any pull request
+  in the repository pays it. So a read GitHub does not answer ends the redraws: an outage costs each
+  delivery one read's timeout, not five.
   A redraw that fails for good (a permission refused, the channel gone) counts as done, so one
   broken thread cannot hold a place in every delivery; that block catches up on its own next sync. A
   thread somebody deleted is opened again by the redraw, as `/regenerate` opens one.
+
+**Chains made by hand** come from the rows only ([chains.py](shannon/domain/chains.py)). GitHub
+knows of none, and everything a chain is made of is a fact each pull request's own delivery wrote on
+its own row: its branches and its state.
+
+- Every chain of the repository is worked out again, whole, on each lifecycle delivery, and the rows
+  that differ are written. So a link learned by a label or a `/refresh` is picked up by the next one.
+  The places already written down count too, so one order still shows: a layer whose new base is
+  worked through before the merge below it leaves the chain. It is not told it is the bottom, and
+  the layers left can be told the chain landed while it is still open.
+- One advisory lock per repository covers it, and it is always taken, with no look beforehand at
+  whether there is anything to do. A pass already holding it may have read the rows before this
+  delivery's sync committed, and nobody would read this one's row again.
+- What everything stands on is worked out before any layer is attached. Attached as they are found,
+  an open pull request waiting at a fork would take the place of a merged layer that another one
+  stands on, and the layer above would be told nothing open is below it.
+- A merged layer can make a new link, onto the open pull request whose branch it went into. A line
+  that waited at a fork may have merged its bottom layer by the time the place is free, and the
+  layers on it have to hear what becomes of the one below.
+- The bottom note also asks whose branch the lowest layer went into. While an open pull request has
+  it, one in a GitHub stack included, nothing is said and nothing is claimed. The same goes where
+  the last pull request from it closed without merging. The default branch
+  does not count, nor does one that work outside the chain had landed on before that pull request,
+  such as `develop`.
+- A chain write leaves alone the counter a GitHub stack's lines are keyed on. A line posted and not
+  yet written would otherwise get a new key on its retry, and be said twice.
+- A row whose payload named a GitHub stack is left out from that sync on (`pr_names_stack`). Its
+  layers target each other's branches too, and would read as a chain until each was placed.
 
 ## One slash command
 
