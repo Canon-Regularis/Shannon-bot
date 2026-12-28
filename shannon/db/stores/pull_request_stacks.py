@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Collection
+from dataclasses import replace
 from datetime import datetime
+from typing import Any
 
-from sqlalchemy import Select, and_, func, or_, select, update
+from sqlalchemy import ColumnElement, Select, and_, case, func, or_, select, union, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from shannon.db.models import Repository, TrackedItem
 from shannon.domain.enums import ObjectType
@@ -118,16 +121,106 @@ class PullRequestStackStore:
         ).all()
         return _layer(rows[0][0], rows[0][1]) if len(rows) == 1 else None
 
+    async def chain_rows(
+        self, *, repository_id: int, tracked_item_id: int, default_branch: str
+    ) -> list[StackLayer]:
+        """Every row the repository's chains are worked out from, by `domain/chains.py`.
+
+        - Each chain written down that has an open layer, and the delivered pull request's own
+          whether it has one or not, with every layer in them.
+        - Each open pull request on the branch of another, whether either is in a chain yet.
+        - Each open pull request from a branch that one of those targets. One in a GitHub stack
+          too: it is in no chain, but shows whose the branch is. For a layer of those chains, a
+          finished one as well, with its own chain: its branch may have been closed under the
+          layer.
+
+        The default branch is nobody's, though a pull request from it into another branch is open
+        in many repositories: with it, every pull request in one would be read. `merged_before` is
+        filled in here, for those that have not merged.
+        """
+        item, other = TrackedItem, aliased(TrackedItem)
+
+        def pulls(of: type[TrackedItem]) -> tuple[ColumnElement[bool], ...]:
+            return of.repository_id == repository_id, of.github_object_type == ObjectType.PR
+
+        def in_a_chain(of: type[TrackedItem], numbers: Select[Any]) -> ColumnElement[bool]:
+            return and_(of.stack_native.is_(False), of.stack_number.in_(numbers))
+
+        # Looked up in lists, never joined: a repository that works on `develop` has thousands of
+        # pull requests into it and hundreds from it, and a join pairs every one with every other.
+        is_open = item.github_state == "open"
+        live = select(other.stack_number).where(
+            *pulls(other),
+            other.stack_native.is_(False),
+            or_(other.github_state == "open", other.id == tracked_item_id),
+        )
+        heads = select(other.pr_head_ref).where(
+            *pulls(other), other.github_state == "open", other.pr_head_ref != default_branch
+        )
+        bases = select(other.pr_base_ref).where(
+            *pulls(other), or_(other.github_state == "open", other.stack_native.is_(False))
+        )
+        # The branches the layers of the live chains are on, whoever's they are and in what state.
+        under = select(other.pr_base_ref).where(
+            *pulls(other), in_a_chain(other, live), other.pr_base_ref != default_branch
+        )
+        owning = select(other.stack_number).where(
+            *pulls(other), other.stack_native.is_(False), other.pr_head_ref.in_(under)
+        )
+        wanted = union(
+            select(item.id).where(*pulls(item), item.id == tracked_item_id),
+            select(item.id).where(*pulls(item), in_a_chain(item, live)),
+            select(item.id).where(*pulls(item), in_a_chain(item, owning)),
+            select(item.id).where(*pulls(item), is_open, item.pr_base_ref.in_(heads)),
+            select(item.id).where(
+                *pulls(item),
+                is_open,
+                item.pr_head_ref.in_(bases),
+                item.pr_head_ref != default_branch,
+            ),
+            select(item.id).where(*pulls(item), item.pr_head_ref.in_(under)),
+        ).cte("wanted")
+        mine = aliased(TrackedItem)
+        before = (
+            select(mine.id, func.count().label("merged"))
+            .join(
+                other,
+                and_(
+                    other.pr_base_ref == mine.pr_head_ref,
+                    other.github_object_number < mine.github_object_number,
+                ),
+            )
+            .where(
+                mine.id.in_(select(wanted.c.id)),
+                mine.github_state != "merged",
+                *pulls(other),
+                other.github_state == "merged",
+            )
+            .group_by(mine.id)
+            .subquery()
+        )
+        rows = await self._session.execute(
+            _layers()
+            .outerjoin(before, before.c.id == item.id)
+            .add_columns(func.coalesce(before.c.merged, 0))
+            .where(item.id.in_(select(wanted.c.id)))
+        )
+        return [replace(_layer(row[0], row[1]), merged_before=row[2]) for row in rows]
+
     async def remember(
         self, tracked_item_id: int, place: Place, expected: int, *, seen: int | None = None
     ) -> bool:
         """`seen` is the thread the caller's plan read this layer in, written down with the place,
-        and likewise for `unlist` and `touch`."""
+        and likewise for `unlist` and `touch`.
+
+        A place in a chain leaves `stack_place_revision` alone. A GitHub stack's line for this
+        layer may be posted and not yet written, and its retry has to find the same key.
+        """
         return await self._write(
             tracked_item_id,
             expected,
             stack_thread_seen=seen,
-            stack_place_revision=TrackedItem.stack_place_revision + 1,
+            stack_place_revision=TrackedItem.stack_place_revision + (1 if place.native else 0),
             stack_number=place.number,
             stack_position=place.position,
             stack_size=place.size,
@@ -145,7 +238,8 @@ class PullRequestStackStore:
             stack_native=None,
             stack_listed=True,
             stack_thread_seen=None,
-            stack_place_revision=TrackedItem.stack_place_revision + 1,
+            stack_place_revision=TrackedItem.stack_place_revision
+            + case((TrackedItem.stack_native.is_(True), 1), else_=0),
         )
 
     async def unlist(self, tracked_item_id: int, expected: int, *, seen: int | None = None) -> bool:

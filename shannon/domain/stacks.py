@@ -117,9 +117,10 @@ class StackLayer:
     merged_before: int = 0
     revision: int = 0
     shown_revision: int = 0
-    # Raised only when its own place is written or forgotten, never by a redraw owed. Its own lines
-    # are keyed on it, so a plan that only owes blocks a redraw does not move the key of a line
-    # already said and still to be written.
+    # Raised only when its own place in a GitHub stack is written or forgotten, never by a redraw
+    # owed and never for a chain. Its own lines are keyed on it, so neither a plan that only owes
+    # blocks a redraw nor a chain written in between moves the key of a line already said and still
+    # to be written.
     place_revision: int = 0
     # False once a list of its stack was read without it, or the stack answered 404, while its row
     # still read open, or, with no list to read, once another layer's own payload took its exact
@@ -287,7 +288,8 @@ def line_key(line: Line, revision: int) -> str:
     """The claim key a layer's own line is said under.
 
     The place revision the line was planned from, and what it says. Only a write of the layer's own
-    place raises that revision, never a redraw another plan owes its block. A retry against the same
+    place in a GitHub stack raises that revision, never a redraw another plan owes its block, and
+    never a chain. A retry against the same
     rows says only what was not said yet; a retry after GitHub's answer changed plans a different
     line, which gets a key of its own rather than finding the old one's claim and saying nothing.
     """

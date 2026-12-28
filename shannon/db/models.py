@@ -152,7 +152,6 @@ class TrackedItem(TimestampMixin, Base):
         Index("ix_tracked_items_discord_channel_id", "discord_channel_id"),
         # Issue #289. A pull request stacked on another targets that one's branch, so finding
         # the layer above or below in a chain GitHub does not keep is a search by branch name.
-        # Built with the columns; the chains that search them come in the issue's second part.
         Index("ix_tracked_items_repo_head_ref", "repository_id", "pr_head_ref"),
         Index("ix_tracked_items_repo_base_ref", "repository_id", "pr_base_ref"),
         # And every layer of one stack, for the reconcile and for the block's links.
@@ -249,8 +248,8 @@ class TrackedItem(TimestampMixin, Base):
 
     # A pull request's base and head branches, as of its last delivery. Null until one arrives
     # after migration 0041, and on an issue for good. The head is kept only for a branch in this
-    # same repository, because a fork's branch name means nothing here. Issue #289. The second
-    # part of the issue finds chains by both.
+    # same repository, because a fork's branch name means nothing here. Issue #289. Chains are
+    # found by both.
     pr_base_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
     pr_head_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Whether its payload named a GitHub stack. Written as soon as one does, by any sync, and taken
@@ -281,9 +280,10 @@ class TrackedItem(TimestampMixin, Base):
     stack_shown_revision: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default=text("0"), default=0
     )
-    # Raised by one only when the place itself is written or forgotten. The line said for a change
-    # is keyed on it and on what the line says, so a retry against the same answer from GitHub
-    # repeats nothing, even after another reconcile has owed this block a redraw in between.
+    # Raised by one only when a place in a GitHub stack is written or forgotten. The line said for a
+    # change is keyed on it and on what the line says, so a retry against the same answer from
+    # GitHub repeats nothing, even after another reconcile has owed this block a redraw or written
+    # it into a chain in between. A chain says no such line.
     stack_place_revision: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default=text("0"), default=0
     )
