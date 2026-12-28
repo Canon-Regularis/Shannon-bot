@@ -5,6 +5,12 @@ moves, so no single delivery says what happened to a stack. Every lifecycle deli
 pull request reads the stack whole from GitHub instead and sets it against what was written down
 last time: whatever order the deliveries come in, and however many there are, each one compares
 GitHub's current answer with the rows.
+
+Pull requests stacked by hand, each on the branch of the one below, have no stack on GitHub to
+read. Every lifecycle delivery of any pull request works those chains out from the rows instead,
+after the stacks. The two never mix: a row GitHub has in a stack is in no chain, and nothing about
+a GitHub stack is decided from the rows. And two things need neither: a pull request given another
+base says so, and one whose branch another was merged into hears it.
 """
 
 from __future__ import annotations
@@ -24,6 +30,7 @@ from shannon.db.locks import hold_stack
 from shannon.db.stores.pull_request_stacks import PullRequestStackStore
 from shannon.discord_bot.errors import DiscordGatewayError, ThreadNotFoundError
 from shannon.discord_bot.panels import Panel
+from shannon.domain.chains import chain_plan
 from shannon.domain.errors import PermanentError, ShannonError
 from shannon.domain.models import PullRequestSnapshot
 from shannon.domain.stacks import (
@@ -87,6 +94,10 @@ REDRAW_SHARE = 0.25
 # stack it had not locked. The last round plans only the rows its locks cover and leaves the rest
 # to their own stacks' deliveries.
 MOST_LOCK_ROUNDS = 3
+
+# The one key a repository's chains are worked out under. One for all of them: which rows are in
+# which chain is what is being worked out, so there is nothing narrower to hold.
+_CHAINS = "chains"
 
 # Postgres' own code for a wait the session asked to be cut short.
 _LOCK_NOT_AVAILABLE = "55P03"
@@ -207,7 +218,7 @@ class MergeRenderer(Protocol):
 
 
 class StackLine:
-    """Reads a stacked pull request's stack, says what changed, and writes it down."""
+    """Follows a pull request's stack or chain: says what changed, and writes it down."""
 
     def __init__(
         self,
@@ -253,9 +264,12 @@ class StackLine:
 
         # Never waiting into the delivery's deadline: the sync and the lines before this one may
         # have used most of it, and the worker cancelling a wait in Postgres is what bounding it
-        # there is for. With no time left the delivery goes back, to start afresh.
+        # there is for. With no time left the delivery goes back, to start afresh. One wait for
+        # the stacks and the chains together, which is what the delivery's budget has room for.
         wait = self._lock.wait(until=self._deadline(arrival))
         written = await self._follow_stacks(arrival, snapshot, me, wait)
+        # With the stacks' locks let go of, so no reconcile ever holds both kinds.
+        written |= await self._follow_chains(arrival, snapshot, me, wait)
 
         await self._redraw_owed(
             me.repository_id,
@@ -347,6 +361,45 @@ class StackLine:
                     keys |= done.keys
                     continue
                 return done
+
+    async def _follow_chains(
+        self,
+        arrival: Arrival,
+        snapshot: PullRequestSnapshot,
+        me: StackLayer,
+        wait: StackWait,
+    ) -> set[int]:
+        """Work out the repository's chains again from the rows, and carry out what changed.
+
+        On every lifecycle delivery and always under the lock, with no look beforehand at whether
+        there is anything to do. A pass already holding it may have read the rows before this
+        delivery's sync committed; one that looked first would find that pass's answer not
+        written yet, leave, and nobody would read this delivery's row again.
+
+        Every chain, not only this pull request's: a link another delivery taught, or a
+        `/refresh`, is written here too. Only this pull request's own is told anything. Without
+        the default branch's name every pull request on it could read as stacked on one from it,
+        so nothing is worked out.
+        """
+        default_branch = snapshot.repository.default_branch
+        if default_branch is None:
+            return set()
+        async with self._lock.held(repository_id=me.repository_id, keys=[_CHAINS], wait=wait):
+            async with self._sessionmaker() as session:
+                rows = await PullRequestStackStore(session).chain_rows(
+                    repository_id=me.repository_id,
+                    tracked_item_id=me.tracked_item_id,
+                    default_branch=default_branch,
+                )
+            stored = {row.number: row for row in rows}
+            found = chain_plan(
+                delivered=Delivered(snapshot.number, arrival.action, arrived=arrival.arrived),
+                rows=stored,
+                default_branch=default_branch,
+            )
+            if found.empty:
+                return set()
+            return await self._carry_out(arrival, found, stored)
 
     def _deadline(self, arrival: Arrival) -> float | None:
         """When every wait in Postgres has to be over for this delivery, on the loop's clock."""
@@ -486,9 +539,10 @@ class StackLine:
 
         Said first and written after, so a post that fails leaves the row as it was and the retry
         plans again. Each line is keyed on the place revision it was planned from (raised only when
-        that layer's own place is written, never by a redraw owed) and on what it says, so the
-        retry finds the ones already said taken and says only the rest. The delivery is noted as
-        worked through with the writes, so an older one retried later is not believed over it.
+        that layer's own place in a GitHub stack is written, never by a redraw owed or a chain) and
+        on what it says, so the retry finds the ones already said taken and says only the rest. The
+        delivery is noted as worked through with the writes, so an older one retried later is not
+        believed over it.
         """
         by_id = {row.tracked_item_id: row for row in stored.values()}
         for line in found.lines:

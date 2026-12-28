@@ -61,8 +61,9 @@ class PullRequestStackStore:
     """Reads and writes a pull request's place in a stack. Never commits.
 
     Every read answers frozen `StackLayer`s, so nothing a caller holds is tied to this session.
-    Only the stack reconcile writes a place, under the stack's own lock, which is what keeps two
-    reconciles of one stack from each writing down what their own answer showed. `mark_shown` is
+    Only the stack reconcile writes a place, under the stack's own lock or the one lock a
+    repository's chains share, which is what keeps two reconciles of one stack from each writing
+    down what their own answer showed. `mark_shown` is
     the one write made after that lock is let go of, and is safe there only because it never
     lowers what it holds.
     """

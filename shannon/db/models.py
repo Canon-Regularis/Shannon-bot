@@ -261,13 +261,14 @@ class TrackedItem(TimestampMixin, Base):
     # Written only by the stack service under the stack's lock, never by a sync: from GitHub's list
     # of the whole stack where it could be read, and otherwise from the pull request's own payload,
     # for a join or a move to another stack only. A layer that merges or closes keeps its place as
-    # history.
+    # history. For a chain, whose number is its bottom pull request, it is worked out
+    # from the rows: a merged or closed layer keeps its place while an open one stands on it, and
+    # once nothing in the chain is open.
     stack_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # One-based, and 1 is the bottom.
     stack_position: Mapped[int | None] = mapped_column(Integer, nullable=True)
     stack_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    # True for a stack GitHub keeps. False is kept for a chain found by branch names, which the
-    # second part of issue #289 adds; nothing writes it yet.
+    # True for a stack GitHub keeps, False for a chain found by branch names.
     stack_native: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     # Raised by one on every write to the four above, and on every redraw a write owes another
     # layer's block; the block records the revision it last showed. A layer whose block shows an
