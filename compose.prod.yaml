@@ -91,6 +91,8 @@ services:
       ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in .env}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Other sites on the host, which the Caddyfile imports. Docker creates it if it is missing.
+      - /opt/sites:/etc/caddy/sites:ro
       # Certificates live here. Without the volume every restart asks Let's Encrypt for a new
       # one and the rate limit is five per week per hostname.
       - caddy-data:/data

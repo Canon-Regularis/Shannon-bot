@@ -90,3 +90,8 @@
 		}
 	}
 }
+
+# Other sites on this host, one file each in /opt/sites. Caddy has ports 80 and 443, so they can
+# only be served through it. No files is fine, but one that does not parse stops Caddy from
+# starting, and Shannon with it: run `caddy validate` after every change.
+import /etc/caddy/sites/*.caddy
