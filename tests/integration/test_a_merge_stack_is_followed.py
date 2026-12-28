@@ -29,6 +29,7 @@ from shannon.discord_bot.errors import (
 )
 from shannon.discord_bot.formatting import (
     format_base_change,
+    format_merged_here,
     format_stack_change,
     format_stack_note,
 )
@@ -984,6 +985,7 @@ def _stack_line(
         render=format_stack_change,
         render_note=format_stack_note,
         render_base=format_base_change,
+        render_merge=format_merged_here,
         redraw_within=within,
         delivery_within=timedelta(seconds=60),
     )

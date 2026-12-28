@@ -39,6 +39,7 @@ from shannon.domain.stacks import (
     own_plan,
     plan,
 )
+from shannon.domain.state_changes import merged_into
 from shannon.domain.tracking import TrackedEvent
 from shannon.github import mapping
 from shannon.github.client import ReadsStacks
@@ -201,6 +202,10 @@ class BaseRenderer(Protocol):
     def __call__(self, *, now: str, was: str) -> Panel: ...
 
 
+class MergeRenderer(Protocol):
+    def __call__(self, number: int, thread_id: int | None) -> Panel: ...
+
+
 class StackLine:
     """Reads a stacked pull request's stack, says what changed, and writes it down."""
 
@@ -215,6 +220,7 @@ class StackLine:
         render: StackRenderer,
         render_note: NoteRenderer,
         render_base: BaseRenderer,
+        render_merge: MergeRenderer,
         redraw_within: timedelta,
         delivery_within: timedelta,
     ) -> None:
@@ -226,6 +232,7 @@ class StackLine:
         self._render = render
         self._render_note = render_note
         self._render_base = render_base
+        self._render_merge = render_merge
         self._redraw_within = redraw_within
         self._delivery_within = delivery_within
 
@@ -239,9 +246,10 @@ class StackLine:
         if me is None:
             return
 
-        # Before any lock and any read from GitHub: it needs neither, so a busy stack or an outage
-        # never decides whether it is said.
+        # Before any lock and any read from GitHub: neither needs one, so a busy stack or an
+        # outage never decides whether they are said.
         await self._say_new_base(arrival, snapshot, me)
+        await self._tell_parent(arrival, snapshot, me)
 
         # Never waiting into the delivery's deadline: the sync and the lines before this one may
         # have used most of it, and the worker cancelling a wait in Postgres is what bounding it
@@ -273,6 +281,32 @@ class StackLine:
             me,
             key=f"base:{arrival.arrived}",
             panel=lambda: self._render_base(now=now, was=was),
+        )
+
+    async def _tell_parent(
+        self, arrival: Arrival, snapshot: PullRequestSnapshot, me: StackLayer
+    ) -> None:
+        """Tell the open pull request whose branch this one was merged into.
+
+        The merge is in its branch from now on, and GitHub says that in neither thread. Keyed on
+        the merged pull request, since one merges once.
+        """
+        if arrival.action != "closed":
+            return
+        into = merged_into(snapshot, native=me.place is not None and me.place.native)
+        if not into:
+            return
+        async with self._sessionmaker() as session:
+            parent = await PullRequestStackStore(session).open_owner(
+                repository_id=me.repository_id, branch=into, besides=me.tracked_item_id
+            )
+        if parent is None:
+            return
+        await self._tell(
+            arrival,
+            parent,
+            key=f"merged-in:{me.number}",
+            panel=lambda: self._render_merge(me.number, me.thread_id),
         )
 
     async def _follow_stacks(

@@ -50,6 +50,7 @@ from shannon.discord_bot.formatting import (
     format_everyone_approved,
     format_force_push,
     format_label_change,
+    format_merged_here,
     format_ready_for_review,
     format_review,
     format_review_comment,
@@ -848,6 +849,7 @@ def _stack_line(
         render=format_stack_change,
         render_note=format_stack_note,
         render_base=format_base_change,
+        render_merge=format_merged_here,
         redraw_within=delivery_within * REDRAW_SHARE,
         delivery_within=delivery_within,
     )

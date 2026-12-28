@@ -97,6 +97,26 @@ class PullRequestStackStore:
         )
         return [_layer(row[0], row[1]) for row in rows]
 
+    async def open_owner(
+        self, *, repository_id: int, branch: str, besides: int
+    ) -> StackLayer | None:
+        """The open pull request from this branch, where one alone is. `besides` is the pull
+        request asking, by its row. Two may share a branch, onto two bases, and then the branch is
+        not one's rather than the other's."""
+        rows = (
+            await self._session.execute(
+                _layers()
+                .where(
+                    TrackedItem.repository_id == repository_id,
+                    TrackedItem.pr_head_ref == branch,
+                    TrackedItem.github_state == "open",
+                    TrackedItem.id != besides,
+                )
+                .limit(2)
+            )
+        ).all()
+        return _layer(rows[0][0], rows[0][1]) if len(rows) == 1 else None
+
     async def remember(
         self, tracked_item_id: int, place: Place, expected: int, *, seen: int | None = None
     ) -> bool:

@@ -107,3 +107,45 @@ def test_the_small_line_is_a_subheading_under_the_heading_and_never_beside_it(sh
 
     assert kinds[0] is BlockKind.HEADING
     assert BlockKind.HEADING not in kinds[1:]
+
+
+def test_a_merge_into_another_branch_names_it_and_whose_it_is() -> None:
+    """Issue #289. Work merged into another pull request's branch has not landed."""
+    said = format_state_change(
+        StateChange.MERGED, shut=True, into="feat-a", parent=12, parent_thread_id=7012
+    )
+
+    assert said.text == (
+        "### 🟣 Merged into `feat-a`\n"
+        "That is #12's branch: <#7012>.\n"
+        "-# This thread is locked and archived."
+    )
+
+
+def test_a_parent_with_no_thread_is_named_without_a_link() -> None:
+    said = format_state_change(StateChange.MERGED, shut=False, into="feat-a", parent=12)
+
+    assert said.text == "### 🟣 Merged into `feat-a`\nThat is #12's branch."
+
+
+def test_a_merge_into_a_branch_whose_thread_could_not_be_shut_still_says_so() -> None:
+    said = format_state_change(StateChange.MERGED, shut=False, refused=True, into="feat-a")
+
+    assert said.text == (
+        "### 🟣 Merged into `feat-a`\n"
+        "-# This thread could not be closed: the bot needs Manage Threads."
+    )
+
+
+def test_a_branch_named_like_a_mention_rings_nobody() -> None:
+    said = format_state_change(StateChange.MERGED, shut=False, into="fix`<@1>").text
+
+    assert "<@1>" not in said
+
+
+@pytest.mark.parametrize("change", [StateChange.CLOSED, StateChange.REOPENED])
+def test_only_a_merge_names_a_branch(change: StateChange) -> None:
+    assert (
+        format_state_change(change, shut=False, into="feat-a", parent=12).text
+        == format_state_change(change, shut=False).text
+    )

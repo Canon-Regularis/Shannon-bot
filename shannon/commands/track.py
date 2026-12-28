@@ -60,7 +60,8 @@ _COVERS: dict[ObjectType, dict[TrackedEvent, str]] = {
         TrackedEvent.PEOPLE: "review requests and assignments",
         TrackedEvent.STATE: "closing, merging and reopening",
         TrackedEvent.STACK: (
-            "joining, leaving and moving in a merge stack, a new bottom, a block and the landing"
+            "joining, leaving and moving in a merge stack, a new bottom, a block, the landing, "
+            "a new base branch and a merge into this branch"
         ),
     },
     ObjectType.ISSUE: {

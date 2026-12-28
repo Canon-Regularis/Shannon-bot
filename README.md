@@ -298,7 +298,7 @@ The block always keeps up whatever you pick.
 | `draft` | on | leaving draft and going back into it | - | - |
 | `people` | on | review requests and assignments | assignments | - |
 | `state` | on | closing, merging and reopening | closing and reopening | the card being archived, restored, deleted or converted |
-| `stack` | on | joining, leaving and moving in a merge stack, a new bottom, a block and the landing | - | - |
+| `stack` | on | joining, leaving and moving in a merge stack, a new bottom, a block, the landing, a new base branch and a merge into this branch | - | - |
 
 - Labels and commits start off, because an item can be tagged a dozen times in a minute and a
   branch pushed to all afternoon.

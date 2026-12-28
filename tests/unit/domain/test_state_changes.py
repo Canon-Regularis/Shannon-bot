@@ -20,7 +20,8 @@ from shannon.domain.models import (
     PullRequestSnapshot,
     RepositorySnapshot,
 )
-from shannon.domain.state_changes import STATE_ACTIONS, state_change_of
+from shannon.domain.stacks import StackRef
+from shannon.domain.state_changes import STATE_ACTIONS, merged_into, state_change_of
 
 pytestmark = pytest.mark.unit
 
@@ -95,3 +96,47 @@ def test_an_action_that_moves_no_state_says_nothing(action: str) -> None:
     already_closed = replace(ISSUE, state="closed")
 
     assert state_change_of(action, already_closed) is None
+
+
+class TestWhereAMergeWent:
+    """Issue #289. Named only where it is not the default branch, since that is what "Merged"
+    already says."""
+
+    KNOWN = replace(REPO, default_branch="main")
+
+    def _merged(self, base: str, **fields: object) -> PullRequestSnapshot:
+        merged = replace(
+            PULL_REQUEST, repository=self.KNOWN, state="closed", merged=True, base_ref=base
+        )
+        return replace(merged, **fields)  # type: ignore[arg-type]
+
+    def test_another_branch_is_named(self) -> None:
+        assert merged_into(self._merged("feat-a"), native=False) == "feat-a"
+
+    def test_the_default_branch_is_not(self) -> None:
+        assert merged_into(self._merged("main"), native=False) == ""
+
+    def test_nothing_is_where_the_default_branch_is_not_known(self) -> None:
+        assert merged_into(self._merged("feat-a", repository=REPO), native=False) == ""
+
+    def test_a_stack_s_layer_went_into_the_stack_s_base(self) -> None:
+        """Whatever its own base still says, and whether its row is placed yet or not."""
+        layer = self._merged("feat-a", stack=StackRef(42, 2, 2, base_ref="release"))
+
+        assert merged_into(layer, native=True) == "release"
+        assert merged_into(layer, native=False) == "release"
+
+    @pytest.mark.parametrize("base", ["main", ""])
+    def test_a_stack_on_the_default_branch_or_on_none_known_names_nothing(self, base: str) -> None:
+        layer = self._merged("feat-a", stack=StackRef(42, 2, 2, base_ref=base))
+
+        assert merged_into(layer, native=True) == ""
+
+    def test_a_stack_s_layer_whose_payload_names_no_stack_names_nothing(self) -> None:
+        assert merged_into(self._merged("feat-a"), native=True) == ""
+
+    def test_one_that_did_not_merge_went_nowhere(self) -> None:
+        assert merged_into(self._merged("feat-a", merged=False), native=False) == ""
+
+    def test_an_issue_never_does(self) -> None:
+        assert merged_into(replace(ISSUE, state="closed"), native=False) == ""

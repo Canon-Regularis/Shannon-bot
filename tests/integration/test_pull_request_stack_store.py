@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shannon.db.models import Repository, TrackedItem
@@ -280,3 +280,46 @@ class TestWriting:
         assert await keyed_on() == 1
         await store.forget(item, 3)
         assert await keyed_on() == 2
+
+
+class TestWhoseABranchIs:
+    async def _on(self, session: AsyncSession, item: int, **fields: object) -> None:
+        await session.execute(update(TrackedItem).where(TrackedItem.id == item).values(**fields))
+        await session.commit()
+
+    async def test_the_open_pull_request_from_it_where_one_alone_is(
+        self, db_session: AsyncSession, registered: Repository
+    ) -> None:
+        one = await a_pull_request(db_session, registered, 1)
+        two = await a_pull_request(db_session, registered, 2)
+        repository_id = registered.id
+        store = PullRequestStackStore(db_session)
+
+        async def owner(besides: int = 0) -> int | None:
+            found = await store.open_owner(
+                repository_id=repository_id, branch="shared", besides=besides
+            )
+            return None if found is None else found.number
+
+        assert await owner() is None
+        await self._on(db_session, one, pr_head_ref="shared")
+        assert await owner() == 1
+        assert await owner(besides=one) is None
+        await self._on(db_session, two, pr_head_ref="shared")
+        assert await owner() is None
+        await self._on(db_session, two, github_state="merged")
+        assert await owner() == 1
+
+    async def test_never_another_repository_s(
+        self, db_session: AsyncSession, registered: Repository
+    ) -> None:
+        """The two may be in two servers, and the merge would be told in the wrong one."""
+        repository_id = registered.id
+        away = await a_pull_request(db_session, await another_repository(db_session), 1)
+        await self._on(db_session, away, pr_head_ref="shared")
+
+        found = await PullRequestStackStore(db_session).open_owner(
+            repository_id=repository_id, branch="shared", besides=0
+        )
+
+        assert found is None

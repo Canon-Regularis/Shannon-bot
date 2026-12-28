@@ -11,6 +11,7 @@ import pytest
 
 from shannon.discord_bot.formatting import (
     format_base_change,
+    format_merged_here,
     format_stack_change,
     format_stack_note,
     format_stack_row,
@@ -125,3 +126,9 @@ class TestTheBranchesAround:
 
         assert "<@1>" not in said
         assert "<@2>" not in said
+
+    def test_a_merge_into_this_one_s_branch(self) -> None:
+        assert format_merged_here(13, 7013).text == (
+            "### 🟣 #13 was merged into this branch\n<#7013>"
+        )
+        assert format_merged_here(13, None).text == "### 🟣 #13 was merged into this branch"
