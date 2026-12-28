@@ -505,7 +505,9 @@ class StackLine:
                 arrival, layer, key=note.key, panel=lambda note=note: self._render_note(note)
             )
 
-        at = arrival.snapshot.updated_at
+        snapshot = arrival.snapshot
+        at = snapshot.updated_at
+        names_stack = isinstance(snapshot, PullRequestSnapshot) and snapshot.stack is not None
         if not found.writes and at is None:
             return set()
         writes = {write.tracked_item_id: write for write in found.writes}
@@ -518,7 +520,12 @@ class StackLine:
             # noted at its own turn rather than after the rest. Issue #307.
             for tracked_item_id in sorted(rows):
                 if tracked_item_id == arrival.tracked_item_id and at is not None:
-                    await store.heard(tracked_item_id, updated_at=at, delivery_id=arrival.arrived)
+                    await store.heard(
+                        tracked_item_id,
+                        updated_at=at,
+                        delivery_id=arrival.arrived,
+                        names_stack=names_stack,
+                    )
                 write = writes.get(tracked_item_id)
                 if write is None:
                     continue

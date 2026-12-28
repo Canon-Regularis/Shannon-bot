@@ -157,11 +157,16 @@ class PullRequestStackStore:
         """Nothing about this layer's own place changed, but its block owes a redraw."""
         return await self._write(tracked_item_id, expected, stack_thread_seen=seen)
 
-    async def heard(self, tracked_item_id: int, *, updated_at: datetime, delivery_id: int) -> None:
+    async def heard(
+        self, tracked_item_id: int, *, updated_at: datetime, delivery_id: int, names_stack: bool
+    ) -> None:
         """A delivery of this pull request that reads its stack was worked through. Written only
         over an older one, ordered as `is_superseded` orders them: GitHub's update time, then the
         queue's number. Never lowered, so a delivery retried late leaves a newer one's in place.
-        It raises no revision: nothing in a block shows it."""
+        It raises no revision: nothing in a block shows it.
+
+        `names_stack` is whether its payload named a GitHub stack. The sync writes that too, but
+        not for a delivery a newer label or read overtook, which is still the newest that says."""
         at = TrackedItem.stack_payload_updated_at
         number = TrackedItem.stack_payload_delivery_id
         await self._session.execute(
@@ -174,7 +179,11 @@ class PullRequestStackStore:
                     and_(at == updated_at, or_(number.is_(None), number < delivery_id)),
                 ),
             )
-            .values(stack_payload_updated_at=updated_at, stack_payload_delivery_id=delivery_id)
+            .values(
+                stack_payload_updated_at=updated_at,
+                stack_payload_delivery_id=delivery_id,
+                pr_names_stack=names_stack,
+            )
             .execution_options(synchronize_session=False)
         )
 

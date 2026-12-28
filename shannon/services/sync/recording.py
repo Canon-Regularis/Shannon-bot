@@ -400,6 +400,10 @@ class ItemRecorder:
                 item.pr_base_ref = snapshot.base_ref
             if snapshot.head_ref:
                 item.pr_head_ref = snapshot.head_ref
+            # And only that it names a stack, for the same reason: a read may leave it off. `_heard`
+            # takes it back, on a delivery that would have named one.
+            if snapshot.stack is not None:
+                item.pr_names_stack = True
         if snapshot.updated_at is not None:
             # Only a current delivery reaches here. One older than the locked row has already been
             # turned away, or sent down the rebuild branch in `_write`, so on this path the mark
@@ -510,6 +514,8 @@ def _heard(item: TrackedItem, snapshot: TrackedSnapshot, arrived: int) -> None:
     The stack reconcile notes the ones it works through as well. Noting it here too covers a
     delivery whose reconcile has not run yet, waits for a lock or is rolled back: an older payload
     of it retried after this one is then not believed about joining or leaving. Issue #289.
+
+    Such a delivery names the stack its pull request is in, so one naming none is in none.
     """
     if (
         not isinstance(snapshot, PullRequestSnapshot)
@@ -525,6 +531,7 @@ def _heard(item: TrackedItem, snapshot: TrackedSnapshot, arrived: int) -> None:
         return
     item.stack_payload_updated_at = snapshot.updated_at
     item.stack_payload_delivery_id = arrived
+    item.pr_names_stack = snapshot.stack is not None
 
 
 @dataclass(frozen=True, slots=True)

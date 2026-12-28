@@ -1370,7 +1370,7 @@ Enums are stored as `VARCHAR`, not as native PostgreSQL types, so adding a statu
 `shannon/db/base.py`) leaves SQLAlchemy's `create_constraint` at its default of off, so no `CHECK`
 is emitted. The column accepts any string that fits, and only the application enforces the values.
 
-Alembic revisions `0001` to `0041`. Two tests keep this section true:
+Alembic revisions `0001` to `0042`. Two tests keep this section true:
 
 - one applies the revisions to an empty database and compares the result with the models, so the
   two cannot drift apart;

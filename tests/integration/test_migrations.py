@@ -236,7 +236,7 @@ def test_a_conversation_learns_its_channel_only_from_an_item_still_in_its_thread
 
 
 def test_a_pull_request_from_before_0041_is_in_no_stack(migration_url: str) -> None:
-    """0041 fills nothing. Issue #289.
+    """0041 fills nothing, and nor does 0042. Issue #289.
 
     GitHub is the only source for a stack, so a row from before learns its place from a later
     delivery. Both counters start level, so no block is owed a redraw it does not need, and the
@@ -258,13 +258,41 @@ def test_a_pull_request_from_before_0041_is_in_no_stack(migration_url: str) -> N
 
     placed = (
         "SELECT coalesce(stack_number, stack_position, stack_size) IS NULL AND stack_native IS NULL"
-        " AND pr_base_ref IS NULL AND pr_head_ref IS NULL"
+        " AND pr_base_ref IS NULL AND pr_head_ref IS NULL AND pr_names_stack IS NULL"
         " AND stack_revision = 0 AND stack_shown_revision = 0 AND stack_listed"
         " AND stack_thread_seen IS NULL AND stack_place_revision = 0"
         " AND stack_payload_updated_at IS NULL AND stack_payload_delivery_id IS NULL"
         " FROM tracked_items WHERE id = 1"
     )
     assert asyncio.run(_run(migration_url, placed)) is True
+
+
+def test_going_back_from_0042_clears_the_chains_and_keeps_the_stacks(migration_url: str) -> None:
+    """The build at 0041 would draw a chain's place as a GitHub stack's. Issue #289."""
+    config = alembic_config(migration_url)
+    command.upgrade(config, "0042")
+    for statement in (
+        "INSERT INTO repositories (id, github_repo_id, repo_name, repo_url, discord_guild_id) "
+        "VALUES (1, 10, 'octocat/hello', 'https://github.com/octocat/hello', 1)",
+        "INSERT INTO tracked_items (id, repository_id, github_object_id, github_object_type, "
+        "github_object_number, github_url, title, github_state, status, priority, stack_number, "
+        "stack_position, stack_size, stack_native, stack_thread_seen, stack_revision) VALUES "
+        "(1, 1, 801, 'PR', 1, 'https://github.com/octocat/hello/pull/1', 'One', 'open', "
+        "'BACKLOG', 'UNSET', 1, 1, 2, false, 501, 3), "
+        "(2, 1, 802, 'PR', 2, 'https://github.com/octocat/hello/pull/2', 'Two', 'open', "
+        "'BACKLOG', 'UNSET', 42, 1, 2, true, 502, 3)",
+    ):
+        asyncio.run(_run(migration_url, statement))
+
+    command.downgrade(config, "0041")
+
+    read = (
+        "SELECT concat_ws(' ', coalesce(stack_number, 0), coalesce(stack_position, 0), "
+        "coalesce(stack_size, 0), coalesce(stack_native::text, 'none'), "
+        "coalesce(stack_thread_seen, 0), stack_revision) FROM tracked_items WHERE id = "
+    )
+    assert asyncio.run(_run(migration_url, read + "1")) == "0 0 0 none 0 4"
+    assert asyncio.run(_run(migration_url, read + "2")) == "42 1 2 true 502 3"
 
 
 @pytest.mark.parametrize(

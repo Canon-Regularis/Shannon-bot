@@ -139,13 +139,13 @@ class TestWriting:
             assert layer is not None
             return layer.payload_updated_at, layer.payload_delivery_id
 
-        await store.heard(item, updated_at=late, delivery_id=5)
+        await store.heard(item, updated_at=late, delivery_id=5, names_stack=False)
         assert await noted() == (late, 5)
-        await store.heard(item, updated_at=early, delivery_id=9)
+        await store.heard(item, updated_at=early, delivery_id=9, names_stack=False)
         assert await noted() == (late, 5)
-        await store.heard(item, updated_at=late, delivery_id=4)
+        await store.heard(item, updated_at=late, delivery_id=4, names_stack=False)
         assert await noted() == (late, 5)
-        await store.heard(item, updated_at=late, delivery_id=6)
+        await store.heard(item, updated_at=late, delivery_id=6, names_stack=False)
         assert await noted() == (late, 6)
         # Nothing in a block shows it, so no redraw is owed for it.
         assert await the_counters(db_session, item) == (0, 0)

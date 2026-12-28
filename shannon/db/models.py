@@ -253,6 +253,11 @@ class TrackedItem(TimestampMixin, Base):
     # part of the issue finds chains by both.
     pr_base_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
     pr_head_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Whether its payload named a GitHub stack. Written as soon as one does, by any sync, and taken
+    # back only by a lifecycle delivery that names none, since a read may leave the stack off. A row
+    # naming one is in no chain, even before it is placed in the stack: the layers of a stack
+    # target each other's branches too.
+    pr_names_stack: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     # Where this pull request sits in a merge stack, or all null for one that is in none.
     # Written only by the stack service under the stack's lock, never by a sync: from GitHub's list
     # of the whole stack where it could be read, and otherwise from the pull request's own payload,
