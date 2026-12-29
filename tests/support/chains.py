@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import replace
 
-from shannon.domain.chains import chain_plan
+from shannon.domain.chains import chain_plan, in_doubt
 from shannon.domain.stacks import (
     Delivered,
     Note,
@@ -54,6 +54,10 @@ class Repo:
         self.rows = {row.number: row for row in rows}
         # Every note told, by the number of the pull request told, each key once, as a claim is.
         self.told: list[tuple[int, Note, int, int]] = []
+        # What GitHub says has merged, each with the base it went into, whatever its row says.
+        self.merged: dict[int, str] = {}
+        # Every pull request GitHub was asked about, in order. Issue #347.
+        self.asked: list[int] = []
         self._claimed: set[tuple[int, str]] = set()
         self._arrived = 0
 
@@ -80,9 +84,17 @@ class Repo:
         return found
 
     def plan(self, number: int, action: str = "synchronize") -> StackPlan:
+        """Planned the way the service does it, asking about whatever is in doubt first."""
+        rows, asked = dict(self.rows), set[int]()
+        while doubted := set(in_doubt(rows)) - asked:
+            for one in sorted(doubted):
+                self.asked.append(one)
+                if one in self.merged:
+                    rows[one] = replace(rows[one], state="merged", base_ref=self.merged[one])
+            asked |= doubted
         return chain_plan(
             delivered=Delivered(number, action, arrived=self._arrived),
-            rows=self.rows,
+            rows=rows,
             default_branch="main",
         )
 
