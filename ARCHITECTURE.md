@@ -638,7 +638,7 @@ yet, so open one and agree the approach there before you write code.
   preview, and a new App permission pauses deliveries until an admin accepts it
   ([requirements.md](requirements.md#what-anonymity-can-and-cannot-mean-here)).
 
-All fourteen known limitations are in the README's [Known limitations](README.md#known-limitations).
+All fifteen known limitations are in the README's [Known limitations](README.md#known-limitations).
 
 ### Planned by the maintainer
 

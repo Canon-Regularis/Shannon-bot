@@ -10,7 +10,8 @@ than three times.
 A review asking for changes asks only the first half, who made the code (issue #263). Its names
 reach Discord through the note mirror, which already names the reviewer without ringing them, but
 which commits count as somebody's work is decided here, by the same rule as a CI result, so the
-two cannot drift apart on it.
+two cannot drift apart on it. Both leave out first what landed with a merged layer below, through
+`landed.without` (issue #349).
 """
 
 from __future__ import annotations

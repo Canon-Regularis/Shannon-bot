@@ -958,8 +958,14 @@ def _file_made_by(file: FileAuthors, person: Callable[[Actor], str]) -> str:
     it gets, rather than as nobody: every commit on it was a merge or had no account, which is not
     the same as there being no author. One whose names all went to the count says the count, so
     it never reads as unknown when GitHub said exactly who it was.
+
+    One that came with a layer below says which, and who it is for now rather than who made it:
+    they landed it, and have nothing left to change here (issue #349).
     """
     named = _fenced(clipped_path(file.path))
+    if file.came_with is not None:
+        now = "".join(f". For {person(author)}" for author in file.authors)
+        return f"{named} came with #{file.came_with}, which has merged{now}"
     count = len(file.authors) + file.more
     if not count:
         return f"{named} made by {UNKNOWN}"

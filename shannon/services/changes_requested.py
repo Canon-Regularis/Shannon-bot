@@ -23,6 +23,12 @@ has. Whoever is reviewing is left out of that line, which is issue #230's rule: 
 they asked. In the file lines they stay named on a file they made, because the line says who made
 it, and the mirror never rings a reviewer for their own review anyway.
 
+Whose work it is leaves out what landed with a layer below (issue #349). Where a merged pull
+request's own commits are still on this one's list, their authors have nothing left to change here,
+so a file only they touched says which pull request it came with and asks this one's author. Those
+lists are read too, right after this pull request's commits. One GitHub refuses leaves its commits
+counted, and the file lines still go out.
+
 GitHub not answering is weighed the way a reply on a diff weighs it (issue #231). A refusal will
 say the same on every retry, so the review goes out at once in the one-line shape. An outage, a
 rate limit or a read that ran out of time usually passes, so a young review is held back for it:
@@ -35,7 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
@@ -58,6 +64,7 @@ from shannon.github.errors import (
     GitHubUnavailableError,
 )
 from shannon.services.audience import PEOPLE_RUNG, author_and_committers
+from shannon.services.landed import KnowsWhatLanded, without
 from shannon.services.review_threads import still_worth_waiting_for
 
 logger = logging.getLogger(__name__)
@@ -124,6 +131,27 @@ def authors_of(touched: frozenset[str], commits: Sequence[CommitRef]) -> tuple[A
     return author_and_committers(None, [commit for commit in commits if commit.sha in touched])
 
 
+def whose(
+    path: str,
+    touched: frozenset[str],
+    commits: Sequence[CommitRef],
+    landed: Mapping[str, int],
+    author: Actor | None,
+) -> FileAuthors:
+    """One file and who it is for: whoever made it on this pull request, or whoever opened this
+    pull request where the file only came with a layer below that has merged. Issue #349.
+
+    Any commit of this pull request's own on the file is enough for the first, one with no account
+    behind it too. A merge is not: "Update branch" touches files nobody here worked on. Where more
+    than one layer's commits are on it, the newest one's layer is named, which GitHub lists last.
+    """
+    own = without(commits, landed)
+    came = [landed[c.sha] for c in commits if c.sha in touched and c.sha in landed]
+    if came and not any(c.sha in touched and not c.merge for c in own):
+        return FileAuthors(path, (author,) if author else (), came_with=came[-1])
+    return FileAuthors(path, authors_of(touched, own))
+
+
 def named(made: Sequence[FileAuthors]) -> ChangesAsked:
     """Each file with as many of its authors as the message has room for, the rest counted.
 
@@ -155,7 +183,7 @@ def _fitting(
     """
     least = 1 if file.authors else 0
     for count in range(min(share, len(file.authors)), least - 1, -1):
-        line = FileAuthors(file.path, file.authors[:count], len(file.authors) - count)
+        line = replace(file, authors=file.authors[:count], more=len(file.authors) - count)
         candidate = ChangesAsked(files=(*kept, line), more_files=after)
         if file_lines_width(candidate) <= FILE_LINES_BUDGET:
             return line
@@ -169,10 +197,12 @@ class ChangesRequested:
         self,
         github: ReadsWhoMadeIt,
         *,
+        landed: KnowsWhatLanded,
         read_within: timedelta,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._github = github
+        self._landed = landed
         # How long the reads may take together, which has to leave the rest of the delivery room
         # inside the deadline the worker gives it: the claim and the post still come after this.
         self._read_within = read_within
@@ -196,13 +226,18 @@ class ChangesRequested:
         """
         if not isinstance(note, ReviewSnapshot) or note.verdict != "changes_requested":
             return note
+        # A query, so before the time limit rather than inside it.
+        below = await self._landed.below(note.repository, note.item_number)
         # Outside the time limit, so a review too old to wait for can still name whoever the
         # commits that did come back say made the pull request.
         commits: Sequence[CommitRef] = ()
+        landed: Mapping[str, int] = {}
         try:
             async with asyncio.timeout(self._read_within.total_seconds()):
                 commits = await self._commits(note)
-                asked = await self._asked(note, commits)
+                if commits:
+                    landed = await self._landed.commits_of(note.repository, below)
+                asked = await self._asked(note, commits, landed)
         except (GitHubUnavailableError, GitHubRateLimitError, TimeoutError):
             if still_worth_waiting_for(note.created_at, self._now()):
                 raise
@@ -214,7 +249,7 @@ class ChangesRequested:
                 note.item_number,
                 exc_info=True,
             )
-            asked = ChangesAsked(everyone=_everyone(note, commits))
+            asked = ChangesAsked(everyone=_everyone(note, without(commits, landed)))
         if not asked.files and not asked.everyone:
             return note
         return replace(note, changes_asked=asked)
@@ -242,9 +277,15 @@ class ChangesRequested:
             return ()
         return commits or ()
 
-    async def _asked(self, note: ReviewSnapshot, commits: Sequence[CommitRef]) -> ChangesAsked:
-        """Each file the review commented on with who made it, or everybody in one line."""
-        everyone = ChangesAsked(everyone=_everyone(note, commits))
+    async def _asked(
+        self, note: ReviewSnapshot, commits: Sequence[CommitRef], landed: Mapping[str, int]
+    ) -> ChangesAsked:
+        """Each file the review commented on with who made it, or everybody in one line.
+
+        `commits` is everything GitHub lists, since the review may be on any of it. Whose work it
+        is leaves out what `landed` with a layer below (#349).
+        """
+        everyone = ChangesAsked(everyone=_everyone(note, without(commits, landed)))
         if note.commit_id not in {commit.sha for commit in commits}:
             # A review GitHub gave no commit for lands here too: no commit has an empty SHA. Said
             # out loud only at the cap, so it is not mistaken for a force-push, which is routine.
@@ -299,7 +340,7 @@ class ChangesRequested:
                     note.review_id,
                 )
                 return everyone
-            made.append(FileAuthors(path, authors_of(touched, commits)))
+            made.append(whose(path, touched, commits, landed, note.pull_request_author))
         return named(made)
 
     async def _touched(self, note: ReviewSnapshot, path: str) -> frozenset[str] | None:

@@ -91,6 +91,7 @@ from shannon.services.installations import (
     InstallationDirectory,
     build_installation_handler,
 )
+from shannon.services.landed import LandedBelow
 from shannon.services.linking import TeamLinkingService, UserLinkingService
 from shannon.services.mentions import MentionPreferences
 from shannon.services.notes import ItemNoteMirror, build_note_handler
@@ -510,6 +511,9 @@ def _event_router(
     # thread: Discord takes no message into an archived one, so a comment on a closed issue and
     # the closing header itself both leave the thread open behind them unless it is shut again.
     shut_again = KeepsThreadsShut(sessionmaker, threads)
+    # One for the CI result and the review asking for changes, so what GitHub listed for a merged
+    # layer is read once between them. Issue #349.
+    landed = LandedBelow(sessionmaker, github)
 
     comments = ItemNoteMirror(
         sessionmaker,
@@ -538,7 +542,7 @@ def _event_router(
         # who made the files it is about is a read from GitHub, the same kind of read the inline
         # mirror below makes for who a reply answers. Every other review asks it nothing. Its
         # own instance with its own held histories, and the same share of the delivery's time.
-        answering=ChangesRequested(github, read_within=thread_read_within).answering,
+        answering=ChangesRequested(github, landed=landed, read_within=thread_read_within).answering,
     )
     # Its own mirror rather than a branch inside the comments one, because what differs is what
     # this class takes injected: the renderer, and the read of who a reply answers (issue #231),
@@ -682,6 +686,7 @@ def _event_router(
                 sessionmaker,
                 threads,
                 github,
+                landed=landed,
                 render=format_check_results,
                 shut_again=shut_again,
             ),
@@ -1219,9 +1224,10 @@ def build_container(
         issue_sync,
         # Half of what a delivery is given, so slow reads leave the claim and the post their room,
         # and lowering the deadline cannot leave the reads outlasting it. That is a reply's
-        # thread, and since issue #263 a review asking for changes too: its commits, its inline
-        # comments and each file's history, one after another inside the same half. Since issue
-        # #348 it is also what happened to a pull request, for a dismissed review.
+        # thread, and since issue #263 a review asking for changes too: its commits, those of
+        # each merged layer below it (#349), its inline comments and each file's history, one
+        # after another inside the same half. Since issue #348 it is also what happened to a pull
+        # request, for a dismissed review.
         thread_read_within=timedelta(seconds=settings.worker_delivery_timeout_seconds / 2),
         delivery_within=timedelta(seconds=settings.worker_delivery_timeout_seconds),
         # The stack line's redraws, fitted to a slice of one delivery's budget.
