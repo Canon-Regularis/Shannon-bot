@@ -76,7 +76,7 @@ async def hold_stack(
     writes it down. Two of those running at once for one stack could each say what their own
     answer showed and keep whichever wrote last, so the second waits for the first. A repository's
     chains share one key, taken on every lifecycle delivery of a pull request in it: those are
-    worked out from the rows, with no read from GitHub.
+    worked out from the rows, and the key is let go of while GitHub is asked about one (#347).
 
     Keyed on the repository row and the stack's key there, hashed to fit the second integer: two
     stacks that hash alike only take turns. The wait is bounded here, in the database, for the

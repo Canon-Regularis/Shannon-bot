@@ -41,6 +41,7 @@ class Layers:
         self.sessionmaker = sessionmaker
         self._pulls: dict[int, dict[str, Any]] = {}
         self._sent = 0
+        self._taken = 0
 
     def payload(self, action: str, number: int, **changes: Any) -> dict[str, Any]:
         """The body of a delivery that makes these changes, which GitHub answers with from now on.
@@ -78,13 +79,30 @@ class Layers:
         payload = self.payload(action, number, **changes)
         await deliver(self.client, "pull_request", payload, delivery=f"d{self._sent}")
 
+    async def take(self, payload: dict[str, Any], *, expect_retries: bool = False) -> str:
+        """Deliver a body `payload` made earlier, and answer with the delivery's id. Issue #347."""
+        self._taken += 1
+        delivery = f"taken{self._taken}"
+        await deliver(
+            self.client,
+            "pull_request",
+            payload,
+            delivery=delivery,
+            expect_retries=expect_retries,
+        )
+        return delivery
+
     async def opened(self, number: int, base: str = "main", **changes: Any) -> None:
         await self.send("opened", number, base=base, **changes)
 
     async def moved(self, number: int, base: str) -> None:
         """Given another base, as `edited` says it."""
+        await self.take(self.moving(number, base))
+
+    def moving(self, number: int, base: str) -> dict[str, Any]:
+        """The body of that `edited`, for a test that delivers it later."""
         was = self._pulls[number]["base"]["ref"]
-        await self.send("edited", number, base=base, changes={"base": {"ref": {"from": was}}})
+        return self.payload("edited", number, base=base, changes={"base": {"ref": {"from": was}}})
 
     async def merged(self, number: int, **changes: Any) -> None:
         await self.send("closed", number, **MERGED, **changes)

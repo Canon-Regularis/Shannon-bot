@@ -39,6 +39,7 @@ from shannon.services.sync.one_at_a_time import (
     item_waits_end_by,
 )
 from shannon.services.sync.stacks import (
+    CHAIN_READ_SECONDS,
     DEADLINE_MARGIN_SECONDS,
     REDRAW_FETCH_SECONDS,
     REDRAW_ITEM_WAIT_SECONDS,
@@ -70,9 +71,10 @@ def test_a_stacked_delivery_waits_for_its_item_and_its_stacks_and_still_redraws_
     for each item it redraws. The redraws get `REDRAW_SHARE` of the budget, which container.py
     wires, and each starts only with room for its read from GitHub and its item wait. All of it
     comes in under the deadline, with the sync's own work still to fit. The stack wait and the
-    redraws also stop short of the deadline itself, whatever went before them."""
+    redraws also stop short of the deadline itself, whatever went before them. So does asking
+    GitHub about layers of a chain (issue #347), which comes between the two."""
     redraws = budget() * REDRAW_SHARE
-    assert LOCK_WAIT_SECONDS + STACK_WAIT_SECONDS + redraws < budget()
+    assert LOCK_WAIT_SECONDS + STACK_WAIT_SECONDS + CHAIN_READ_SECONDS + redraws < budget()
     assert redraws > REDRAW_ROOM_SECONDS
     assert budget() > DEADLINE_MARGIN_SECONDS + REDRAW_ROOM_SECONDS
 

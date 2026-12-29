@@ -6,6 +6,10 @@ own deliveries. So `chain_plan` works out every chain of a repository from the r
 each time, and answers what to write and what to say. A stack GitHub keeps is never planned here:
 `stacks.plan` does that, from GitHub's list only. Issue #289.
 
+The rows cannot answer one thing: a layer that left the branch of an open one was moved by hand, or
+by GitHub because that one has merged and its own delivery is still to come. `in_doubt` says which
+pull requests to ask GitHub about before planning. Issue #347.
+
 A chain is named after its bottom pull request, `Chain from #7`, and is never shown as if that
 were a stack number. One that lands from the bottom up keeps its name, since a merged layer stays
 in it for as long as an open one stands on it.
@@ -82,6 +86,32 @@ def chain_plan(
     return StackPlan(tuple(writes), (), tuple(notes))
 
 
+def in_doubt(rows: Mapping[int, StackLayer]) -> list[int]:
+    """The pull requests that may have merged without their rows saying so yet. Issue #347.
+
+    Each reads open, and a layer above it in its chain no longer targets its branch. Either somebody
+    moved that layer, or this one merged, its branch was deleted and GitHub moved the layer on: that
+    `edited` can be worked through before this one's own `closed`. The first leaves the chain and
+    the second does not, and the rows are the same.
+
+    Going down from each layer, the search ends at the one whose branch it targets, or at the first
+    open one. A finished one is passed over: it may have merged into the branch of the one below it
+    before that one did. A chain that was planned has nobody in doubt until a layer of it is moved,
+    or for as long as a merge GitHub told of is not in its own row.
+    """
+    found: set[int] = set()
+    for row in rows.values():
+        if not row.base_ref:
+            continue
+        for mate in _below(row, rows):
+            if mate.head_ref == row.base_ref:
+                break
+            if mate.open:
+                found.add(mate.number)
+                break
+    return sorted(found)
+
+
 def _by_hand(row: StackLayer) -> bool:
     """Whether GitHub keeps no stack for it, as far as its row knows.
 
@@ -104,6 +134,11 @@ def _nearest(row: StackLayer, others: Iterable[StackLayer]) -> list[StackLayer]:
         (other for other in others if chain is not None and _chain(other) == chain),
         key=lambda other: (abs(_height(other) - _height(row)), other.number),
     )
+
+
+def _below(row: StackLayer, rows: Mapping[int, StackLayer]) -> list[StackLayer]:
+    """The layers under this one in its chain, the nearest first."""
+    return _nearest(row, (other for other in rows.values() if _height(other) < _height(row)))
 
 
 def _height(row: StackLayer) -> int:
@@ -183,7 +218,7 @@ def _under(
         return None
     # The default branch is nobody's, even where a pull request from it is open.
     branch = row.base_ref if row.base_ref != default_branch else None
-    below = _nearest(row, (other for other in ours.values() if _height(other) < _height(row)))
+    below = _below(row, ours)
     for mate in below:
         if (mate.open and mate.head_ref == branch) or (
             mate.merged and mate.base_ref == row.base_ref

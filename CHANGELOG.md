@@ -9873,3 +9873,27 @@ feature end to end rather than assuming a predecessor the file never recorded.
   mentions in the reason; each `/track` switch alone; GitHub down, slow, refusing and not listing it
   yet; and the round-up after a request for changes, after an approval, and with somebody else still
   asking for changes.
+
+## A chain lands only when its top layer has
+
+- **A chain of pull requests stacked by hand could say it landed while its top layer was still
+  open** (#347). When a layer merges and its branch is deleted, GitHub moves the layer above it. If
+  that move was worked through before the merge, the layer above dropped out of the chain, and the
+  ones left were told that the chain had landed.
+- **GitHub is now asked in that one case:** a layer has left the branch of one that still reads
+  open. If that one has merged, the layer keeps its place. If not, somebody moved the layer, and it
+  leaves the chain as before.
+- **The order no longer matters.** The chain ends with the same places, and nobody is told that it
+  landed while a layer is open.
+- **If GitHub cannot be reached,** nothing is written or said for the chain, and the delivery is
+  tried again. If GitHub refuses the read, the layer leaves, as before.
+- **One read for a layer that somebody moved,** and none for a chain that lands in its own order. If
+  the delivery of the merge never gets here, each lifecycle delivery in that repository asks again
+  until `/regenerate` is run in the merged pull request's thread.
+- **Not covered.** A layer somebody moved by hand onto the same branch, just before the one below it
+  merged, can look like one GitHub moved. It then stays in the chain.
+- **For whoever deploys it.** Nothing. There is no migration and no new setting, and the App's
+  permissions and events stay as they are. A chain that already lost its top layer is not repaired.
+- **Tests.** Every order of a landing, onto `main` and onto another branch, with two merges late and
+  with the middle layer merged into the bottom one first; a layer moved by hand; GitHub down,
+  limiting, slow and refusing; and the chains' lock free while GitHub is asked.
