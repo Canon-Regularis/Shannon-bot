@@ -252,7 +252,8 @@ a chain, named after the bottom one and never shown as a stack number. The `Stac
 
 GitHub keeps no list of a chain, so it is worked out from the branches this bot has seen, on every
 `opened`, `reopened`, `edited`, `closed`, `synchronize` and `stacked` delivery of any pull request
-in the repository. Nothing is read from GitHub for it.
+in the repository. GitHub is asked only where a layer has left the branch of an open one: whether
+that one has merged.
 
 - When every layer below it has merged, the lowest layer still open is told it is now the bottom.
 - When a layer closes without merging, the open layers above it are told they are blocked, once per
@@ -273,9 +274,14 @@ in the repository. Nothing is read from GitHub for it.
   always open. This bot knows it by an earlier merge, one with a lower number than that pull
   request, so a release that was open before this bot saw any such merge can still read as the
   bottom of a chain.
-- If GitHub changes a layer's base and that is worked through before the merge below it, the layer
-  leaves the chain. It is not told it is the bottom, and the layers left can be told the chain
-  landed while it is still open.
+- GitHub's move can be worked through before the merge that caused it. This bot then asks GitHub
+  whether the layer below has merged. If it has, the layer keeps its place. If not, somebody moved
+  it, and it leaves the chain. If GitHub cannot be reached, nothing is said about the chain and the
+  delivery is tried again.
+- If that merge's own delivery never gets here, each delivery listed above asks again. `/regenerate`
+  in the merged pull request's thread puts it right; `/refresh` does not, since it reads open ones
+  only. A layer somebody moved onto the same branch just before the merge can look like one GitHub
+  moved, and then stays.
 - A pull request whose payload names a GitHub stack is in no chain, even before the stack is read. A
   fork's branch is nobody's parent. Where a delivery does not say the repository's default branch,
   chains are left as they are.

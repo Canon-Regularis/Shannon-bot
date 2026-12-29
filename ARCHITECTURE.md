@@ -301,15 +301,22 @@ with the rows:
   broken thread cannot hold a place in every delivery; that block catches up on its own next sync. A
   thread somebody deleted is opened again by the redraw, as `/regenerate` opens one.
 
-**Chains made by hand** come from the rows only ([chains.py](shannon/domain/chains.py)). GitHub
-knows of none, and everything a chain is made of is a fact each pull request's own delivery wrote on
-its own row: its branches and its state.
+**Chains made by hand** come from the rows ([chains.py](shannon/domain/chains.py)). GitHub knows of
+none, and everything a chain is made of is a fact each pull request's own delivery wrote on its own
+row: its branches and its state.
 
 - Every chain of the repository is worked out again, whole, on each lifecycle delivery, and the rows
   that differ are written. So a link learned by a label or a `/refresh` is picked up by the next one.
-  The places already written down count too, so one order still shows: a layer whose new base is
-  worked through before the merge below it leaves the chain. It is not told it is the bottom, and
-  the layers left can be told the chain landed while it is still open.
+- One thing the rows cannot say (#347). A layer that is no longer on the branch of the open one
+  below it was moved by somebody, and leaves, or by GitHub, because that one merged and its own
+  `closed` is still to come, and stays. So `in_doubt` names the lower one and GitHub is asked about
+  it, once per delivery. Merged there, it is planned as merged, and its row is left to its own
+  delivery. Not merged, gone or refused, the rows stand. With GitHub down, limiting or slower than
+  `CHAIN_READ_SECONDS`, the delivery fails before any chain is written or told, since either guess
+  can say something false. The lock below is let go of for the read, and the rows are read again
+  after it. A landing in its own order leaves nobody in doubt and reads nothing. A merge whose
+  `closed` is lost is asked about again on each delivery, until a `/regenerate` in its thread writes
+  its row.
 - One advisory lock per repository covers it, and it is always taken, with no look beforehand at
   whether there is anything to do. A pass already holding it may have read the rows before this
   delivery's sync committed, and nobody would read this one's row again.
