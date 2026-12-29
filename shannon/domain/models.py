@@ -267,6 +267,9 @@ class FileAuthors:
     # it, which the line says as an unknown author rather than as nobody.
     authors: tuple[Actor, ...] = ()
     more: int = 0
+    # The merged pull request below this one whose commits alone touched the file (#349). They are
+    # still on this one's list, and `authors` is then whoever opened this one, whose it is now.
+    came_with: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

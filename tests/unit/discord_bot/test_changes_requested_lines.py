@@ -126,6 +126,22 @@ class TestOnTheFiles:
 
         assert files_of(asked) == "`docs/x.md` made by Unknown"
 
+    def test_a_file_that_came_with_a_merged_layer_says_which_and_who_it_is_for_now(self) -> None:
+        """Issue #349. With nobody to ask, it still says where the file is from."""
+        asked = ChangesAsked(
+            files=(
+                FileAuthors("a.py", (HUBOT,), came_with=5),
+                FileAuthors("b.py", (OCTOCAT,), came_with=5),
+                FileAuthors("c.py", came_with=6),
+            )
+        )
+
+        assert files_of(asked) == (
+            "`a.py` came with #5, which has merged. For <@707>\n"
+            "`b.py` came with #5, which has merged. For octocat\n"
+            "`c.py` came with #6, which has merged"
+        )
+
     def test_a_file_whose_names_all_went_to_the_count_says_the_count(self) -> None:
         """GitHub said exactly who made it, so it is not unknown."""
         several = ChangesAsked(files=(FileAuthors("a.py", (HUBOT,)), FileAuthors("b.py", more=3)))
