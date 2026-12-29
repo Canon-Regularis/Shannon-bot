@@ -9926,3 +9926,28 @@ feature end to end rather than assuming a predecessor the file never recorded.
 - **Tests.** Squash, rebase and merge commit, green and red; somebody who wrote on both; a parent
   that is open or closed; a GitHub stack; the file lines, with several layers and with accounts that
   are gone; GitHub down and refusing; and no extra read without a merged layer.
+
+## Merging the base in no longer announces the base's own commits
+
+- **A push that merged `main` in announced commits `main` already had** (#350), in a thread with
+  `/track commits on`: those by whoever pushed or pressed "Update branch", and those with no GitHub
+  account. A merge of more than 250 commits also ended with "earlier commits in this push were not
+  announced" when none of them would have been.
+- **Now a push announces only what is new to the pull request.** The bot compares the base branch
+  with the new head, and takes out what the pull request had before the push. The footnote counts
+  the same way.
+- **Work older than GitHub's list is found.** GitHub lists the newest 250 commits of a push. Your
+  own older ones, pushed with a merge of a busy `main`, were only counted before. Now they are
+  announced, within the ten for one push.
+- **Cost:** one call, only when a push holds a merge and something to announce, or has more than 250
+  commits. If GitHub is down for it, the push is tried again.
+- **As before:** work merged in from a branch that is not the base is announced when the pusher
+  wrote it. A force push is one line.
+- **Not covered.** The base's commits are still announced when its branch is gone, when it already
+  has the push, or when the pull request has more than 250 commits. The same goes for `main`'s
+  commits when `main` is merged straight into a pull request that is stacked on another.
+- **For whoever deploys it.** Nothing. There is no migration and no new setting, and the App's
+  permissions and events stay as they are.
+- **Tests.** Merges of the base by the pusher, by somebody else and with no account; work pushed
+  with the merge, older than the list and past ten; another branch; every case where the base cannot
+  tell; GitHub down, then the retry; and which pushes make the call.
