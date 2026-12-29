@@ -159,8 +159,9 @@ def approval_round(head_sha: str, reviews: Sequence[ReviewSnapshot]) -> str:
 
     Issue #346. An approval can be taken back and given again without a push, and the author has
     to be told again, so the commit alone is one key for more than one round. Counted off the
-    reviews already read rather than kept: nothing here hears of a dismissal. With none, the key
-    is the one used before rounds were counted, so a claim already stored still holds.
+    reviews already read rather than kept, so a delivery that never came cannot make it wrong.
+    With none, the key is the one used before rounds were counted, so a claim already stored
+    still holds.
 
     Every such review counts, on whatever commit it was made and with its account gone or not, so
     the number never goes down. No later round on a commit finds an earlier one's key, unless the
@@ -205,9 +206,8 @@ class EveryoneApprovedLine:
 
     Issue #155. Asked of GitHub rather than worked out from what has arrived, because nothing
     here can work it out: no verdict is stored, the rows recording who was asked are deleted as
-    GitHub drops them, and a review is rewritten in place when it is dismissed — an action this
-    bot does not subscribe to, so a tally kept here would go on counting an approval somebody had
-    taken back.
+    GitHub drops them, and a review is rewritten in place when it is dismissed, so a tally that
+    missed one delivery would go on counting an approval somebody had taken back.
 
     Run after the review is mirrored rather than before, so the round-up sits under the approval
     it counts rather than above a message nobody has seen yet.
@@ -240,7 +240,7 @@ class EveryoneApprovedLine:
         self._line = ClaimedLine(sessionmaker, threads, shut_again=shut_again)
 
     async def after_a_review(self, snapshot: ItemNote) -> None:
-        """One of the two moments the condition can become true: somebody approves.
+        """One of the three moments the condition can become true: somebody approves.
 
         Hung off the review route after the note is mirrored, so the round-up sits under the
         approval it counts.
@@ -260,7 +260,7 @@ class EveryoneApprovedLine:
         await self._round_up(snapshot.repository, snapshot.item_number, about="a review")
 
     async def say(self, arrival: Arrival) -> None:
-        """The other moment, and the one a review can never deliver.
+        """The second moment, and one a review can never deliver.
 
         Alice approves while Bob is still asked. Later the author withdraws Bob's request — and
         at that instant everybody remaining has approved, with no further review coming to notice
@@ -271,8 +271,8 @@ class EveryoneApprovedLine:
         — but an issue has no review requests to withdraw, so an action check that passed would
         already have proved the type, and a second `if` would be an arm nothing could reach.
 
-        No claim of its own: this shares the round's key with the review route, so whichever of
-        the two gets there first is the one that speaks and the other finds it taken.
+        No claim of its own: this shares the round's key with the other two ways in, so whichever
+        gets there first is the one that speaks and the others find it taken.
         """
         if arrival.action != "review_request_removed" or not isinstance(
             arrival.snapshot, PullRequestSnapshot
@@ -283,13 +283,26 @@ class EveryoneApprovedLine:
             arrival.snapshot.repository, arrival.snapshot.number, about="a withdrawn review request"
         )
 
+    async def after_a_dismissal(self, repository: RepositorySnapshot, number: int) -> None:
+        """The third moment: a request for changes is dismissed, and nobody else was in the way.
+
+        Issue #348. The approvals beside it were already there, so without this the thread says
+        nothing until somebody approves again, which nobody has a reason to do.
+
+        For a dismissed request for changes only, which is the caller's to know: the delivery
+        does not say what the review was. A dismissed approval finishes nothing, and it moves
+        `approval_round` on, so asking after one would repeat what was already said about the
+        approvals left.
+        """
+        await self._round_up(repository, number, about="a dismissed review")
+
     async def _round_up(self, repository: RepositorySnapshot, number: int, *, about: str) -> None:
         """Whether every review this pull request asked for has come back approving, and the
         saying so if it has.
 
         Everything below is read from GitHub at the moment of asking rather than taken from
-        whatever delivery woke this, which is what lets two routes share it: neither one's payload
-        has to be the truth, only its repository and its number.
+        whatever delivery woke this, which is what lets three routes share it: no payload has to
+        be the truth, only its repository and its number.
         """
         async with self._sessionmaker() as session:
             found = await in_its_thread(
@@ -302,7 +315,7 @@ class EveryoneApprovedLine:
         if found is None:
             return
         if not found.tracking.wants(TrackedEvent.APPROVALS):
-            # Issue #163. Here rather than in either trigger, so both obey it, and before the two
+            # Issue #163. Here rather than in any trigger, so all obey it, and before the two
             # GitHub reads, so a round-up nobody asked for costs no calls.
             logger.info(
                 "the thread of tracked item %s has approvals off, so %s#%s goes unsaid",

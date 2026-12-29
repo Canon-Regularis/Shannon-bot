@@ -47,6 +47,7 @@ from shannon.discord_bot.formatting import (
     format_comment,
     format_commit,
     format_commits_left,
+    format_dismissal,
     format_everyone_approved,
     format_force_push,
     format_label_change,
@@ -75,7 +76,7 @@ from shannon.github.webhooks.comments import parse_comment_event
 from shannon.github.webhooks.issues import parse_issue_event
 from shannon.github.webhooks.pull_request import parse_pull_request_event
 from shannon.github.webhooks.review_comments import parse_review_comment_event
-from shannon.github.webhooks.reviews import parse_review_event
+from shannon.github.webhooks.reviews import parse_dismissal_event, parse_review_event
 from shannon.github.webhooks.router import EventRouter
 from shannon.services.access import GitHubAccess
 from shannon.services.board_credentials import BoardCredentials
@@ -85,6 +86,7 @@ from shannon.services.channels import ChannelMappingService
 from shannon.services.checks import CheckSuiteAnnouncer, build_check_suite_handler
 from shannon.services.delivery.queue import WebhookDeliveryQueue
 from shannon.services.delivery.worker import DeliveryWorker, WorkerSettings
+from shannon.services.dismissals import DismissalLine, build_review_handler
 from shannon.services.installations import (
     InstallationDirectory,
     build_installation_handler,
@@ -566,9 +568,9 @@ def _event_router(
     # It goes to the issue handler as well, and does nothing there: an issue has no `synchronize`
     # action, which is the first thing it checks. The ready line is in the same position for the
     # same reason, and checks the same thing first.
-    # Issue #155. Built once and hung off both routes: an approval arrives on the review one
-    # and a withdrawn request on this one, and they share the claim on a round of approvals, so
-    # whichever moment comes second in one finds it taken.
+    # Issue #155. Built once and hung off both routes: an approval and a dismissal arrive on the
+    # review one and a withdrawn request on this one, and they share the claim on a round of
+    # approvals, so whichever moment comes later in one finds it taken.
     approved = EveryoneApprovedLine(
         sessionmaker,
         threads,
@@ -601,7 +603,7 @@ def _event_router(
             render=format_back_to_draft,
             shut_again=shut_again,
         ),
-        # Withdrawing the last outstanding request is the other moment every remaining review
+        # Withdrawing the last outstanding request is another moment every remaining review
         # is an approval, and no review is coming to notice it. Above the commit line for the
         # reason the draft switch is: this one rings people, and whether GitHub is reachable
         # should not decide whether they were told.
@@ -640,15 +642,28 @@ def _event_router(
     router.register("installation_repositories", installations)
     router.register(
         "pull_request_review",
-        build_note_handler(
-            reviews,
-            parse_review_event,
-            then=ReviewRequestLedger(sessionmaker).fulfilled,
-            # Issue #155, and on the far side of the post from the ledger above. Which side a
-            # hook goes on is decided by what it is: closing a request is database work and must
-            # not be made to depend on GitHub, while a round-up read as being about the approval
-            # it counts has to land underneath it.
-            after=approved.after_a_review,
+        build_review_handler(
+            build_note_handler(
+                reviews,
+                parse_review_event,
+                then=ReviewRequestLedger(sessionmaker).fulfilled,
+                # Issue #155, and on the far side of the post from the ledger above. Which side a
+                # hook goes on is decided by what it is: closing a request is database work and
+                # must not be made to depend on GitHub, while a round-up read as being about the
+                # approval it counts has to land underneath it.
+                after=approved.after_a_review,
+            ),
+            # Issue #348. Beside the mirror rather than a hook on it, because a dismissal is not
+            # a note: neither the mirror nor the ledger may see one.
+            DismissalLine(
+                sessionmaker,
+                ClaimedLine(sessionmaker, threads, shut_again),
+                github,
+                render=format_dismissal,
+                approved=approved.after_a_dismissal,
+                read_within=thread_read_within,
+            ),
+            parse_dismissal_event,
         ),
     )
     # No ledger on this one. The review wrapping these is what closes the request they answer,
@@ -1205,7 +1220,8 @@ def build_container(
         # Half of what a delivery is given, so slow reads leave the claim and the post their room,
         # and lowering the deadline cannot leave the reads outlasting it. That is a reply's
         # thread, and since issue #263 a review asking for changes too: its commits, its inline
-        # comments and each file's history, one after another inside the same half.
+        # comments and each file's history, one after another inside the same half. Since issue
+        # #348 it is also what happened to a pull request, for a dismissed review.
         thread_read_within=timedelta(seconds=settings.worker_delivery_timeout_seconds / 2),
         delivery_within=timedelta(seconds=settings.worker_delivery_timeout_seconds),
         # The stack line's redraws, fitted to a slice of one delivery's budget.

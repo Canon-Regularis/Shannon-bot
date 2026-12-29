@@ -107,6 +107,22 @@ A review that asks for changes reaches whoever has to make them.
   line.
 - An approval, or a review that only comments, makes none of these reads.
 
+### Dismissed reviews
+
+- When a review is dismissed, its thread says so: `bob dismissed alice's request for changes`,
+  with the reason under it and a link back. The message the review went out as stays as it was.
+- It rings nobody. An `@tag` in the reason rings nobody either.
+- `alice dismissed their own approval` is somebody taking their own review back.
+- `alice's approval was dismissed by a new commit` is GitHub doing it because of a push. Whoever
+  pushed is not named.
+- What the review was and why it was dismissed is read from GitHub when the dismissal arrives,
+  because the webhook does not say.
+- If GitHub cannot be reached, or does not list the dismissal yet, the line waits up to half an
+  hour, then goes out as `bob dismissed alice's review`. If GitHub refuses to answer, it goes out
+  like that at once.
+- It is said once per review.
+- `/track comments off` stops it in one thread.
+
 ### Tags in a comment
 
 - `@someone` in a comment body becomes a real Discord mention where that login is linked.
@@ -289,8 +305,8 @@ in the repository. Nothing is read from GitHub for it.
 - When the last person a pull request was waiting on approves it, its thread says so. It rings the
   author and the assignees, because the pull request waits on them next.
 - The bot reads this from GitHub at that moment. It does not count the reviews that have arrived:
-  GitHub rewrites a review in place when it is dismissed, and the bot receives no event for that,
-  so a count would keep an approval somebody had taken back.
+  GitHub rewrites a review in place when it is dismissed, so a count that missed one delivery
+  would keep an approval somebody had taken back.
 - A comment left after an approval does not clear it, the same as GitHub's own rule.
 - A dismissed review does not count either, the same as on GitHub. Somebody else's approval is
   enough, whether or not its author reviews again.
@@ -301,6 +317,9 @@ in the repository. Nothing is read from GitHub for it.
   says who is in one.
 - Withdrawing the last outstanding review request says it too. At that moment everybody remaining
   has approved and no further review is coming, so nothing else would ever notice.
+- So does dismissing a request for changes, when nobody else was in the way. Dismissing an approval
+  never does. If GitHub would not say which of the two was dismissed, nothing is said until the
+  next approval or withdrawn request.
 - `/track approvals off` stops it in one thread.
 
 ### The draft switch
@@ -339,7 +358,7 @@ The block always keeps up whatever you pick.
 
 | Kind | Starts | Pull request | Issue | Board card |
 | --- | --- | --- | --- | --- |
-| `comments` | on | comments and reviews | comments | - |
+| `comments` | on | comments, reviews and dismissed reviews | comments | - |
 | `labels` | off | labels, statuses and priorities | labels, statuses and priorities | the card's fields changing |
 | `commits` | off | commits and force pushes | - | - |
 | `checks` | on | CI results | - | - |
@@ -1401,7 +1420,7 @@ do the action twice.
 | `channel_mappings` | Which channel each kind of item threads into |
 | `tracked_items` | One row per mirrored PR, issue or draft card: its thread, its message and its state. A card's state is where it stands on the board: open, archived or deleted. Also the high water mark, `github_updated_at`: the newest GitHub update time already applied to the item, so an older delivery cannot overwrite a newer one. `tracking` holds only what `/track` was told in that thread. A kind nobody chose is not written, so it follows the default. A pull request also keeps its base and head branch names, whether its payload named a GitHub stack (`pr_names_stack`), and its place in a merge stack or a chain made by hand: the stack's number (a chain's is its bottom pull request), its position (1 is the bottom), the stack's size, three counters (one raised on every write, the one its block last showed, so a block that shows an older place owes a redraw, and one raised only when its own place in a GitHub stack is written or forgotten, which its lines are keyed on), whether the other layers' blocks list it, the thread the stack last saw it in, and the newest delivery of it that reads the stack (`stack_payload_updated_at`, `stack_payload_delivery_id`) |
 | `item_assignments` | Who is on an item and in what capacity. `notified_at` is the claim on the ping. `fulfilled_at` closes a review request |
-| `mirrored_notes` | Comments, reviews and thread announcement lines (commits, check reports, approvals, force pushes, commits left, label, draft, state, base branch and merge stack changes, merges into a branch) already posted. Each is claimed before posting, so a retry cannot repeat one |
+| `mirrored_notes` | Comments, reviews and thread announcement lines (commits, check reports, approvals, force pushes, commits left, dismissed reviews, label, draft, state, base branch and merge stack changes, merges into a branch) already posted. Each is claimed before posting, so a retry cannot repeat one |
 | `webhook_events` | The queue: payload, status, attempts, backoff (when to retry), lease (how long a worker holds it), last error |
 | `user_links` | GitHub login to Discord account, per server. `created_at` is the day `/linked` shows for a link. It is kept when the same login is linked again or a rename is followed. It starts again when a different login is linked |
 | `muted_members` | Who asked not to be notified, per server. A row is the whole fact: no row means pinged |
@@ -1431,7 +1450,7 @@ How each table grows:
 - `logged_messages` is emptied by publishing, and `reminders` by sending.
 - `webhook_events` and `identity_verifications` are pruned.
 - `mirrored_notes` grows by one row per comment, review and announced line (commits, force pushes,
-  checks, approvals, labels, draft and state changes) and has no cleanup path.
+  checks, approvals, dismissed reviews, labels, draft and state changes) and has no cleanup path.
 - `github_installations` holds one row per account for as long as the App is installed on it.
 
 ## HTTP surface

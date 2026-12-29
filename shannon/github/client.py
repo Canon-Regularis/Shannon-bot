@@ -32,6 +32,7 @@ from shannon.domain.models import (
     CommitRange,
     CommitRef,
     CommitStats,
+    Dismissal,
     IssueSnapshot,
     PullRequestSnapshot,
     RepositorySnapshot,
@@ -163,6 +164,19 @@ class ReadsFileHistory(Protocol):
     ) -> Sequence[CommitRef] | None: ...
 
 
+class ReadsDismissals(Protocol):
+    """What each dismissed review on a pull request was, and why it was dismissed. Issue #348.
+
+    The delivery about a dismissal says neither, and the review itself no longer does.
+
+    None rather than raising when GitHub has nothing, for the reason `ReadsCommits` gives.
+    """
+
+    async def list_dismissals(
+        self, repository: RepositorySnapshot, number: int
+    ) -> Sequence[Dismissal] | None: ...
+
+
 class ReadsStacks(Protocol):
     """How a merge stack is read whole. Issue #289.
 
@@ -178,6 +192,7 @@ class GitHubClient(
     ListsOpenItems,
     LooksUpUsers,
     ReadsCommits,
+    ReadsDismissals,
     ReadsFileHistory,
     ReadsStacks,
     ReadsReviewComments,
@@ -802,10 +817,9 @@ class HttpGitHubClient:
     ) -> Sequence[ReviewSnapshot] | None:
         """Every review submitted on one pull request, oldest first as GitHub sends them.
 
-        Read rather than assembled from the webhooks that arrive, because the two disagree: a
-        dismissed review is the same row with a different state, and `dismissed` is not an action
-        this bot subscribes to, so a tally kept here would go on counting an approval that had
-        been taken back.
+        Read rather than assembled from the webhooks that arrive, because the two can disagree: a
+        dismissed review is the same row with a different state, so a tally that missed one
+        delivery would go on counting an approval that had been taken back.
 
         Paged, because a pull request argued over for a week runs past one page and a half-read
         list is the shape that reports agreement nobody reached.
@@ -828,6 +842,34 @@ class HttpGitHubClient:
             # A pull request that is gone is gone, so retrying the delivery sixteen times over two
             # hours would spend them all on the same answer. Distinct from the empty list, which
             # is a pull request nobody has reviewed yet.
+            return None
+        return found
+
+    async def list_dismissals(
+        self, repository: RepositorySnapshot, number: int
+    ) -> Sequence[Dismissal] | None:
+        """Every review dismissed on one pull request, oldest first as GitHub sends them.
+
+        Issue #348. Off the list of everything that happened to the pull request, because no
+        endpoint answers about dismissals alone. An issue's endpoint for the reason `add_comment`
+        uses one: GitHub numbers the two together, and serves a pull request's events here.
+
+        Paged, because the newest events are on the last page and a dismissal somebody just made
+        is one of them.
+        """
+        found: list[Dismissal] = []
+        path = f"{_repository(repository.owner, repository.name)}/issues/{number}/events"
+        try:
+            async for body in self._transport.get_pages(
+                path, owner=repository.owner, per_page=LIST_PAGE_SIZE
+            ):
+                for row in body if is_json_list(body) else []:
+                    dismissal = mapping.dismissal(row)
+                    if dismissal is not None:
+                        found.append(dismissal)
+        except GitHubNotFoundError:
+            # Final, for the reason `list_reviews` gives. Distinct from the empty list, which is a
+            # pull request GitHub lists no dismissal on, or not yet.
             return None
         return found
 

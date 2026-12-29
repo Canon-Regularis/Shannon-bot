@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
+from typing import Any
+
 import pytest
 
-from shannon.github.webhooks.reviews import parse_review_event
+from shannon.github.webhooks.reviews import parse_dismissal_event, parse_review_event
 from tests.support import github_payloads as payloads
 
 
@@ -51,7 +54,8 @@ def test_an_edit_is_mirrored_too() -> None:
 @pytest.mark.parametrize("action", ["dismissed", "", "submitted "])
 def test_a_dismissal_or_a_malformed_action_is_not(action: str) -> None:
     """`dismissed` stays out although `edited` came in: it changes where the review stands on
-    GitHub, not a word of what the review says, and the mirror shows what it says."""
+    GitHub, not a word of what the review says, and the mirror shows what it says. It has a
+    parser of its own below, and a line of its own in the thread. Issue #348."""
     assert parse_review_event(action, payloads.pull_request_review_event()) is None
 
 
@@ -203,3 +207,64 @@ class TestWhatAReviewAskingForChangesNeedsToKnow:
         assert snapshot is not None
         assert snapshot.changes_asked is None
         assert snapshot.replying_to == ()
+
+
+def a_dismissal() -> dict[str, Any]:
+    """Monalisa's review, dismissed by octocat."""
+    payload = payloads.pull_request_review_event("dismissed", state="dismissed")
+    payload["sender"] = payloads.user("octocat", 583231)
+    return payload
+
+
+class TestADismissal:
+    """Issue #348."""
+
+    def test_it_names_whose_review_it_was_and_who_dismissed_it(self) -> None:
+        review = parse_dismissal_event("dismissed", a_dismissal())
+
+        assert review is not None
+        assert review.repository.full_name == f"{payloads.OWNER}/{payloads.REPO}"
+        assert review.item_number == 7
+        assert review.review_id == payloads.REVIEW_ID
+        assert review.author is not None and review.author.login == "monalisa"
+        assert review.dismissed_by is not None and review.dismissed_by.login == "octocat"
+        assert f"pullrequestreview-{payloads.REVIEW_ID}" in review.html_url
+
+    def test_it_is_as_old_as_the_pull_requests_last_change(self) -> None:
+        """Not as the review, which may be weeks old and would never be waited for."""
+        payload = a_dismissal()
+        payload["pull_request"]["updated_at"] = "2026-12-29T13:16:09Z"
+
+        review = parse_dismissal_event("dismissed", payload)
+
+        assert review is not None
+        assert review.dismissed_at == datetime(2026, 12, 29, 13, 16, 9, tzinfo=UTC)
+
+    def test_a_reviewer_github_no_longer_has(self) -> None:
+        payload = a_dismissal()
+        payload["review"]["user"] = None
+
+        review = parse_dismissal_event("dismissed", payload)
+
+        assert review is not None
+        assert review.author is None
+
+    def test_a_delivery_that_does_not_say_who_sent_it(self) -> None:
+        payload = a_dismissal()
+        del payload["sender"]
+
+        review = parse_dismissal_event("dismissed", payload)
+
+        assert review is not None
+        assert review.dismissed_by is None
+
+    @pytest.mark.parametrize("action", ["submitted", "edited", ""])
+    def test_any_other_action_is_not_one(self, action: str) -> None:
+        assert parse_dismissal_event(action, a_dismissal()) is None
+
+    @pytest.mark.parametrize("missing", ["review", "pull_request", "repository"])
+    def test_a_payload_without_what_names_the_review_is_ignored(self, missing: str) -> None:
+        payload = a_dismissal()
+        del payload[missing]
+
+        assert parse_dismissal_event("dismissed", payload) is None

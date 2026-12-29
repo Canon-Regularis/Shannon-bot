@@ -377,10 +377,11 @@ class MirroredNote(TimestampMixin, Base):
         ForeignKey("tracked_items.id", ondelete="CASCADE"), nullable=False
     )
     # What was claimed, by kind and id: `comment:123`, `review:123`, `review-comment:123`, or a
-    # one-off line such as `commit:<sha>`, `label:<n>` or `approved:<sha>`, that last with `:<n>`
-    # after it where n of the pull request's reviews were dismissed or asked for changes. GitHub
-    # numbers comments and reviews separately and they collide, so the kind belongs in the key
-    # rather than in a column nothing would think to filter on.
+    # one-off line such as `commit:<sha>`, `label:<n>`, `dismissed:<review id>` or
+    # `approved:<sha>`, that last with `:<n>` after it where n of the pull request's reviews were
+    # dismissed or asked for changes. GitHub numbers comments and reviews separately and they
+    # collide, so the kind belongs in the key rather than in a column nothing would think to
+    # filter on.
     note_key: Mapped[str] = mapped_column(String(64), nullable=False)
     # The Discord message this note was posted as, so an edit on GitHub can be mirrored onto it
     # rather than posted again underneath (issue #165).

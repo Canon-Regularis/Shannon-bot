@@ -7,9 +7,9 @@ announcing agreement and announcing it when somebody has asked for changes.
 Two rules carry the file. A comment left after an approval must not clear it, because a comment
 is a note rather than a verdict and GitHub's own rule ignores it too. And a dismissal MUST clear
 one, because a dismissed review is the same row rewritten — which is the whole reason this is
-read from GitHub rather than tallied from the webhooks that arrive, since `dismissed` is not an
-action this bot subscribes to. It leaves its author with no verdict at all, so it holds up nobody
-else's approval either (issue #346).
+read from GitHub rather than tallied from the webhooks that arrive, where one that never came
+would leave an approval standing. It leaves its author with no verdict at all, so it holds up
+nobody else's approval either (issue #346).
 """
 
 from __future__ import annotations
@@ -98,8 +98,8 @@ class TestWhatReplacesWhat:
 
     def test_a_dismissal_does_clear_an_approval(self) -> None:
         """The other half, and the reason this is read from GitHub at all. Dismissing rewrites
-        the review in place, and `dismissed` is not an action this bot subscribes to — so a tally
-        kept from the webhooks that arrive would go on counting an approval somebody took back.
+        the review in place, so a tally that missed one delivery would go on counting an approval
+        somebody took back.
         """
         found = latest_verdicts([a_review(1, "dismissed"), a_review(2, "commented")])
 

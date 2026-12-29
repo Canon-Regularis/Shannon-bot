@@ -4,6 +4,7 @@ import contextlib
 import json
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from typing import Any, ClassVar
@@ -11,7 +12,7 @@ from typing import Any, ClassVar
 import httpx
 import pytest
 
-from shannon.domain.models import RepositorySnapshot
+from shannon.domain.models import Dismissal, RepositorySnapshot
 from shannon.domain.stacks import StackPullRequest, StackSnapshot
 from shannon.github.client import STACKS_API_VERSION, HttpGitHubClient
 from shannon.github.errors import (
@@ -2650,9 +2651,8 @@ class TestDefiningARepositoryLabel:
 class TestEveryReviewOnAPullRequest:
     """Issue #155. Read from GitHub rather than tallied from the webhooks that arrive.
 
-    A dismissed review is the same row with a different state and `dismissed` is not an action
-    this bot subscribes to, so a tally kept here would go on counting an approval somebody had
-    taken back.
+    A dismissed review is the same row with a different state, so a tally that missed one
+    delivery would go on counting an approval somebody had taken back.
     """
 
     def _repository(self) -> RepositorySnapshot:
@@ -2744,6 +2744,94 @@ class TestEveryReviewOnAPullRequest:
     async def test_a_pull_request_nobody_has_reviewed_answers_an_empty_list(self) -> None:
         async with client_with(responds(200, [])) as client:
             assert await client.list_reviews(self._repository(), 7) == []
+
+
+class TestEveryDismissalOnAPullRequest:
+    """Issue #348. What a dismissed review was and why, which nothing else GitHub sends says."""
+
+    def _repository(self) -> RepositorySnapshot:
+        return RepositorySnapshot(
+            github_repo_id=1,
+            owner="Canon-Regularis",
+            name="Shannon-bot",
+            html_url="https://github.com/Canon-Regularis/Shannon-bot",
+        )
+
+    def _row(self, review_id: int, **block: object) -> dict[str, object]:
+        """One event as GitHub lists it, where somebody pressed the button."""
+        return {
+            "id": 5000 + review_id,
+            "event": "review_dismissed",
+            "actor": {"login": "octocat", "id": 583231},
+            "created_at": "2026-12-29T13:16:09Z",
+            "dismissed_review": {
+                "review_id": review_id,
+                "state": "changes_requested",
+                "dismissal_message": "addressed",
+                **block,
+            },
+        }
+
+    async def test_it_asks_for_the_events_of_that_pull_request_a_hundred_at_a_time(self) -> None:
+        seen: list[tuple[str, str]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((request.url.path, request.url.params["per_page"]))
+            return httpx.Response(200, content=json.dumps([]))
+
+        async with client_with(handler) as client:
+            await client.list_dismissals(self._repository(), 7)
+
+        assert seen == [("/repos/Canon-Regularis/Shannon-bot/issues/7/events", "100")]
+
+    async def test_only_the_dismissals_come_back(self) -> None:
+        handler = responds(
+            200, [{"id": 1, "event": "labeled"}, self._row(41), {"id": 2, "event": "closed"}]
+        )
+
+        async with client_with(handler) as client:
+            found = await client.list_dismissals(self._repository(), 7)
+
+        assert found == [Dismissal(41, "changes_requested", "addressed", by_commit=False)]
+
+    async def test_it_follows_the_link_header(self) -> None:
+        """The newest events are on the last page, and the dismissal is one of them."""
+        calls = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            index = calls["n"]
+            calls["n"] += 1
+            headers = (
+                {"Link": '<https://api.github.com/next?page=2>; rel="next"'} if index == 0 else {}
+            )
+            return httpx.Response(200, content=json.dumps([self._row(index + 1)]), headers=headers)
+
+        async with client_with(handler) as client:
+            found = await client.list_dismissals(self._repository(), 7)
+
+        assert found is not None
+        assert [dismissal.review_id for dismissal in found] == [1, 2]
+
+    async def test_a_body_that_is_not_a_list_is_read_as_nothing(self) -> None:
+        async with client_with(responds(200, {})) as client:
+            assert await client.list_dismissals(self._repository(), 7) == []
+
+    async def test_a_pull_request_github_does_not_have_answers_none(self) -> None:
+        """Distinct from the empty list, which is a dismissal GitHub has not listed yet."""
+        async with client_with(responds(404, {"message": "Not Found"})) as client:
+            assert await client.list_dismissals(self._repository(), 7) is None
+
+    async def test_a_slash_in_a_name_stays_inside_its_segment(self) -> None:
+        seen: list[bytes] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request.url.raw_path)
+            return httpx.Response(200, content=json.dumps([]))
+
+        async with client_with(handler) as client:
+            await client.list_dismissals(replace(self._repository(), name="widget/evil"), 7)
+
+        assert seen[0].startswith(b"/repos/Canon-Regularis/widget%2Fevil/issues/7/events")
 
 
 class TestEveryInlineCommentOnAPullRequest:

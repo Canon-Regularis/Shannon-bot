@@ -70,8 +70,10 @@ COMMENT_ACTIONS = frozenset({"created", "edited"})
 
 # `edited` for the same reason as the comments above: a review body is a comment with a verdict on
 # it, and it goes through the same mirror. `dismissed` stays out - it changes the review's standing
-# on GitHub, not a word of what the review says.
+# on GitHub, not a word of what the review says - and is said on a line of its own instead, which
+# is why it has a name of its own here. Issue #348.
 REVIEW_ACTIONS = frozenset({"submitted", "edited"})
+REVIEW_DISMISSED = "dismissed"
 
 # One inline comment on the diff. GitHub sends one of these per comment and a
 # `pull_request_review` wrapping the lot, so a review round costs one delivery more than the
@@ -95,7 +97,7 @@ SUPPORTED_EVENTS: Mapping[str, frozenset[str]] = {
     "pull_request": PULL_REQUEST_ACTIONS,
     "issues": ISSUE_ACTIONS,
     "issue_comment": COMMENT_ACTIONS,
-    "pull_request_review": REVIEW_ACTIONS,
+    "pull_request_review": REVIEW_ACTIONS | {REVIEW_DISMISSED},
     "pull_request_review_comment": REVIEW_COMMENT_ACTIONS,
     "check_suite": CHECK_SUITE_ACTIONS,
     "installation": INSTALLATION_ACTIONS,

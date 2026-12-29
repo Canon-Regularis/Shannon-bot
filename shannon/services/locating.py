@@ -1,9 +1,10 @@
 """Which thread an item is in, and which item a thread is.
 
 Item to thread is `in_its_thread`, asked when GitHub reports something about an item: by the note
-mirror, the check announcer and the approval round-up. Each one had its own copy of the same two
-reads and the same two log lines, differing only in the noun they used for what had arrived. One
-copy here is what the next caller reuses, rather than writing another.
+mirror, the check announcer, the approval round-up and the line about a dismissed review. The first
+three each had a copy of the same two reads and the same two log lines, differing only in the noun
+they used for what had arrived. One copy here is what the next caller reuses, rather than writing
+another.
 
 Thread to item is `locate`, asked first by every command run inside a thread: the workflow
 commands, the people commands, `/regenerate` and the conversation log. It belongs to no single
