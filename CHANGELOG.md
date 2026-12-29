@@ -9821,3 +9821,26 @@ feature end to end rather than assuming a predecessor the file never recorded.
   not parse stops Caddy from starting, and Shannon with it, so run `caddy validate` in the `caddy`
   container after every change there.
 - **Tests.** The import and the mount name the same directory; it fails on the old files.
+
+## An approval taken back and given again is announced again
+
+- **The second "Approved" on a commit was never said** (#346). The message was claimed once per
+  commit. When a review was dismissed, or somebody asked for changes, and the approval came back
+  without a push, the thread stayed silent and the author and the assignees were not told that the
+  pull request waited on them again.
+- **It is now said once per round of approvals.** The claim also counts the reviews that were
+  dismissed or asked for changes. The bot reads that list already, so this makes no extra call to
+  GitHub. An approval on top of an approval is still one round.
+- **A dismissed review no longer holds up everybody else's.** It counted as an answer that was not
+  an approval until the same person reviewed again. GitHub does not count it, and now this bot does
+  not. With every review dismissed, nothing is said.
+- **Not changed.** A dismissal on its own still says nothing in the thread (#348), and does not
+  start the check either: the message comes with the next approval, or with the last review request
+  withdrawn. A reviewer asked after the message, who then approves too, does not repeat it.
+- **It can be said once more than needed,** when an old approval that its author has since replaced
+  is dismissed, and somebody approves again.
+- **For whoever deploys it.** Nothing. Claims already stored still hold, except on an open pull
+  request where a review was once dismissed or asked for changes: its next approval can repeat the
+  message once.
+- **Tests.** Each way to lose an approval and get it back on one commit, a new base in between, a
+  round handled twice and from both of its triggers, and a claim stored by the build before.
