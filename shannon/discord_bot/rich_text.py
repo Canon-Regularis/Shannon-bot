@@ -169,6 +169,9 @@ def as_note_text(body: str, *, repository: RepositorySnapshot) -> str:
     caller links the commits the body names or none does, so the three never derive two strings:
     the renderer, the reader in `notes.py`, and the check in `reviews.py` that decides whether a
     review is worth a message at all. A link moves no name either way, and the tests say so.
+
+    The reason a review was dismissed is shown through this too (issue #348). No name is swapped
+    into that one, so it has no reader to agree with.
     """
     return as_rich_text(
         body, limit=COMMENT_PREVIEW_LIMIT, images=Images.AS_LINKS, repository=repository

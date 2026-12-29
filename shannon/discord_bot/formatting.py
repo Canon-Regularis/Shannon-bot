@@ -56,6 +56,8 @@ from shannon.domain.models import (
     CommentSnapshot,
     Commit,
     CommitStats,
+    Dismissal,
+    DismissedReview,
     FileAuthors,
     ForcePush,
     IssueSnapshot,
@@ -77,7 +79,17 @@ _VERDICTS = {
     "approved": "approved this pull request",
     "changes_requested": "requested changes",
     "commented": "left a review",
-    "dismissed": "dismissed a review",
+    # Only an edit reaches this one: GitHub sends a review's standing with every edit to its text.
+    # The person named is who wrote the review, and somebody else may have dismissed it. The time
+    # that follows is when they wrote it, so the words must not end on the dismissal.
+    "dismissed": "left a since-dismissed review",
+}
+
+# What a dismissed review was, as a noun. Issue #348. Anything else is called a review, which is
+# true whatever it was.
+_WAS = {
+    "approved": "approval",
+    "changes_requested": "request for changes",
 }
 
 # What the lines naming a review's files and who made them may cost. Issue #263.
@@ -1199,16 +1211,50 @@ def _note(
     author = _person(snapshot.author, mentions) if snapshot.author else UNKNOWN
 
     said = f"**{author}** {verb} {as_timestamp(snapshot.created_at)}"
+    # `as_note_text` rather than a recipe spelled out here, because `services.notes` reads the
+    # names to look up out of the very same string and the two have to agree to the character.
+    # The repository is where the commits it names are linked into, issue #186.
+    body = _named_in(as_note_text(snapshot.body, repository=snapshot.repository), mentions, roles)
+    return _quoting(said, body, snapshot.html_url, files=files)
+
+
+def format_dismissal(review: DismissedReview, dismissal: Dismissal | None) -> Panel:
+    """A review that no longer counts: whose it was, who dismissed it, and why. Issue #348.
+
+    `dismissal` is what GitHub's list of events says, and None where GitHub would not say. Then
+    the line names whose review it was and not what the review was, rather than guessing.
+
+    It takes no account map, like the commit line and for its reason: however it is called, it
+    rings nobody. Whoever dismissed the review knows, and an `@name` in the reason is not a
+    message to anybody.
+
+    A push that made the review stale is worded without a person. GitHub names whoever pushed as
+    the one who dismissed it, and they only pushed.
+    """
+    author = f"**{_account(review.author)}**"
+    was = _WAS.get(dismissal.verdict, "review") if dismissal is not None else "review"
+    if dismissal is not None and dismissal.by_commit:
+        said = f"{author}'s {was} was dismissed by a new commit"
+    else:
+        whose = "their own" if _same_account(review.author, review.dismissed_by) else f"{author}'s"
+        said = f"**{_account(review.dismissed_by)}** dismissed {whose} {was}"
+    reason = dismissal.reason if dismissal is not None else ""
+    return _quoting(said, as_note_text(reason, repository=review.repository), review.html_url)
+
+
+def _same_account(one: Actor | None, other: Actor | None) -> bool:
+    """Whether both are known and are one person. Two accounts GitHub no longer has are not."""
+    return one is not None and other is not None and one.login.lower() == other.login.lower()
+
+
+def _quoting(said: str, body: str, html_url: str, *, files: str = "") -> Panel:
+    """One line, what somebody wrote under it, and the link back to GitHub."""
     blocks = [Block(BlockKind.HEADING, said)]
     if files:
         blocks.append(Block(BlockKind.FIELDS, files))
     # Unquoted since issue #113: the rule above it separates the comment from the line
     # naming its author, which is what the `> ` markers were there to do.
-    # `as_note_text` rather than a recipe spelled out here, because `services.notes` reads the
-    # names to look up out of the very same string and the two have to agree to the character.
-    # The repository is where the commits it names are linked into, issue #186.
-    body = _named_in(as_note_text(snapshot.body, repository=snapshot.repository), mentions, roles)
-    footnote = f"<{snapshot.html_url}>" if snapshot.html_url else ""
+    footnote = f"<{html_url}>" if html_url else ""
     if body:
         # Cut to the room the other blocks leave, issue #263, so a panel over budget never drops
         # it: the names above it and the link below it can together leave less than a body linked
