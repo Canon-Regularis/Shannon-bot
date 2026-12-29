@@ -159,7 +159,7 @@ class TestTheListing:
         assert interaction.mark == ""
         assert interaction.reply == (
             "What this thread is told:\n"
-            "- Comments and reviews: on (`comments`)\n"
+            "- Comments, reviews and dismissed reviews: on (`comments`)\n"
             "- Labels, statuses and priorities: off (`labels`)\n"
             "- Commits and force pushes: off (`commits`)\n"
             "- CI results: on (`checks`)\n"
@@ -285,7 +285,7 @@ class TestChoosing:
 
         assert (interaction.mark, interaction.said) == (
             SUCCEEDED,
-            "Lines about comments and reviews were already on in this thread.",
+            "Lines about comments, reviews and dismissed reviews were already on in this thread.",
         )
 
     async def test_a_kind_the_item_never_gets_is_refused(self) -> None:

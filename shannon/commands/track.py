@@ -51,7 +51,7 @@ _STATES = [
 # use. Keyed exactly as `HAPPENS_TO`, which a test holds.
 _COVERS: dict[ObjectType, dict[TrackedEvent, str]] = {
     ObjectType.PR: {
-        TrackedEvent.COMMENTS: "comments and reviews",
+        TrackedEvent.COMMENTS: "comments, reviews and dismissed reviews",
         TrackedEvent.LABELS: "labels, statuses and priorities",
         TrackedEvent.COMMITS: "commits and force pushes",
         TrackedEvent.CHECKS: "CI results",

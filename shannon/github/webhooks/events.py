@@ -97,7 +97,7 @@ SUPPORTED_EVENTS: Mapping[str, frozenset[str]] = {
     "pull_request": PULL_REQUEST_ACTIONS,
     "issues": ISSUE_ACTIONS,
     "issue_comment": COMMENT_ACTIONS,
-    "pull_request_review": REVIEW_ACTIONS,
+    "pull_request_review": REVIEW_ACTIONS | {REVIEW_DISMISSED},
     "pull_request_review_comment": REVIEW_COMMENT_ACTIONS,
     "check_suite": CHECK_SUITE_ACTIONS,
     "installation": INSTALLATION_ACTIONS,

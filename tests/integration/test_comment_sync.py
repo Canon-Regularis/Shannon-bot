@@ -599,6 +599,7 @@ class TestReviewMirroring:
     async def test_a_dismissed_review_is_not_mirrored(
         self, tracked: DeliveryClient, threads: FakeThreadGateway
     ) -> None:
+        """It gets a line of its own instead, and not the text of the review again. Issue #348."""
         before = len(threads.posts)
 
         response = await deliver(
@@ -608,8 +609,11 @@ class TestReviewMirroring:
             delivery="r1",
         )
 
-        assert response.json()["status"] == "ignored"
-        assert len(threads.posts) == before
+        assert response.json()["status"] == "accepted"
+        assert len(threads.posts) == before + 1
+        assert "dismissed" in threads.posts[-1][1]
+        assert "Looks right" not in threads.posts[-1][1]
+        assert threads.revisions == []
 
     async def test_a_repeated_review_delivery_posts_once(
         self, tracked: DeliveryClient, threads: FakeThreadGateway

@@ -2,8 +2,8 @@
 
 Issue #155. The condition is the whole difficulty, and it is not answerable from anything this
 bot stores: no verdict is kept, the rows recording who was asked are deleted as GitHub drops
-them, and a review is rewritten in place when it is dismissed, which is an action this bot does
-not subscribe to. So it is asked of GitHub, twice, and only ever on an approval.
+them, and a review is rewritten in place when it is dismissed. So it is asked of GitHub, twice,
+and only when an approval arrives, a request is withdrawn or a request for changes is dismissed.
 
 Two refusals carry this file. A pull request with somebody still outstanding says nothing —
 GitHub empties `requested_reviewers` as people submit, so what is left is who has not answered.
@@ -676,7 +676,7 @@ class TestWhereItCannotFindTheItem:
 
 
 class TestAThreadThatTurnedApprovalsOff:
-    """Issue #163. One switch, read where the two moments meet, so neither can get past it, and
+    """Issue #163. One switch, read where every moment meets, so none can get past it, and
     read before GitHub is asked anything, so a round-up nobody wants costs nothing."""
 
     async def test_the_last_approval_says_nothing_and_asks_github_nothing(
