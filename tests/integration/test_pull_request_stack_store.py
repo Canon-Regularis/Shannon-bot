@@ -95,6 +95,42 @@ class TestReading:
 
         assert [layer.tracked_item_id for layer in owed] == [gone, native, chained]
 
+    @pytest.mark.parametrize("native", [True, False])
+    async def test_the_merged_ones_below_are_found_bottom_first(
+        self, db_session: AsyncSession, registered: Repository, native: bool
+    ) -> None:
+        """Issue #349. Not one that is open or closed, above, or in what only shares the number."""
+        store = PullRequestStackStore(db_session)
+        elsewhere = await another_repository(db_session)
+        rows = [
+            (registered, 3, Place(1, 2, 6, native), "merged"),
+            (registered, 4, Place(1, 1, 6, native), "merged"),
+            (registered, 5, Place(1, 3, 6, native), "open"),
+            (registered, 6, Place(1, 4, 6, native), "closed"),
+            (registered, 7, Place(1, 5, 6, native), "open"),
+            (registered, 8, Place(1, 6, 6, native), "merged"),
+            (registered, 9, Place(1, 1, 6, not native), "merged"),
+            (registered, 10, Place(2, 1, 6, native), "merged"),
+            (elsewhere, 11, Place(1, 1, 6, native), "merged"),
+            # The same number and place as one here that is in nothing.
+            (elsewhere, 12, Place(1, 6, 6, native), "open"),
+        ]
+        for repository, number, place, state in rows:
+            item = await a_pull_request(db_session, repository, number)
+            await store.remember(item, place, 0)
+            await db_session.execute(
+                update(TrackedItem).where(TrackedItem.id == item).values(github_state=state)
+            )
+        await a_pull_request(db_session, registered, 12)
+
+        async def below(number: int) -> list[int]:
+            return await store.merged_below(github_repo_id=registered.github_repo_id, number=number)
+
+        assert await below(7) == [4, 3]
+        assert await below(4) == []
+        assert await below(12) == []
+        assert await below(99) == []
+
     async def test_an_item_that_is_not_there_has_no_view(self, db_session: AsyncSession) -> None:
         assert await PullRequestStackStore(db_session).view_of(999_999) == (None, 0)
 

@@ -102,6 +102,33 @@ class PullRequestStackStore:
         )
         return [_layer(row[0], row[1]) for row in rows]
 
+    async def merged_below(self, *, github_repo_id: int, number: int) -> list[int]:
+        """The merged pull requests below this one in its chain or stack, the bottom one first.
+
+        Merged alone: one that closed has not landed, and one still open is on this one's base."""
+        mine = aliased(TrackedItem)
+        found = await self._session.scalars(
+            select(TrackedItem.github_object_number)
+            .join(Repository, Repository.id == TrackedItem.repository_id)
+            .join(
+                mine,
+                and_(
+                    mine.repository_id == TrackedItem.repository_id,
+                    mine.stack_number == TrackedItem.stack_number,
+                    mine.stack_native == TrackedItem.stack_native,
+                    mine.stack_position > TrackedItem.stack_position,
+                ),
+            )
+            .where(
+                Repository.github_repo_id == github_repo_id,
+                mine.github_object_type == ObjectType.PR,
+                mine.github_object_number == number,
+                TrackedItem.github_state == "merged",
+            )
+            .order_by(TrackedItem.stack_position, TrackedItem.id)
+        )
+        return list(found)
+
     async def open_owner(
         self, *, repository_id: int, branch: str, besides: int
     ) -> StackLayer | None:
