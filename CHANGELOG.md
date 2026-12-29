@@ -9897,3 +9897,32 @@ feature end to end rather than assuming a predecessor the file never recorded.
 - **Tests.** Every order of a landing, onto `main` and onto another branch, with two merges late and
   with the middle layer merged into the bottom one first; a layer moved by hand; GitHub down,
   limiting, slow and refusing; and the chains' lock free while GitHub is asked.
+
+## A landed pull request's authors are not rung for the one stacked on it
+
+- **CI results and reviews asking for changes rang people whose work had already landed** (#349).
+  When the pull request below is squash merged or rebase merged, `main` gets new commits and not the
+  originals, so GitHub lists the originals on the pull request above. Their authors were rung there
+  until somebody rebased it.
+- **Those commits no longer count.** The bot reads the commit list of each merged layer below, in a
+  chain made by hand or a GitHub stack, and leaves those commits out. One that closed without
+  merging has not landed, so its commits still count.
+- **A file only the merged layer touched** now reads `` `lock.py` came with #7, which has merged. ``
+  It names and rings the author of the pull request under review, who has to act on it.
+- **Who is still rung.** For a CI result: the author, the assignees, and anybody who also wrote a
+  commit of this pull request's own. For a review with file lines: whoever made each file with this
+  pull request's own commits. For a review in one line: the author, and whoever wrote a commit of
+  this pull request's own.
+- **Cost:** one read per merged layer below, and its answer is kept in memory. A pull request with
+  none below costs one database query and no read. If GitHub refuses the read, everybody is rung as
+  before and the next message asks again. If GitHub is down, the message waits as it does for the
+  reads beside this one.
+- **Not covered.** A pull request below that this bot does not track; one this pull request was
+  moved off by hand; a second pull request on the same one; commits the one below had already
+  replaced by a rebase or an amend when it merged; a middle layer squash merged or rebase merged
+  into the one below it, once that has merged too; and commits past the 250 GitHub lists.
+- **For whoever deploys it.** Nothing. There is no migration and no new setting, and the App's
+  permissions and events stay as they are.
+- **Tests.** Squash, rebase and merge commit, green and red; somebody who wrote on both; a parent
+  that is open or closed; a GitHub stack; the file lines, with several layers and with accounts that
+  are gone; GitHub down and refusing; and no extra read without a merged layer.
