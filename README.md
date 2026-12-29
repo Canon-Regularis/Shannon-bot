@@ -80,6 +80,10 @@ A review that asks for changes reaches whoever has to make them.
   authors of this pull request's commits that touched it:
   `` `shannon/services/notes.py` made by authors @alice, @bob ``.
 - A file whose only commits are merges, or have no account behind them, reads `made by Unknown`.
+- A pull request stacked on another can still list that one's commits after it was squash merged or
+  rebase merged. Their authors are not named and not rung. A file only they touched names the pull
+  request it came with, and rings the author of this one instead:
+  `` `lock.py` came with #7, which has merged. For @octocat ``.
 - Limits on the file lines:
   - Each file has room for at least five people, more when there are fewer files.
   - It names fewer when the message runs short of room, and counts the rest as `and N more`.
@@ -98,13 +102,16 @@ A review that asks for changes reaches whoever has to make them.
 - Every request for changes rings: a second one too, and one on a draft. Unlike a CI run, asking
   for changes is something a person chose to do.
 - Who to name is read from GitHub when the review arrives:
-  1. the pull request's commits and its inline comments: two lists, read a page at a time
-  2. then one read per file
-- A file's history is kept. So an edit, or another review on the same commit, reads only the two
-  lists again.
+  1. the pull request's commits
+  2. the commits of each merged pull request below it in its chain or stack, if there is one
+  3. the pull request's inline comments
+  4. then one read per file
+- Each of those lists is read a page at a time. A file's history and a merged pull request's
+  commits are kept. So an edit, or another review on the same commit, reads only the pull request's
+  own commits and inline comments again.
 - If GitHub cannot be reached, the review waits up to half an hour after it was submitted, then
   names whoever could be read. If GitHub refuses to answer for it, it goes out at once in one
-  line.
+  line. If it refuses only the commits of a merged pull request below, those commits still count.
 - An approval, or a review that only comments, makes none of these reads.
 
 ### Dismissed reviews
@@ -291,7 +298,7 @@ that one has merged.
 - When every job on a commit has finished, its thread says how many passed and links the logs of
   the ones that did not.
 - It rings the people who put the code there: the author, the assignees, and anybody with a commit
-  on the pull request.
+  on the pull request. Commits that landed with a merged pull request below this one do not count.
 - A pass and a fail reach the same people, because a green run is as much news as a red one to
   whoever pushed.
 - That includes you, for your own push, on purpose. Nobody knows what CI makes of a push until it
@@ -1543,7 +1550,7 @@ authentication. There is no middleware of any kind. `Caddyfile` forwards only `/
 
 ## Known limitations
 
-The bot gets fourteen things wrong. Each one is narrow, and each is written down here instead of
+The bot gets fifteen things wrong. Each one is narrow, and each is written down here instead of
 fixed. Only the second one loses anything: the bot never mirrors the comment it drops, not even
 later.
 
@@ -1663,6 +1670,20 @@ pull request's own commits.
   long-lived pull request, a file that is busy on the source branch can push the older commits off
   that page.
 - A commit names only the account that authored it. The bot does not read `Co-authored-by` lines.
+
+**Whose commits landed below is read from the chain or stack.** It decides who a CI result and a
+review that asks for changes leave out. The bot reads the commit list of each merged layer below and
+keeps it in memory. These authors can still be rung:
+
+- those of a pull request below that this bot does not track, or whose merge it has not worked
+  through yet
+- those of one this pull request is no longer stacked on here: it was moved to another branch by
+  hand, before or after the merge, or another pull request had its place in the chain
+- those of commits the pull request below had already replaced when it merged: it was rebased or
+  amended after this one branched from it, and this one still has the old ones
+- those of a middle layer squash merged or rebase merged into the one below it, once that one has
+  merged too
+- those of commits past the 250 GitHub lists for one pull request, or where GitHub refuses the list
 
 **Two commands need the role whatever GitHub says.** A server can let GitHub access stand in for a
 role. Then GitHub admin passes every Project Manager gate except two:
