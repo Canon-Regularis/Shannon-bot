@@ -131,6 +131,10 @@ def latest_verdicts(reviews: Sequence[ReviewSnapshot]) -> dict[str, str]:
     sorting costs one call while removing a dependency on an ordering GitHub documents but does
     not promise, without adding an arm to cover.
 
+    A dismissed review leaves whoever wrote it with no verdict, as on GitHub, and what it had
+    replaced does not come back. Kept as one that is not an approval, it held up everybody else's
+    until its author reviewed again, which somebody dismissed for being away may never do (#346).
+
     An account GitHub no longer has is skipped. It cannot be counted either way: the login is
     gone, so there is nobody to attribute the verdict to and nobody who could change it.
     """
@@ -141,7 +145,7 @@ def latest_verdicts(reviews: Sequence[ReviewSnapshot]) -> dict[str, str]:
         if review.verdict in _NOT_A_VERDICT:
             continue
         latest[review.author.login.lower()] = review.verdict
-    return latest
+    return {login: verdict for login, verdict in latest.items() if verdict != "dismissed"}
 
 
 # What takes an approval back with no push. Dismissing a review rewrites its row, and asking for

@@ -8,7 +8,8 @@ Two rules carry the file. A comment left after an approval must not clear it, be
 is a note rather than a verdict and GitHub's own rule ignores it too. And a dismissal MUST clear
 one, because a dismissed review is the same row rewritten — which is the whole reason this is
 read from GitHub rather than tallied from the webhooks that arrive, since `dismissed` is not an
-action this bot subscribes to.
+action this bot subscribes to. It leaves its author with no verdict at all, so it holds up nobody
+else's approval either (issue #346).
 """
 
 from __future__ import annotations
@@ -102,7 +103,26 @@ class TestWhatReplacesWhat:
         """
         found = latest_verdicts([a_review(1, "dismissed"), a_review(2, "commented")])
 
-        assert found == {"monalisa": "dismissed"}
+        assert found == {}
+
+    def test_a_dismissal_leaves_everybody_elses_verdict(self) -> None:
+        """Issue #346. Left as a verdict, it kept the round from finishing until its author came
+        back, however many others approved. A review is often dismissed because they will not."""
+        found = latest_verdicts([a_review(1, "dismissed", "alice"), a_review(2, "approved")])
+
+        assert found == {"monalisa": "approved"}
+
+    def test_a_dismissal_does_not_bring_back_what_it_replaced(self) -> None:
+        """The later review is what they last said. With it gone they have said nothing, and not
+        the thing they had already changed their mind about."""
+        found = latest_verdicts([a_review(1, "approved"), a_review(2, "dismissed")])
+
+        assert found == {}
+
+    def test_a_verdict_after_a_dismissal_counts(self) -> None:
+        found = latest_verdicts([a_review(1, "dismissed"), a_review(2, "changes_requested")])
+
+        assert found == {"monalisa": "changes_requested"}
 
     def test_the_order_is_the_id_and_not_the_order_they_arrived(self) -> None:
         """GitHub documents chronological order but does not promise it, and a review's id is

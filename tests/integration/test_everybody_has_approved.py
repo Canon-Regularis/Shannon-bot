@@ -510,6 +510,41 @@ class TestAnotherRoundOnOneCommit:
             == 2
         )
 
+    async def test_a_dismissed_review_does_not_hold_up_somebody_elses(
+        self,
+        tracked: tuple[DeliveryClient, FakeGitHubClient],
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        threads: FakeThreadGateway,
+    ) -> None:
+        """GitHub counts a dismissed review for nothing, so the approval beside it is every one
+        there is. Its author may never be back to give another."""
+        _, github = tracked
+
+        assert (
+            await self._rounds(
+                github,
+                db_sessionmaker,
+                threads,
+                [a_review(1, "APPROVED", "alice")],
+                [a_review(1, "DISMISSED", "alice"), a_review(2, "APPROVED")],
+            )
+            == 2
+        )
+
+        assert "1 review" in [body for body in said(threads) if HEADING in body][-1]
+
+    async def test_every_review_dismissed_says_nothing(
+        self,
+        tracked: tuple[DeliveryClient, FakeGitHubClient],
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        threads: FakeThreadGateway,
+    ) -> None:
+        """An approval dismissed before its delivery was handled: nobody approves any more, and
+        no verdict left is not everybody approving."""
+        _, github = tracked
+
+        assert await self._rounds(github, db_sessionmaker, threads, [a_review(1, "DISMISSED")]) == 0
+
     async def test_two_approvals_with_nothing_taken_back_are_one_round(
         self,
         tracked: tuple[DeliveryClient, FakeGitHubClient],
