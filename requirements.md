@@ -543,10 +543,10 @@ something needed it:
 - `user_links` holds the pairing of a GitHub login with a Discord account. Pinging needs it before
   any assignment row exists.
 - `mirrored_notes` records every one-time line already posted into a thread: comments and reviews,
-  and also the lines for commits, force pushes, labels, state changes, draft switches, CI results
-  and the all-approved round-up. The delivery queue is at-least-once, so a delivery can be handled
-  twice. Posting into a thread is the one step that cannot be undone, so the bot claims the line
-  here first.
+  and also the lines for commits, force pushes, labels, state changes, draft switches, CI results,
+  dismissed reviews and the all-approved round-up. The delivery queue is at-least-once, so a
+  delivery can be handled twice. Posting into a thread is the one step that cannot be undone, so
+  the bot claims the line here first.
 - `muted_members`, `board_authorizations`, `team_links`, `github_installations`,
   `identity_verifications`, `verified_identities`, `logged_conversations`, `logged_messages` and
   `reminders`.
