@@ -50,6 +50,7 @@ from shannon.services.changes_requested import (
     named,
 )
 from tests.fakes.github import FakeGitHubClient
+from tests.fakes.landed import FakeLanded
 
 REPO = RepositorySnapshot(
     github_repo_id=1,
@@ -135,8 +136,12 @@ def asked_of(note: ItemNote) -> ChangesAsked:
     return note.changes_asked
 
 
-def changes(github: FakeGitHubClient, *, now: datetime = NOW) -> ChangesRequested:
-    return ChangesRequested(github, read_within=READ_WITHIN, now=lambda: now)
+def changes(
+    github: FakeGitHubClient, *, now: datetime = NOW, landed: FakeLanded | None = None
+) -> ChangesRequested:
+    return ChangesRequested(
+        github, landed=landed or FakeLanded(), read_within=READ_WITHIN, now=lambda: now
+    )
 
 
 def two_files() -> FakeGitHubClient:
@@ -303,6 +308,124 @@ class TestTheLinesFitTheMessage:
             BlockKind.BODY,
             BlockKind.FOOTNOTE,
         ]
+
+
+class TestWhatLandedWithALayerBelow:
+    """Issue #349. The first two commits came with #5, which is merged and still on the list."""
+
+    async def test_its_authors_are_not_in_the_one_line(self) -> None:
+        landed = FakeLanded({FIRST.sha: 5, SECOND.sha: 5})
+
+        asked = asked_of(await changes(github_with(), landed=landed).answering(REVIEW))
+
+        assert asked == ChangesAsked(everyone=(OCTOCAT, DEFUNKT))
+
+    async def test_a_file_both_touched_names_only_this_one_s_authors(self) -> None:
+        landed = FakeLanded({FIRST.sha: 5, SECOND.sha: 5})
+
+        asked = asked_of(await changes(two_files(), landed=landed).answering(REVIEW))
+
+        assert asked.files == (
+            FileAuthors("shannon/hook.py", (DEFUNKT,)),
+            FileAuthors("README.md", (OCTOCAT,), came_with=5),
+        )
+        assert asked.rung == (DEFUNKT, OCTOCAT)
+
+    async def test_the_newest_layer_on_the_file_is_the_one_named(self) -> None:
+        github = github_with(comments=[comment(11, "a.py")], files={"a.py": [SECOND, FIRST]})
+        landed = FakeLanded({FIRST.sha: 5, SECOND.sha: 6})
+
+        asked = asked_of(await changes(github, landed=landed).answering(REVIEW))
+
+        assert asked.files == (FileAuthors("a.py", (OCTOCAT,), came_with=6),)
+
+    async def test_with_no_account_to_ask_it_still_says_where_the_file_is_from(self) -> None:
+        github = github_with(comments=[comment(11, "a.py")], files={"a.py": [SECOND]})
+        review = replace(REVIEW, pull_request_author=None)
+
+        asked = asked_of(
+            await changes(github, landed=FakeLanded({SECOND.sha: 5})).answering(review)
+        )
+
+        assert asked.files == (FileAuthors("a.py", came_with=5),)
+
+    @pytest.mark.parametrize(
+        ("own", "expected"),
+        [
+            pytest.param(MERGED, FileAuthors("a.py", (OCTOCAT,), came_with=5), id="a merge"),
+            pytest.param(NOBODYS, FileAuthors("a.py"), id="one with no account"),
+        ],
+    )
+    async def test_a_commit_of_its_own_that_names_nobody(
+        self, own: CommitRef, expected: FileAuthors
+    ) -> None:
+        """A merge brought the file along. A commit with no account behind it changed it here."""
+        github = github_with(comments=[comment(11, "a.py")], files={"a.py": [own, SECOND]})
+
+        asked = asked_of(
+            await changes(github, landed=FakeLanded({SECOND.sha: 5})).answering(REVIEW)
+        )
+
+        assert asked.files == (expected,)
+
+    async def test_a_review_on_a_commit_that_landed_still_goes_by_file(self) -> None:
+        """It is on the list, so it is no force-push."""
+        github = github_with(
+            comments=[comment(11, "a.py")], files={"a.py": [SECOND]}, at=SECOND.sha
+        )
+        review = replace(REVIEW, commit_id=SECOND.sha)
+
+        asked = asked_of(
+            await changes(github, landed=FakeLanded({SECOND.sha: 5})).answering(review)
+        )
+
+        assert asked.files == (FileAuthors("a.py", (OCTOCAT,), came_with=5),)
+
+    async def test_nothing_is_asked_of_a_review_that_asks_no_changes(self) -> None:
+        landed = FakeLanded({FIRST.sha: 5})
+
+        await changes(two_files(), landed=landed).answering(replace(REVIEW, state="approved"))
+
+        assert (landed.below_calls, landed.commit_calls) == ([], [])
+
+    async def test_nothing_is_read_where_github_listed_no_commits(self) -> None:
+        landed = FakeLanded({FIRST.sha: 5})
+
+        await changes(github_with(commits=None), landed=landed).answering(REVIEW)
+
+        assert landed.commit_calls == []
+
+    async def test_a_young_review_waits_for_it_and_an_old_one_names_everybody(self) -> None:
+        landed = FakeLanded({FIRST.sha: 5, SECOND.sha: 5})
+        landed.error = GitHubUnavailableError("GitHub is down")
+
+        with pytest.raises(GitHubUnavailableError):
+            await changes(two_files(), landed=landed).answering(REVIEW)
+        asked = asked_of(await changes(two_files(), landed=landed, now=LATER).answering(REVIEW))
+
+        assert asked == ChangesAsked(everyone=(OCTOCAT, HUBOT, DEFUNKT))
+
+    async def test_an_old_review_uses_what_was_read_before_github_went(self) -> None:
+        github = two_files()
+        github.review_comment_error = GitHubUnavailableError("GitHub is down")
+
+        asked = asked_of(
+            await changes(github, now=LATER, landed=FakeLanded({SECOND.sha: 5})).answering(REVIEW)
+        )
+
+        assert asked == ChangesAsked(everyone=(OCTOCAT, DEFUNKT))
+
+    def test_its_line_stays_inside_the_message_like_any_other(self) -> None:
+        made = [
+            FileAuthors(longest_path(file), (Actor(login(file)),), came_with=1234567)
+            for file in range(10)
+        ]
+
+        asked = named(made)
+
+        assert file_lines_width(asked) <= FILE_LINES_BUDGET
+        assert asked.files == tuple(made[: len(asked.files)])
+        assert len(asked.files) + asked.more_files == 10
 
 
 class TestAReviewThatAsksNoChanges:
@@ -654,7 +777,10 @@ class TestWhenGitHubCannotBeReached:
 
     async def test_a_young_review_waits_for_a_read_that_runs_out_of_time(self) -> None:
         reviews = ChangesRequested(
-            slow_files(), read_within=timedelta(milliseconds=10), now=lambda: NOW
+            slow_files(),
+            landed=FakeLanded(),
+            read_within=timedelta(milliseconds=10),
+            now=lambda: NOW,
         )
 
         with pytest.raises(TimeoutError):
@@ -698,7 +824,10 @@ class TestWhenGitHubCannotBeReached:
     async def test_an_old_review_whose_read_ran_out_of_time_names_everybody(self) -> None:
         """The commits that came back before the time ran out are still used."""
         reviews = ChangesRequested(
-            slow_files(), read_within=timedelta(milliseconds=10), now=lambda: LATER
+            slow_files(),
+            landed=FakeLanded(),
+            read_within=timedelta(milliseconds=10),
+            now=lambda: LATER,
         )
 
         asked = asked_of(await reviews.answering(REVIEW))

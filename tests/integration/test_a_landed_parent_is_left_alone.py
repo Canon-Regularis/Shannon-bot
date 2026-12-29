@@ -14,9 +14,10 @@ import pytest
 import pytest_asyncio
 
 from shannon.db.stores.user_links import UserLinkStore
-from shannon.domain.models import Actor, CheckRun, CommitRef
+from shannon.domain.models import Actor, CheckRun, CommitRef, ReviewCommentSnapshot
 from shannon.domain.stacks import StackPullRequest, StackSnapshot
 from shannon.github.errors import GitHubUnavailableError
+from shannon.github.webhooks.review_comments import parse_review_comment_event
 from tests.support import github_payloads as payloads
 from tests.support.layers import MERGED, REPO_FULL, Layers
 from tests.support.stack import deliver
@@ -30,6 +31,8 @@ DISCORD = {"octocat": 707, "alice": 808, "bob": 909}
 # What `Layers` gives every pull request as its head.
 HEAD = "c" * 40
 PARENTS = "a" * 40
+HOOK = "hook.py"
+LOCK = "lock.py"
 
 
 def commit(sha: str, login: str) -> CommitRef:
@@ -81,6 +84,24 @@ async def checked(layers: Layers, delivery: str = "ci", **kwargs: Any) -> None:
         delivery=delivery,
         **kwargs,
     )
+
+
+async def reviewed(layers: Layers, *paths: str, delivery: str = "r1") -> None:
+    """monalisa asks for changes on #9, with a comment on each of these files."""
+    comments = []
+    for index, path in enumerate(paths):
+        event = payloads.pull_request_review_comment_event(
+            id=100 + index, path=path, pull_request_review_id=payloads.REVIEW_ID
+        )
+        snapshot = parse_review_comment_event("created", event)
+        assert isinstance(snapshot, ReviewCommentSnapshot)
+        comments.append(snapshot)
+    layers.github.review_comments[(REPO_FULL, 9)] = comments
+    review = payloads.pull_request_review_event(
+        state="changes_requested", body="Two things.", commit_id=HEAD
+    )
+    review["pull_request"] = payloads.pull_request(number=9, id=payloads.PR_ID + 9)
+    await deliver(layers.client, "pull_request_review", review, delivery=delivery)
 
 
 def last(layers: Layers) -> tuple[str, object]:
@@ -140,6 +161,16 @@ class TestACheckResult:
 
         assert last(child)[1] == rung("octocat", "alice")
         assert read_of(child, 7) == 0
+
+    async def test_the_parent_s_list_is_read_once(self, child: Layers) -> None:
+        """The check result and the review share it, since a merged list changes no more."""
+        await landed(child)
+
+        await checked(child)
+        await reviewed(child)
+
+        assert read_of(child, 7) == 1
+        assert read_of(child, 9) == 2
 
     async def test_nor_is_it_read_where_github_lists_nothing_on_the_child(
         self, child: Layers
@@ -212,3 +243,29 @@ class TestACheckResult:
         await child.client.drain()
 
         assert last(child)[1] == rung("octocat", "alice")
+
+
+class TestAReviewAskingForChanges:
+    async def test_one_line_names_nobody_who_only_wrote_the_parent(self, child: Layers) -> None:
+        await landed(child)
+
+        await reviewed(child)
+
+        content, notify = last(child)
+        assert "requested changes from <@707>, <@808> <t:" in content
+        assert notify == rung("octocat", "alice")
+
+    async def test_a_file_only_the_parent_touched_is_the_child_s_author_s_now(
+        self, child: Layers
+    ) -> None:
+        await landed(child)
+        child.github.file_history[(REPO_FULL, HEAD, HOOK)] = [ALICES, BOBS]
+        child.github.file_history[(REPO_FULL, HEAD, LOCK)] = [BOBS]
+
+        await reviewed(child, HOOK, LOCK)
+
+        content, notify = last(child)
+        assert "`hook.py` made by author <@808>\n" in content
+        assert "`lock.py` came with #7, which has merged. For <@707>" in content
+        assert "<@909>" not in content
+        assert notify == rung("octocat", "alice")
