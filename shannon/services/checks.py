@@ -28,6 +28,7 @@ from shannon.github.client import ReadsWhoWroteIt
 from shannon.github.webhooks.checks import CheckSuiteEvent
 from shannon.github.webhooks.events import EventHandler, WebhookOutcome
 from shannon.services.audience import everyone_who_worked_on_it, reachable
+from shannon.services.landed import KnowsWhatLanded, without
 from shannon.services.locating import ItemInThread, in_its_thread
 from shannon.services.sync.announcements import ClaimedLine, PostsAndKnowsItsServers
 from shannon.services.sync.shutting import KeepsThreadsShut
@@ -89,12 +90,14 @@ class CheckSuiteAnnouncer:
         threads: PostsAndKnowsItsServers,
         github: ReadsChecksAndItems,
         *,
+        landed: KnowsWhatLanded,
         render: Renders,
         shut_again: KeepsThreadsShut,
     ) -> None:
         self._sessionmaker = sessionmaker
         self._line = ClaimedLine(sessionmaker, threads, shut_again)
         self._github = github
+        self._landed = landed
         self._render = render
         self._said_it_is_working = False
 
@@ -167,7 +170,7 @@ class CheckSuiteAnnouncer:
         return await self._say(event, item, report, found, number)
 
     async def _audience_for(self, item: PullRequestSnapshot, number: int) -> tuple[Actor, ...]:
-        """Everybody this result is news to, and the one read that finds them.
+        """Everybody this result is news to, and the reads that find them.
 
         Asked AFTER the report, not before. A repository running several workflows gets a suite
         from each, and most of those are refused for a run still pending, so the commonest delivery
@@ -190,6 +193,10 @@ class CheckSuiteAnnouncer:
         # losing the message. Anything worse than a 404 is raised by the client and carried out of
         # here to the retry: the claim `say_once` takes would make a narrowed audience PERMANENT
         # for this set of runs, so being late is cheaper than being quietly incomplete.
+        if commits:
+            # The authors of a layer below that has merged have nothing left to do here (#349).
+            below = await self._landed.below(item.repository, number)
+            commits = without(commits, await self._landed.commits_of(item.repository, below))
         return everyone_who_worked_on_it(item, commits or ())
 
     async def _locate(self, event: CheckSuiteEvent, number: int) -> ItemInThread | None:

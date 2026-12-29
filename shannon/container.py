@@ -91,6 +91,7 @@ from shannon.services.installations import (
     InstallationDirectory,
     build_installation_handler,
 )
+from shannon.services.landed import LandedBelow
 from shannon.services.linking import TeamLinkingService, UserLinkingService
 from shannon.services.mentions import MentionPreferences
 from shannon.services.notes import ItemNoteMirror, build_note_handler
@@ -510,6 +511,8 @@ def _event_router(
     # thread: Discord takes no message into an archived one, so a comment on a closed issue and
     # the closing header itself both leave the thread open behind them unless it is shut again.
     shut_again = KeepsThreadsShut(sessionmaker, threads)
+    # What GitHub listed for a merged layer is kept in it. Issue #349.
+    landed = LandedBelow(sessionmaker, github)
 
     comments = ItemNoteMirror(
         sessionmaker,
@@ -682,6 +685,7 @@ def _event_router(
                 sessionmaker,
                 threads,
                 github,
+                landed=landed,
                 render=format_check_results,
                 shut_again=shut_again,
             ),
