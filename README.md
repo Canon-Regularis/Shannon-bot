@@ -356,7 +356,9 @@ that one has merged.
   subject, and its message capped at 250 characters. Under them: its short hash, linking to the
   commit, with the additions, deletions and files changed.
 - Ten per push, newest first, with a footnote counting any left over.
-- Merge commits and commits somebody else wrote are skipped, so pulling main in says nothing.
+- Merge commits and commits somebody else wrote are skipped.
+- Merging the base branch in, or pressing "Update branch", announces none of the base's commits,
+  whoever wrote them. Work of your own pushed with the merge is still announced.
 - A force push posts one message saying it was force-pushed instead. It names the head it
   replaced and the new head, each linked. Every commit on a rewritten branch has a new hash, and
   would otherwise read as work nobody had just done.
@@ -1601,8 +1603,17 @@ refusing on it would take away mentions that work.
 thread that asked for commit lines. Merging a branch that carries your own earlier work lands that
 commit again somewhere else.
 
-- Why it is not fixed: to suppress it, the bot would have to ask GitHub, for each commit, whether
-  the default branch already has it. That triples what a push costs, to hide something true.
+- The pull request's own base branch is the exception. The bot asks GitHub once which commits the
+  pull request has and its base does not, and announces no others. It asks only when a push holds a
+  merge and something to announce, or has more than the 250 commits GitHub lists.
+- The base cannot always tell. Its commits by whoever pushed, and those with no GitHub account, are
+  still announced when:
+  - its branch is gone
+  - it already has the push, because the pull request was merged first
+  - the pull request has more than 250 commits
+- A pull request stacked on another has that one's branch as its base. Merging `main` straight into
+  it still announces those commits of `main`, unless the branch below has them too.
+- Why other branches are not left out: the work is new to that pull request, so the line is true.
 - A rebase is a different case, and it is handled. Every commit on a rewritten branch has a new
   hash, so the thread says the branch was force-pushed instead of announcing every commit again.
 
