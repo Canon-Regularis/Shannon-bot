@@ -567,8 +567,8 @@ def _event_router(
     # action, which is the first thing it checks. The ready line is in the same position for the
     # same reason, and checks the same thing first.
     # Issue #155. Built once and hung off both routes: an approval arrives on the review one
-    # and a withdrawn request on this one, and they share the claim on the head they agreed on,
-    # so whichever moment comes second finds it taken.
+    # and a withdrawn request on this one, and they share the claim on a round of approvals, so
+    # whichever moment comes second in one finds it taken.
     approved = EveryoneApprovedLine(
         sessionmaker,
         threads,

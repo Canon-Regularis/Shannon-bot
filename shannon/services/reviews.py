@@ -144,6 +144,30 @@ def latest_verdicts(reviews: Sequence[ReviewSnapshot]) -> dict[str, str]:
     return latest
 
 
+# What takes an approval back with no push. Dismissing a review rewrites its row, and asking for
+# changes adds one that stays as it is after the same person approves.
+_TAKES_ONE_BACK = frozenset({"dismissed", "changes_requested"})
+
+
+def approval_round(head_sha: str, reviews: Sequence[ReviewSnapshot]) -> str:
+    """The key a round of approvals is claimed under: the commit, and how many of the pull
+    request's reviews were dismissed or asked for changes.
+
+    Issue #346. An approval can be taken back and given again without a push, and the author has
+    to be told again, so the commit alone is one key for more than one round. Counted off the
+    reviews already read rather than kept: nothing here hears of a dismissal. With none, the key
+    is the one used before rounds were counted, so a claim already stored still holds.
+
+    Every such review counts, on whatever commit it was made and with its account gone or not, so
+    the number never goes down. No later round on a commit finds an earlier one's key, unless the
+    branch left that commit and was pushed back to it. The price is a round-up said once more than
+    it had to be, when an approval its author has since replaced is dismissed and somebody then
+    approves again.
+    """
+    taken_back = sum(review.verdict in _TAKES_ONE_BACK for review in reviews)
+    return f"approved:{head_sha}:{taken_back}" if taken_back else f"approved:{head_sha}"
+
+
 class ReadsAPullRequestAndItsReviews(Protocol):
     """The two questions the approval round-up asks GitHub, and nothing else.
 
@@ -243,8 +267,8 @@ class EveryoneApprovedLine:
         — but an issue has no review requests to withdraw, so an action check that passed would
         already have proved the type, and a second `if` would be an arm nothing could reach.
 
-        No claim of its own: this shares `approved:{head_sha}` with the review route, so whichever
-        of the two gets there first is the one that speaks and the other finds it taken.
+        No claim of its own: this shares the round's key with the review route, so whichever of
+        the two gets there first is the one that speaks and the other finds it taken.
         """
         if arrival.action != "review_request_removed" or not isinstance(
             arrival.snapshot, PullRequestSnapshot
@@ -290,9 +314,8 @@ class EveryoneApprovedLine:
             # one is finished either way, and posting reopens an archived thread.
             return
         if not item.head_sha:
-            # The claim would become the constant `approved:`, which is one claim for the whole
-            # life of the item: it would announce once and then stay silent for every later
-            # round, permanently, with nothing saying why.
+            # The claim would name no commit, so a round after a push would find the one before
+            # it holding the key and stay silent, with nothing saying why.
             logger.warning(
                 "%s#%s has no head commit, so its approvals are not announced",
                 repository.full_name,
@@ -322,7 +345,7 @@ class EveryoneApprovedLine:
             # diverge whenever somebody approves a commit the branch has moved past, and keying
             # on the review's would announce twice for one agreed state and claim a head nobody
             # is on.
-            note_key=f"approved:{item.head_sha}",
+            note_key=approval_round(item.head_sha, reviews),
             panel=self._render(
                 len(latest),
                 people=people,
