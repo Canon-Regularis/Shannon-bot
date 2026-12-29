@@ -9844,3 +9844,32 @@ feature end to end rather than assuming a predecessor the file never recorded.
   message once.
 - **Tests.** Each way to lose an approval and get it back on one commit, a new base in between, a
   round handled twice and from both of its triggers, and a claim stored by the build before.
+
+## A dismissed review is said in its thread
+
+- **The thread went on showing a dismissed review as it was** (#348). The approval or the request
+  for changes stayed there as a message, and nothing said that it no longer counted.
+- **It now gets a line under it**: `bob dismissed alice's request for changes`, with the reason and
+  a link back. It rings nobody, and it is said once per review. The message the review went out as
+  is not touched.
+- **"Approved" follows when that was the last thing in the way.** With a request for changes
+  dismissed and everybody left approving, the author and the assignees are told at once. Before,
+  nothing was said until somebody approved again. A dismissed approval never does this.
+- **One read from GitHub per dismissal,** of the pull request's events, because the webhook says
+  neither what the review was nor why it was dismissed. A dismissed request for changes also makes
+  the reads behind "Approved". If GitHub cannot be reached, or does not list the dismissal yet, the
+  line waits up to half an hour, then goes out without either.
+- **`/track comments off` stops the line** and `/track approvals off` stops "Approved", each on its
+  own. With both off, GitHub is not asked.
+- **An edit to a review that was dismissed** now reads `alice left a since-dismissed review`. It read
+  "dismissed a review", which named the wrong person.
+- **Not known.** GitHub does not document whether it also sends a dismissal when a push makes an
+  approval stale. If it does, one push can post one line for each approval it dismissed, worded
+  `alice's approval was dismissed by a new commit`. If it does not, nothing is said there, as
+  before.
+- **For whoever deploys it.** Nothing. The App's permissions and events stay as they are, and
+  reviews dismissed before this get no line.
+- **Tests.** The read, over pages and malformed rows; each wording, with accounts that are gone and
+  mentions in the reason; each `/track` switch alone; GitHub down, slow, refusing and not listing it
+  yet; and the round-up after a request for changes, after an approval, and with somebody else still
+  asking for changes.
