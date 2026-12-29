@@ -49,6 +49,10 @@ logger = logging.getLogger(__name__)
 # rather than not at all; short enough that a real outage costs the ping and not the note, which
 # waits for nothing past this. Named for the reply, which waited first, and read when it is needed
 # rather than bound at construction, so a test can move it.
+#
+# A dismissed review waits as long (#348), counted from the pull request's last change because its
+# delivery has no time of its own. It rings nobody: giving up costs it what the review was, and the
+# "Approved" that may have been owed after it.
 REPLY_WAITS_FOR_GITHUB = timedelta(minutes=30)
 
 
@@ -58,7 +62,8 @@ def still_worth_waiting_for(created_at: datetime | None, now: datetime) -> bool:
     A function of its own rather than a method, because a reply on a diff is no longer the only
     note that waits for a read: a review asking for changes asks GitHub who made the files it is
     about (issue #263), and an outage there is weighed on the same clock for the same reason - the
-    ping is worth a retry, the note is not worth losing.
+    ping is worth a retry, the note is not worth losing. The line about a dismissed review asks what
+    the review was, and is weighed the same way (issue #348).
 
     A note GitHub gave no time for is treated as old: waiting on a clock that cannot be read is the
     one way here to lose the note rather than the ping.
