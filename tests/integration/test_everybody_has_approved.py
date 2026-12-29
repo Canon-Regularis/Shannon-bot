@@ -24,7 +24,8 @@ import pytest_asyncio
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from shannon.db.models import MirroredNote
+from shannon.db.models import MirroredNote, TrackedItem
+from shannon.db.stores.user_links import UserLinkStore
 from shannon.discord_bot.errors import DiscordGatewayError, DiscordPermissionError
 from shannon.discord_bot.formatting import format_everyone_approved, format_review
 from shannon.domain.errors import PermanentError
@@ -330,8 +331,8 @@ class TestWhenItStaysQuiet:
         db_session: AsyncSession,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """The claim would become the constant `approved:`, which is one claim for the whole life
-        of the item: it would announce once and then stay silent for every later round."""
+        """The claim would name no commit, so a round after a push would find the one before it
+        holding the key and stay silent."""
         _, github = tracked
         github.pull_requests[(REPO_FULL, 7)] = a_github(head={"ref": "feature"}).pull_requests[
             (REPO_FULL, 7)
@@ -399,6 +400,213 @@ class TestItSaysItOnce:
         await handler("submitted", payloads.pull_request_review_event(id=999))
 
         assert len([body for body in said(threads) if HEADING in body]) == 2
+
+
+class TestAnotherRoundOnOneCommit:
+    """An approval taken back and given again with no push between. Issue #346.
+
+    The author was told the reviewing was done, then it was not, and the approval that made it so
+    again found the commit's one claim used up.
+    """
+
+    async def _rounds(
+        self,
+        github: FakeGitHubClient,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        threads: FakeThreadGateway,
+        *rounds: list[ReviewSnapshot],
+    ) -> int:
+        """An approval delivered over each list of reviews in turn, and how often it was said."""
+        handler = handler_over(db_sessionmaker, threads, github)
+        for number, reviews in enumerate(rounds, start=1):
+            github.reviews[(REPO_FULL, 7)] = reviews
+            await handler("submitted", payloads.pull_request_review_event(id=900 + number))
+        return len([body for body in said(threads) if HEADING in body])
+
+    @pytest.mark.parametrize("lost", ["DISMISSED", "CHANGES_REQUESTED"])
+    async def test_an_approval_lost_and_given_again_is_said_again(
+        self,
+        tracked: tuple[DeliveryClient, FakeGitHubClient],
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        threads: FakeThreadGateway,
+        lost: str,
+    ) -> None:
+        """Dismissing rewrites the approval in place; asking for changes is a review of its own."""
+        _, github = tracked
+        after = {
+            "DISMISSED": [a_review(1, "DISMISSED"), a_review(3, "APPROVED")],
+            "CHANGES_REQUESTED": [
+                a_review(1, "APPROVED"),
+                a_review(2, "CHANGES_REQUESTED"),
+                a_review(3, "APPROVED"),
+            ],
+        }[lost]
+
+        assert (
+            await self._rounds(github, db_sessionmaker, threads, [a_review(1, "APPROVED")], after)
+            == 2
+        )
+
+    async def test_the_new_round_rings_the_same_people(
+        self,
+        tracked: tuple[DeliveryClient, FakeGitHubClient],
+        db_session: AsyncSession,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        threads: FakeThreadGateway,
+    ) -> None:
+        """The author and the assignee. It waits on them again, which is the whole reason to say
+        it a second time."""
+        _, github = tracked
+        links = UserLinkStore(db_session)
+        for login, github_user_id, discord_user_id in (
+            ("octocat", 583231, 707),
+            ("hubot", 100, 808),
+        ):
+            await links.link(
+                guild_id=1,
+                github_username=login,
+                github_user_id=github_user_id,
+                discord_user_id=discord_user_id,
+            )
+        await db_session.commit()
+
+        await self._rounds(
+            github,
+            db_sessionmaker,
+            threads,
+            [a_review(1, "APPROVED")],
+            [a_review(1, "DISMISSED"), a_review(2, "APPROVED")],
+        )
+
+        rung = [
+            (body, notify)
+            for kind, _, body, notify in threads.allowed
+            if kind == "post" and HEADING in body
+        ]
+        assert [notify for _, notify in rung] == [(707, 808), (707, 808)]
+        assert all("<@707>" in body and "<@808>" in body for body, _ in rung)
+
+    async def test_a_round_on_a_new_base_is_said(
+        self,
+        tracked: tuple[DeliveryClient, FakeGitHubClient],
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        threads: FakeThreadGateway,
+    ) -> None:
+        """GitHub moves a layer onto the merged one's base with its head as it was, and may then
+        dismiss an approval as stale."""
+        _, github = tracked
+        await self._rounds(github, db_sessionmaker, threads, [a_review(1, "APPROVED")])
+        github.pull_requests[(REPO_FULL, 7)] = a_github(
+            base={"ref": "develop", "sha": OTHER_SHA}
+        ).pull_requests[(REPO_FULL, 7)]
+
+        assert (
+            await self._rounds(
+                github,
+                db_sessionmaker,
+                threads,
+                [a_review(1, "DISMISSED"), a_review(2, "APPROVED")],
+            )
+            == 2
+        )
+
+    async def test_a_dismissed_review_does_not_hold_up_somebody_elses(
+        self,
+        tracked: tuple[DeliveryClient, FakeGitHubClient],
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        threads: FakeThreadGateway,
+    ) -> None:
+        """GitHub counts a dismissed review for nothing, so the approval beside it is every one
+        there is. Its author may never be back to give another."""
+        _, github = tracked
+
+        assert (
+            await self._rounds(
+                github,
+                db_sessionmaker,
+                threads,
+                [a_review(1, "APPROVED", "alice")],
+                [a_review(1, "DISMISSED", "alice"), a_review(2, "APPROVED")],
+            )
+            == 2
+        )
+
+        assert "1 review" in [body for body in said(threads) if HEADING in body][-1]
+
+    async def test_every_review_dismissed_says_nothing(
+        self,
+        tracked: tuple[DeliveryClient, FakeGitHubClient],
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        threads: FakeThreadGateway,
+    ) -> None:
+        """An approval dismissed before its delivery was handled: nobody approves any more, and
+        no verdict left is not everybody approving."""
+        _, github = tracked
+
+        assert await self._rounds(github, db_sessionmaker, threads, [a_review(1, "DISMISSED")]) == 0
+
+    async def test_two_approvals_with_nothing_taken_back_are_one_round(
+        self,
+        tracked: tuple[DeliveryClient, FakeGitHubClient],
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        threads: FakeThreadGateway,
+    ) -> None:
+        _, github = tracked
+
+        assert (
+            await self._rounds(
+                github,
+                db_sessionmaker,
+                threads,
+                [a_review(1, "APPROVED")],
+                [a_review(1, "APPROVED"), a_review(2, "APPROVED")],
+            )
+            == 1
+        )
+
+    async def test_the_new_round_is_said_once_too(
+        self,
+        tracked: tuple[DeliveryClient, FakeGitHubClient],
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        threads: FakeThreadGateway,
+    ) -> None:
+        """Handled twice, and a stale request withdrawn after it: one claim holds all three."""
+        _, github = tracked
+        again = [a_review(1, "DISMISSED"), a_review(2, "APPROVED")]
+        await self._rounds(
+            github, db_sessionmaker, threads, [a_review(1, "APPROVED")], again, again
+        )
+
+        await line_over(db_sessionmaker, threads, github).say(
+            Arrival(
+                action="review_request_removed",
+                snapshot=github.pull_requests[(REPO_FULL, 7)],
+                payload=payloads.pull_request_event("review_request_removed"),
+                tracked_item_id=1,
+                thread_id=1,
+                guild_id=1,
+                arrived=1,
+            )
+        )
+
+        assert len([body for body in said(threads) if HEADING in body]) == 2
+
+    async def test_a_claim_from_before_rounds_were_counted_still_holds(
+        self,
+        tracked: tuple[DeliveryClient, FakeGitHubClient],
+        db_session: AsyncSession,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        threads: FakeThreadGateway,
+    ) -> None:
+        """Deploying this says nothing again on a commit that was announced and lost nothing."""
+        _, github = tracked
+        item = await db_session.scalar(select(TrackedItem))
+        assert item is not None
+        head = github.pull_requests[(REPO_FULL, 7)].head_sha
+        db_session.add(MirroredNote(tracked_item_id=item.id, note_key=f"approved:{head}"))
+        await db_session.commit()
+
+        assert await self._rounds(github, db_sessionmaker, threads, [a_review(1, "APPROVED")]) == 0
 
 
 class TestBeingOutOfTheServerForTheRoundUp:
@@ -551,6 +759,22 @@ class TestTheOtherMomentItBecomesTrue:
         await line_over(db_sessionmaker, threads, github).say(self._arrival(github))
 
         assert any(HEADING in body for body in said(threads))
+
+    async def test_withdrawing_the_last_request_says_a_second_round(
+        self,
+        tracked: tuple[DeliveryClient, FakeGitHubClient],
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        threads: FakeThreadGateway,
+    ) -> None:
+        """An approval was lost and given again while somebody else was asked. Issue #346."""
+        _, github = tracked
+        line = line_over(db_sessionmaker, threads, github)
+        await line.say(self._arrival(github))
+        github.reviews[(REPO_FULL, 7)] = [a_review(1, "DISMISSED"), a_review(2, "APPROVED")]
+
+        await line.say(self._arrival(github))
+
+        assert len([body for body in said(threads) if HEADING in body]) == 2
 
     async def test_withdrawing_one_of_several_says_nothing(
         self,
