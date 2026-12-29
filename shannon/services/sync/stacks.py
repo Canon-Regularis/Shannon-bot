@@ -8,18 +8,20 @@ GitHub's current answer with the rows.
 
 Pull requests stacked by hand, each on the branch of the one below, have no stack on GitHub to
 read. Every lifecycle delivery of any pull request works those chains out from the rows instead,
-after the stacks. The two never mix: a row GitHub has in a stack is in no chain, and nothing about
-a GitHub stack is decided from the rows. And two things need neither: a pull request given another
-base says so, and one whose branch another was merged into hears it.
+after the stacks. GitHub is asked one thing for them, where the rows cannot say it: whether a layer
+has merged that the one above it is no longer on (#347). The two never mix: a row GitHub has in a
+stack is in no chain, and nothing about a GitHub stack is decided from the rows. And two things need
+neither: a pull request given another base says so, and one whose branch another was merged into
+hears it.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator, Collection, Iterable, Sequence
+from collections.abc import AsyncGenerator, Collection, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Protocol
 
@@ -30,9 +32,9 @@ from shannon.db.locks import hold_stack
 from shannon.db.stores.pull_request_stacks import PullRequestStackStore
 from shannon.discord_bot.errors import DiscordGatewayError, ThreadNotFoundError
 from shannon.discord_bot.panels import Panel
-from shannon.domain.chains import chain_plan
+from shannon.domain.chains import chain_plan, in_doubt
 from shannon.domain.errors import PermanentError, ShannonError
-from shannon.domain.models import PullRequestSnapshot
+from shannon.domain.models import PullRequestSnapshot, RepositorySnapshot
 from shannon.domain.stacks import (
     STACK_ACTIONS,
     Delivered,
@@ -51,6 +53,7 @@ from shannon.domain.tracking import TrackedEvent
 from shannon.github import mapping
 from shannon.github.client import ReadsStacks
 from shannon.github.errors import GitHubError, GitHubRateLimitError, GitHubUnavailableError
+from shannon.github.transport import reads_cut_off_after
 from shannon.services.sync.announcements import Arrival, ClaimedLine
 from shannon.services.sync.one_at_a_time import item_waits_end_by
 from shannon.services.sync.staleness import is_superseded
@@ -81,6 +84,11 @@ REDRAW_ITEM_WAIT_SECONDS = 2.0
 # edit in Discord) is left to `DEADLINE_MARGIN_SECONDS`.
 REDRAW_FETCH_SECONDS = 5.0
 REDRAW_ROOM_SECONDS = REDRAW_FETCH_SECONDS + REDRAW_ITEM_WAIT_SECONDS
+
+# How long one delivery may spend in all asking GitHub whether layers of the chains have merged
+# (#347), cut off the way a redraw's read is. It asks about one pull request, or a few where several
+# merges are still on their way, one after another.
+CHAIN_READ_SECONDS = 10.0
 
 # How long before a delivery's deadline every wait in Postgres has to be over. The handler's
 # clock starts a moment after the worker's, and a write still runs after a wait.
@@ -184,6 +192,12 @@ class StackLock:
             yield
 
 
+class ReadsStacksAndLayers(ReadsStacks, Protocol):
+    """The two reads this line makes: a stack GitHub keeps, and one layer of a chain it does not."""
+
+    async def get_pull_request(self, owner: str, name: str, number: int) -> PullRequestSnapshot: ...
+
+
 class RedrawsABlock(Protocol):
     """Reading one item from GitHub again and rewriting its block, ringing nobody.
 
@@ -224,7 +238,7 @@ class StackLine:
         self,
         sessionmaker: async_sessionmaker[AsyncSession],
         line: ClaimedLine,
-        github: ReadsStacks,
+        github: ReadsStacksAndLayers,
         *,
         lock: StackLock,
         redraw: RedrawsABlock,
@@ -380,26 +394,76 @@ class StackLine:
         `/refresh`, is written here too. Only this pull request's own is told anything. Without
         the default branch's name every pull request on it could read as stacked on one from it,
         so nothing is worked out.
+
+        Where the rows leave a layer in doubt (`in_doubt`), GitHub is asked about it first, and the
+        rows are read again after it: the lock is one for the whole repository, so it is let go of
+        while GitHub answers. One answer can put the layer below in doubt too. Each is asked about
+        once, so this ends.
         """
         default_branch = snapshot.repository.default_branch
         if default_branch is None:
             return set()
-        async with self._lock.held(repository_id=me.repository_id, keys=[_CHAINS], wait=wait):
-            async with self._sessionmaker() as session:
-                rows = await PullRequestStackStore(session).chain_rows(
-                    repository_id=me.repository_id,
-                    tracked_item_id=me.tracked_item_id,
-                    default_branch=default_branch,
+        until: float | None = None
+        asked: dict[int, PullRequestSnapshot | None] = {}
+        while True:
+            async with self._lock.held(repository_id=me.repository_id, keys=[_CHAINS], wait=wait):
+                async with self._sessionmaker() as session:
+                    rows = await PullRequestStackStore(session).chain_rows(
+                        repository_id=me.repository_id,
+                        tracked_item_id=me.tracked_item_id,
+                        default_branch=default_branch,
+                    )
+                stored = {row.number: _as_github_has_it(row, asked) for row in rows}
+                doubted = [number for number in in_doubt(stored) if number not in asked]
+                if not doubted:
+                    found = chain_plan(
+                        delivered=Delivered(
+                            snapshot.number, arrival.action, arrived=arrival.arrived
+                        ),
+                        rows=stored,
+                        default_branch=default_branch,
+                    )
+                    if found.empty:
+                        return set()
+                    return await self._carry_out(arrival, found, stored)
+            if until is None:
+                until = self._chain_reads_end_by(arrival)
+            for number in doubted:
+                asked[number] = await self._merged(snapshot.repository, number, until=until)
+
+    def _chain_reads_end_by(self, arrival: Arrival) -> float:
+        """When every read about the chains has to be over, on the loop's clock, from the first."""
+        until = asyncio.get_running_loop().time() + CHAIN_READ_SECONDS
+        deadline = self._deadline(arrival)
+        return until if deadline is None else min(until, deadline)
+
+    async def _merged(
+        self, repository: RepositorySnapshot, number: int, *, until: float
+    ) -> PullRequestSnapshot | None:
+        """A pull request as GitHub has it, where it has merged, and None where it has not.
+
+        Raises while GitHub is down, asks for a wait or takes past `until`, before any chain is
+        written or told, so the delivery comes back. A guess either way can say something false:
+        that a chain landed with a layer still open, or that everything below a layer has merged.
+        One GitHub will not answer for is taken as its row has it, which no retry would change.
+        """
+        try:
+            with reads_cut_off_after(until - asyncio.get_running_loop().time()):
+                found = await self._github.get_pull_request(
+                    repository.owner, repository.name, number
                 )
-            stored = {row.number: row for row in rows}
-            found = chain_plan(
-                delivered=Delivered(snapshot.number, arrival.action, arrived=arrival.arrived),
-                rows=stored,
-                default_branch=default_branch,
+        except GitHubError as error:
+            if _github_is_out(error):
+                raise
+            logger.warning(
+                "could not ask whether #%s on %s has merged, so its chain is worked out from what "
+                "is stored: %s",
+                number,
+                repository.full_name,
+                error,
             )
-            if found.empty:
-                return set()
-            return await self._carry_out(arrival, found, stored)
+            return None
+        return found if found.merged else None
 
     def _deadline(self, arrival: Arrival) -> float | None:
         """When every wait in Postgres has to be over for this delivery, on the loop's clock."""
@@ -747,6 +811,20 @@ def _current(arrival: Arrival, me: StackLayer) -> bool:
         arrived=arrival.arrived,
         applied=me.payload_delivery_id,
     )
+
+
+def _as_github_has_it(
+    row: StackLayer, asked: Mapping[int, PullRequestSnapshot | None]
+) -> StackLayer:
+    """The row, or the merge GitHub says it has had. Only a row that reads open is asked about.
+
+    For planning only and never written: its own `closed` delivery writes it, with all that goes
+    with a merge, and says it in its thread.
+    """
+    merged = asked.get(row.number)
+    if merged is None:
+        return row
+    return replace(row, state="merged", base_ref=merged.base_ref)
 
 
 def _github_is_out(error: Exception) -> bool:

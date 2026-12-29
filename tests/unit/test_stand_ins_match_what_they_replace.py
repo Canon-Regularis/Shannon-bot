@@ -175,6 +175,7 @@ from shannon.services.sync.refresh import RepositoryRefresh
 from shannon.services.sync.regenerate import ItemRegeneration
 from shannon.services.sync.relocation import MovesThreadsBetweenChannels, ThreadRelocation
 from shannon.services.sync.shutting import KeepsThreadsShut
+from shannon.services.sync.stacks import ReadsStacksAndLayers
 from shannon.services.sync.state_lines import StateLine
 from shannon.services.sync.threads import ItemThreads
 from shannon.services.tier_grants import GitHubTierGrants, ReadsStanding
@@ -273,6 +274,8 @@ IMPLEMENTATIONS: list[tuple[type[Any], type[Any]]] = [
     (ReadsFileHistory, HttpGitHubClient),
     (ReadsStacks, FakeGitHubClient),
     (ReadsStacks, HttpGitHubClient),
+    (ReadsStacksAndLayers, FakeGitHubClient),
+    (ReadsStacksAndLayers, HttpGitHubClient),
     # `ReadsJson` was missing from this table all along, and `get_json` and `get_pages` have just
     # grown a parameter in three places at once. This is exactly the drift the file exists for.
     # Since issue #271 it is the transport that the board reader is built over, and its write half
