@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import pytest
 
-from shannon.domain.models import RepositorySnapshot
+from shannon.domain.models import Dismissal, RepositorySnapshot
 from shannon.github import mapping
 
 REPO = RepositorySnapshot(
@@ -524,3 +524,56 @@ class TestAnAccountsPicture:
 
         assert found is not None
         assert found.avatar_url is None
+
+
+class TestADismissal:
+    """One row of a pull request's events, which mixes every kind there is. Issue #348."""
+
+    def _row(self, **block: object) -> dict[str, object]:
+        return {
+            "event": "review_dismissed",
+            "dismissed_review": {"review_id": 41, "state": "approved", **block},
+        }
+
+    def test_a_button_press_says_what_it_was_and_why(self) -> None:
+        row = self._row(dismissal_message="out of date")
+
+        assert mapping.dismissal(row) == Dismissal(41, "approved", "out of date", by_commit=False)
+
+    def test_a_push_names_the_commit_that_did_it(self) -> None:
+        found = mapping.dismissal(self._row(dismissal_commit_id="c" * 40))
+
+        assert found is not None
+        assert found.by_commit
+
+    @pytest.mark.parametrize("nothing", [None, "", 0, 7, [], {}])
+    def test_a_commit_or_a_reason_that_is_not_text_is_none(self, nothing: object) -> None:
+        """GitHub sends null for a dismissal with no reason, and leaves the commit out."""
+        found = mapping.dismissal(self._row(dismissal_message=nothing, dismissal_commit_id=nothing))
+
+        assert found == Dismissal(41, "approved", "", by_commit=False)
+
+    def test_the_verdict_is_lowercased(self) -> None:
+        """This list sends it lowercased today and the list of reviews does not."""
+        found = mapping.dismissal(self._row(state="CHANGES_REQUESTED"))
+
+        assert found is not None
+        assert found.verdict == "changes_requested"
+
+    def test_a_verdict_that_is_missing_is_not_guessed(self) -> None:
+        found = mapping.dismissal(self._row(state=None))
+
+        assert found is not None
+        assert found.verdict == ""
+
+    def test_any_other_event_is_not_one(self) -> None:
+        """Even one that carries the block, so the name of the event is what decides."""
+        assert mapping.dismissal({**self._row(), "event": "reviewed"}) is None
+
+    @pytest.mark.parametrize("row", [None, [], "x", {}, {"event": "review_dismissed"}])
+    def test_a_row_that_holds_no_dismissal_is_skipped(self, row: object) -> None:
+        assert mapping.dismissal(row) is None
+
+    @pytest.mark.parametrize("review_id", [None, "41", 4.5])
+    def test_a_row_that_names_no_review_is_skipped(self, review_id: object) -> None:
+        assert mapping.dismissal(self._row(review_id=review_id)) is None

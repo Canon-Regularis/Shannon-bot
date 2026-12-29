@@ -13,6 +13,7 @@ from shannon.domain.models import (
     CommitRange,
     CommitRef,
     CommitStats,
+    Dismissal,
     IssueSnapshot,
     Label,
     PullRequestSnapshot,
@@ -372,6 +373,34 @@ def review(payload: object, repo: RepositorySnapshot, *, item_number: int) -> Re
         # and the REST list both carry it, so both readers get it from here.
         commit_id=_str_or_empty(payload.get("commit_id")),
         **_note_fields(payload, created="submitted_at"),
+    )
+
+
+def dismissal(payload: object) -> Dismissal | None:
+    """The dismissal one row of a pull request's events records, or None for any other event.
+
+    Issue #348. The list mixes every kind of event on the pull request, and only a dismissal
+    carries this block. A row with no review id names no review, so there is nothing to match it
+    to and it reads as not being there.
+    """
+    if not is_json_object(payload) or payload.get("event") != "review_dismissed":
+        return None
+
+    dismissed = payload.get("dismissed_review")
+    if not is_json_object(dismissed):
+        return None
+
+    review_id = dismissed.get("review_id")
+    if not isinstance(review_id, int):
+        return None
+
+    return Dismissal(
+        review_id=review_id,
+        verdict=_str_or_empty(dismissed.get("state")).lower(),
+        reason=_str_or_empty(dismissed.get("dismissal_message")),
+        # GitHub sends the commit only where a push did it, and leaves the key out or null where
+        # a person did.
+        by_commit=bool(_str_or_empty(dismissed.get("dismissal_commit_id"))),
     )
 
 

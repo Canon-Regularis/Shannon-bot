@@ -354,6 +354,46 @@ class ReviewSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class DismissedReview:
+    """A review somebody dismissed, as the delivery about it says it. Issue #348.
+
+    Not a `ReviewSnapshot`: that one is a note to mirror, and this is something done to a note
+    already in its thread. What the review was before is not here, because GitHub rewrites a
+    review before it sends the delivery, so its state only says `dismissed`. `Dismissal` has it.
+    """
+
+    repository: RepositorySnapshot
+    item_number: int
+    review_id: int
+    html_url: str
+    # Whose review it was, and None for an account GitHub no longer has.
+    author: Actor | None = None
+    # Whoever pressed the button, or whoever pushed where a new commit dismissed it.
+    dismissed_by: Actor | None = None
+    # When the pull request last changed, which is the nearest thing the delivery has to when
+    # this happened: it carries no time for the dismissal itself.
+    dismissed_at: datetime | None = None
+
+    @property
+    def note_key(self) -> str:
+        """One line per review. GitHub has no way to bring a dismissed review back."""
+        return f"dismissed:{self.review_id}"
+
+
+@dataclass(frozen=True, slots=True)
+class Dismissal:
+    """What GitHub's list of events says about one dismissed review. Issue #348."""
+
+    review_id: int
+    # What the review said before, lowercased the way `ReviewSnapshot.verdict` is.
+    verdict: str
+    # What whoever dismissed it wrote, and empty where GitHub holds nothing.
+    reason: str = ""
+    # Whether a push made the review stale, rather than somebody pressing the button.
+    by_commit: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class ReviewCommentSnapshot:
     """One inline comment left on a pull request's diff, numbered separately from issue comments.
 

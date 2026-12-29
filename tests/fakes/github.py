@@ -12,6 +12,7 @@ from shannon.domain.models import (
     CommitRange,
     CommitRef,
     CommitStats,
+    Dismissal,
     IssueSnapshot,
     Label,
     PullRequestSnapshot,
@@ -161,6 +162,12 @@ class FakeGitHubClient:
         # key: that one is a test that forgot to stock the fake, and it comes back empty.
         self.reviews: dict[tuple[str, int], Sequence[ReviewSnapshot] | None] = {}
         self.review_calls: list[tuple[str, int]] = []
+        # Dismissed reviews on a pull request, keyed the same way and read the same way. Issue
+        # #348. A missing key answers empty, which is GitHub not listing the dismissal yet.
+        self.dismissals: dict[tuple[str, int], Sequence[Dismissal] | None] = {}
+        self.dismissal_calls: list[tuple[str, int]] = []
+        # Raised by this read alone, for the reason `review_comment_error` gives.
+        self.dismissal_error: Exception | None = None
         # Inline comments on a pull request, keyed the same way and read the same way. Issue
         # #231. A missing key answers empty rather than raising, because every reply delivered
         # through the default stack asks, and a fake that raised for a test that never meant to
@@ -387,6 +394,17 @@ class FakeGitHubClient:
         if self.error is not None:
             raise self.error
         return self.reviews.get(key, [])
+
+    async def list_dismissals(
+        self, repository: RepositorySnapshot, number: int
+    ) -> Sequence[Dismissal] | None:
+        key = (repository.full_name.lower(), number)
+        self.dismissal_calls.append(key)
+        if self.dismissal_error is not None:
+            raise self.dismissal_error
+        if self.error is not None:
+            raise self.error
+        return self.dismissals.get(key, [])
 
     async def list_review_comments(
         self, repository: RepositorySnapshot, number: int
