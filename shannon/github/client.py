@@ -103,7 +103,10 @@ class LooksUpUsers(Protocol):
 
 
 class ReadsCommits(Protocol):
-    """What a push did to a branch, which is all the commit announcer needs.
+    """What a push brought to a pull request, which is all the commit announcer needs.
+
+    A compare of the push's two ends, one of the base branch and the new head where the base may
+    have some of it already (#350), and the numbers of each commit.
 
     Both answer None rather than raising when GitHub has nothing. A SHA that has been collected
     never comes back, so a retry would spend sixteen attempts over two hours on the same answer.
@@ -124,7 +127,7 @@ class ReadsWhoWroteIt(Protocol):
     layer's below it as well, to tell its commits from the pull request's own (#349).
 
     Its own protocol rather than a third method on `ReadsCommits`: that one is about what a PUSH
-    did to a branch and answers from a range of two SHAs, while this answers from a pull request
+    brought and answers from the two ends of a range, while this answers from a pull request
     number and is read for the people rather than the changes.
     """
 
@@ -351,12 +354,14 @@ class HttpGitHubClient:
     async def compare_commits(
         self, owner: str, name: str, base: str, head: str
     ) -> CommitRange | None:
-        """What happened between two commits, from the older one's point of view.
+        """What `head` has that `base` does not, and how the two stand to each other.
 
-        The SHAs are quoted: they arrive off a webhook payload, and a path segment is where an
-        unvalidated value would decide which endpoint gets called. Only the first page is read,
-        so a push of more than 250 commits has its list cut while `total_commits` stays right,
-        which is what the announcer subtracts from to report the overflow. A 404 is permanent.
+        Either end is a SHA or a branch name: a push gives two SHAs, and the base branch is asked
+        for by name (#350). Both are quoted: they arrive off a webhook payload, and a path segment
+        is where an unvalidated value would decide which endpoint gets called.
+
+        Only the first page is read, so a range of more than 250 commits has its list cut while
+        `total_commits` stays right, which is how the announcer knows. A 404 is permanent.
         """
         path = f"{_repository(owner, name)}/compare/{quote(base, safe='')}...{quote(head, safe='')}"
         try:

@@ -1,13 +1,13 @@
 """Announcing what landed on a pull request when somebody pushes.
 
-The announcer that reads GitHub the most: up to eleven calls on a push, each one a way to fail
+The announcer that reads GitHub the most: up to twelve calls on a push, each one a way to fail
 for a reason outside this process. It runs last in the chain for that reason.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -16,9 +16,9 @@ from shannon.domain.json import JsonObject
 from shannon.domain.models import (
     Actor,
     Commit,
-    CommitRange,
     CommitRef,
     ForcePush,
+    PullRequestSnapshot,
     RepositorySnapshot,
 )
 from shannon.domain.tracking import TrackedEvent
@@ -30,7 +30,8 @@ from shannon.services.sync.shutting import KeepsThreadsShut
 logger = logging.getLogger(__name__)
 
 # How many commits one push is allowed to say out loud. The worker gives a delivery sixty
-# seconds, and this is ten GitHub reads plus ten Discord posts on top of the sync that ran first.
+# seconds, and this is ten GitHub reads plus ten Discord posts on top of the sync that ran first
+# and the one or two compares that say what was pushed.
 COMMITS_PER_PUSH = 10
 
 PUSHED = "synchronize"
@@ -57,8 +58,11 @@ class CommitLine:
 
     A push payload carries the two ends of the range and nothing else, so everything a reader
     sees here is fetched. Notes are keyed on the commit's SHA rather than the delivery, so a
-    retry after a partial batch says the commits that did not land; the cost is that a branch
-    carrying somebody's own earlier work is announced again in the thread it is merged into.
+    retry after a partial batch says the commits that did not land.
+
+    Merging the base in announces none of the base's commits, issue #350: the base is asked what
+    the pull request has that it does not. Merging any other branch in announces the pusher's own
+    commits on it, in this thread as in the thread of any other pull request that has them.
     """
 
     def __init__(
@@ -141,6 +145,15 @@ class CommitLine:
         theirs = [
             commit for commit in compared.commits if _is_the_pushers_own_work(commit, pushed_by)
         ]
+        # A compare stops at 250 commits while `total_commits` keeps counting. The rows GitHub
+        # leaves out are the oldest, so the footnote's "earlier" is true of them.
+        unlisted = max(compared.total - len(compared.commits), 0)
+        if unlisted or (theirs and any(commit.merge for commit in compared.commits)):
+            # Only a merge can bring in what the base has, and a list that was cut may hide one.
+            new = await self._new_to_the_pull_request(arrival, *ends)
+            if new is not None:
+                theirs = [commit for commit in new if _is_the_pushers_own_work(commit, pushed_by)]
+                unlisted = 0
         # The newest, not the first. A compare lists at most the newest 250 commits, oldest first,
         # so the end of the list is the head. A long branch catching up puts other people's older
         # commits at the front.
@@ -151,7 +164,37 @@ class CommitLine:
             if await self._say_one(arrival, repository, commit):
                 said += 1
 
-        await self._say_what_was_left(arrival, compared, kept=len(theirs), said=said)
+        await self._say_what_was_left(arrival, len(theirs) - said + unlisted)
+
+    async def _new_to_the_pull_request(
+        self, arrival: Arrival, before: str, after: str
+    ) -> list[CommitRef] | None:
+        """What this push added that the base does not have, oldest first. Issue #350.
+
+        Read off the pull request's own commits rather than by keeping the push's to them: a push
+        that merges a busy base has more commits than GitHub lists, and the pusher's older ones
+        are among those it leaves out.
+
+        None where the base cannot tell, and every commit of the push counts as it did before:
+        its branch is gone, GitHub did not list all the pull request has, or the base holds the
+        head already because the pull request was merged before this delivery was handled.
+        """
+        snapshot = arrival.snapshot
+        if not isinstance(snapshot, PullRequestSnapshot) or not snapshot.base_ref:
+            return None
+        repository = snapshot.repository
+        ours = await self._github.compare_commits(
+            repository.owner, repository.name, snapshot.base_ref, after
+        )
+        if ours is None or not ours.commits or ours.total > len(ours.commits):
+            logger.info(
+                "the base of tracked item %s cannot say which commits of a push are new, so all "
+                "of them count",
+                arrival.tracked_item_id,
+            )
+            return None
+        had = _under(before, ours.commits)
+        return [commit for commit in ours.commits if commit.sha not in had]
 
     async def _say_one(
         self, arrival: Arrival, repository: RepositorySnapshot, ref: CommitRef
@@ -183,18 +226,12 @@ class CommitLine:
         )
         return True
 
-    async def _say_what_was_left(
-        self, arrival: Arrival, compared: CommitRange, *, kept: int, said: int
-    ) -> None:
+    async def _say_what_was_left(self, arrival: Arrival, left: int) -> None:
         """A footnote counting the commits this would have announced and did not.
 
-        Counted from what was kept rather than from GitHub's total: pulling main in brings
-        dozens of other people's commits that were never going to be announced. The unlisted
-        rows are added back, because a compare stops at 250 commits while `total_commits` keeps
-        counting. The rows GitHub leaves out are the oldest, so the footnote's "earlier" is true.
+        Not GitHub's total less what was said: pulling main in brings dozens of other people's
+        commits that were never going to be announced.
         """
-        unlisted = max(compared.total - len(compared.commits), 0)
-        left = kept - said + unlisted
         if left <= 0:
             return
 
@@ -219,6 +256,23 @@ def _ends(payload: JsonObject) -> tuple[str, str] | None:
     ):
         return before, after
     return None
+
+
+def _under(sha: str, commits: Sequence[CommitRef]) -> set[str]:
+    """The commits of this list that `sha` was built on, itself included.
+
+    The list is everything one branch has and another does not, so whatever lies between two
+    commits on it is on it too, and stopping where it ends misses nothing.
+    """
+    parents = {commit.sha: commit.parents for commit in commits}
+    found: set[str] = set()
+    left = [sha]
+    while left:
+        here = left.pop()
+        if here in parents and here not in found:
+            found.add(here)
+            left.extend(parents[here])
+    return found
 
 
 def _is_the_pushers_own_work(commit: CommitRef, pushed_by: Actor | None) -> bool:

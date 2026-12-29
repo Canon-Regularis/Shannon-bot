@@ -16,6 +16,7 @@ the test is about one that did not.
 from __future__ import annotations
 
 import logging
+from itertools import pairwise
 
 import pytest
 from sqlalchemy import select
@@ -28,6 +29,7 @@ from shannon.discord_bot.panels import Panel
 from shannon.domain.errors import PermanentError
 from shannon.domain.models import Actor, CommitRange, CommitRef, CommitStats
 from shannon.domain.tracking import TrackedEvent
+from shannon.github.errors import GitHubUnavailableError
 from shannon.github.webhooks.pull_request import parse_pull_request_event
 from shannon.services.sync.commit_lines import COMMITS_PER_PUSH, CommitLine
 from shannon.services.sync.items import build_item_handler, build_item_sync
@@ -43,7 +45,9 @@ from tests.support.stack import build_http_client, build_stack
 pytestmark = pytest.mark.integration
 
 MARKS = ("📝", "🔁", "-# ")
-PUSH = (payloads.BEFORE_PUSH, payloads.AFTER_PUSH)
+BEFORE, AFTER = PUSH = (payloads.BEFORE_PUSH, payloads.AFTER_PUSH)
+# The second compare a push can cost: what the pull request has and its base does not.
+ON_THE_PULL_REQUEST = ("main", payloads.AFTER_PUSH)
 NUMBERS = CommitStats(additions=4, deletions=1, changed_files=2)
 
 # Where a line's commit links to since issue #186: the repository the delivery came from.
@@ -53,6 +57,53 @@ COMMITS = f"https://github.com/{payloads.OWNER}/{payloads.REPO}/commit"
 def ref(sha: str, *, by: str | None = "octocat", message: str = "Do the work", merge: bool = False):
     author = Actor(login=by, github_user_id=1) if by is not None else None
     return CommitRef(sha=sha, message=message, author=author, merge=merge)
+
+
+def on(sha: str, *parents: str, by: str | None = "octocat", message: str = "") -> CommitRef:
+    """One commit with a place in a history, for the tests where what is under it matters."""
+    author = Actor(login=by, github_user_id=1) if by is not None else None
+    return CommitRef(
+        sha=sha, message=message or sha, author=author, merge=len(parents) > 1, parents=parents
+    )
+
+
+def github_with(
+    *history: CommitRef, main: str | None = "main-1", listed: int = 250
+) -> FakeGitHubClient:
+    """A GitHub that works its compares out from a history, given oldest first.
+
+    Worked out rather than written down, so no test can say that a commit is on a list where
+    GitHub would not put it. `main` is the commit that branch is at, or None for a branch that is
+    gone. `listed` is where a compare stops listing: 250 on GitHub, and fewer here where the cut
+    is what the test is about.
+    """
+    by_sha = {commit.sha: commit for commit in history}
+
+    def under(sha: str) -> set[str]:
+        found: set[str] = set()
+        left = [sha]
+        while left:
+            here = left.pop()
+            if here not in found:
+                found.add(here)
+                left.extend(by_sha[here].parents)
+        return found
+
+    def compare(base: str, head: str) -> CommitRange:
+        older, newer = under(base), under(head)
+        rows = [commit for commit in history if commit.sha in newer - older]
+        if older == newer:
+            status = "identical"
+        elif older < newer:
+            status = "ahead"
+        else:
+            status = "behind" if newer < older else "diverged"
+        return CommitRange(status=status, commits=tuple(rows[-listed:]), total=len(rows))
+
+    compares: dict[tuple[str, str], CommitRange | None] = {PUSH: compare(*PUSH)}
+    if main is not None:
+        compares[ON_THE_PULL_REQUEST] = compare(main, payloads.AFTER_PUSH)
+    return FakeGitHubClient(compares=compares, commits=dict.fromkeys(by_sha, NUMBERS))
 
 
 def ahead(*commits: CommitRef, total: int | None = None) -> CommitRange:
@@ -101,6 +152,17 @@ async def with_a_thread(client, container, *, asking: bool = True) -> None:
     await container.worker.run_once()
     if asking:
         await asking_for_commit_lines(container.sessionmaker)
+
+
+async def titles_after(db_engine: AsyncEngine, github: FakeGitHubClient, **push) -> list[str]:
+    """What one push says, a title for each commit and any footnote as it stands."""
+    threads = FakeThreadGateway()
+    container = build_stack(db_engine, threads=threads, github=github)
+    async with build_http_client(container) as client:
+        await with_a_thread(client, container)
+        await pushed(client, container, **push)
+        assert await client.outcome_of("push-1") == "processed"
+    return titles(threads)
 
 
 class TestWhatAPushSays:
@@ -197,7 +259,7 @@ class TestWhatAPushSays:
         """Off until somebody asks, issue #163: a branch pushed to all afternoon buries the
         conversation it belongs to.
 
-        And GitHub is not asked either. A push nobody wants told about is up to eleven calls
+        And GitHub is not asked either. A push nobody wants told about is up to twelve calls
         against the installation's rate limit for nothing.
         """
         threads = FakeThreadGateway()
@@ -241,6 +303,7 @@ class TestWhatIsLeftOut:
 
         assert said(threads) == []
         assert github.stats_calls == [], "it paid for numbers it was never going to use"
+        assert len(github.compare_calls) == 1, "it asked about a push with nothing to announce"
 
     async def test_a_commit_by_somebody_else_in_the_same_push_is_left_out(
         self, registered: Repository, db_engine: AsyncEngine
@@ -346,6 +409,214 @@ class TestWhatIsLeftOut:
             await pushed(client, container)
 
         assert [line for line in said(threads) if "not announced" in line] == []
+
+
+class TestMergingTheBaseIn:
+    """Issue #350. A merge of `main` puts `main`'s commits in the push, and those by whoever pushed,
+    or by nobody GitHub knows, were announced as work on this pull request."""
+
+    @pytest.mark.parametrize("by", ["octocat", None], ids=["the pusher", "no account"])
+    async def test_a_commit_the_base_already_has_is_not_announced(
+        self, registered: Repository, db_engine: AsyncEngine, by: str | None
+    ) -> None:
+        github = github_with(
+            on("main-0"),
+            on(BEFORE, "main-0"),
+            on("main-1", "main-0", by=by, message="Landed from another pull request"),
+            on(AFTER, BEFORE, "main-1"),
+        )
+
+        assert await titles_after(db_engine, github) == []
+        assert github.stats_calls == []
+        assert [call[1:] for call in github.compare_calls] == [PUSH, ON_THE_PULL_REQUEST]
+
+    async def test_update_branch_in_somebody_elses_thread_announces_nothing(
+        self, registered: Repository, db_engine: AsyncEngine
+    ) -> None:
+        """Whoever presses the button is the pusher, so their own work on `main` read as theirs
+        here."""
+        github = github_with(
+            on("main-0"),
+            on(BEFORE, "main-0"),
+            on("main-1", "main-0", by="monalisa"),
+            on(AFTER, BEFORE, "main-1", by="monalisa"),
+        )
+
+        assert await titles_after(db_engine, github, pusher="monalisa") == []
+
+    async def test_work_pushed_together_with_the_merge_is_announced(
+        self, registered: Repository, db_engine: AsyncEngine
+    ) -> None:
+        """Only what is new: the pull request had `earlier` and the old head before this push."""
+        github = github_with(
+            on("main-0"),
+            on("earlier", "main-0"),
+            on(BEFORE, "earlier"),
+            on("main-1", "main-0"),
+            on("before the merge", BEFORE),
+            on("the merge", "before the merge", "main-1"),
+            on(AFTER, "the merge", message="after the merge"),
+        )
+
+        assert await titles_after(db_engine, github) == ["before the merge", "after the merge"]
+
+    async def test_a_plain_push_does_not_ask_the_base(
+        self, registered: Repository, db_engine: AsyncEngine
+    ) -> None:
+        """Nothing in it can be the base's, and this is the push that happens all day."""
+        github = github_with(on("main-1"), on(BEFORE, "main-1"), on(AFTER, BEFORE, message="work"))
+
+        assert await titles_after(db_engine, github) == ["work"]
+        assert [call[1:] for call in github.compare_calls] == [PUSH]
+
+    async def test_what_an_earlier_merge_brought_in_is_not_said_again(
+        self, registered: Repository, db_engine: AsyncEngine
+    ) -> None:
+        """The old head is itself a merge, and the pull request had both sides of it."""
+        github = github_with(
+            on("main-0"),
+            on("first side", "main-0"),
+            on("second side", "main-0"),
+            on(BEFORE, "first side", "second side"),
+            on("main-1", "main-0"),
+            on("work", BEFORE),
+            on(AFTER, "work", "main-1"),
+        )
+
+        assert await titles_after(db_engine, github) == ["work"]
+
+    async def test_work_merged_in_from_another_branch_is_still_announced(
+        self, registered: Repository, db_engine: AsyncEngine
+    ) -> None:
+        """The base does not have it, so it is new to whoever reviews this pull request."""
+        github = github_with(
+            on("main-1"),
+            on(BEFORE, "main-1"),
+            on("from another branch", "main-1"),
+            on(AFTER, BEFORE, "from another branch"),
+        )
+
+        assert await titles_after(db_engine, github) == ["from another branch"]
+
+    async def test_somebody_elses_work_is_still_left_out(
+        self, registered: Repository, db_engine: AsyncEngine
+    ) -> None:
+        github = github_with(
+            on("main-1"),
+            on(BEFORE, "main-1"),
+            on("theirs", "main-1", by="monalisa"),
+            on("mine", BEFORE),
+            on(AFTER, "mine", "theirs"),
+        )
+
+        assert await titles_after(db_engine, github) == ["mine"]
+
+    async def test_a_long_merge_that_would_announce_nothing_has_no_footnote(
+        self, registered: Repository, db_engine: AsyncEngine
+    ) -> None:
+        """GitHub lists part of it, and counted the rest as left out though none was new."""
+        github = github_with(
+            on("main-0"),
+            on(BEFORE, "main-0"),
+            on("main-a", "main-0", by="hubot"),
+            on("main-b", "main-a", by="hubot"),
+            on("main-1", "main-b", by="hubot"),
+            on(AFTER, BEFORE, "main-1"),
+            listed=2,
+        )
+
+        assert await titles_after(db_engine, github) == []
+        assert [call[1:] for call in github.compare_calls] == [PUSH, ON_THE_PULL_REQUEST]
+
+    async def test_work_older_than_what_github_listed_is_found(
+        self, registered: Repository, db_engine: AsyncEngine
+    ) -> None:
+        """A week of work pushed with a merge of a busy `main`: the work is older than the part of
+        the push GitHub lists, and the pull request's own list still has it. What the pull request
+        had before the push is on that list too, and is not said again."""
+        github = github_with(
+            on("main-0"),
+            on("earlier", "main-0"),
+            on(BEFORE, "earlier"),
+            on("older work", BEFORE),
+            on("main-a", "main-0", by="hubot"),
+            on("main-b", "main-a", by="hubot"),
+            on("main-c", "main-b", by="hubot"),
+            on("main-1", "main-c", by="hubot"),
+            on(AFTER, "older work", "main-1"),
+            listed=4,
+        )
+
+        assert await titles_after(db_engine, github) == ["older work"]
+
+    async def test_the_footnote_counts_only_what_is_new(
+        self, registered: Repository, db_engine: AsyncEngine
+    ) -> None:
+        work = [f"work-{number}" for number in range(COMMITS_PER_PUSH + 2)]
+        busy = [f"busy-{number}" for number in range(20)]
+        github = github_with(
+            on("main-0"),
+            on(BEFORE, "main-0"),
+            *(on(sha, under) for under, sha in pairwise([BEFORE, *work])),
+            *(on(sha, under) for under, sha in pairwise(["main-0", *busy])),
+            on("main-1", busy[-1]),
+            on(AFTER, work[-1], "main-1"),
+            listed=20,
+        )
+
+        assert await titles_after(db_engine, github) == [
+            *work[2:],
+            "-# 2 earlier commits in this push were not announced.",
+        ]
+
+
+class TestWhenTheBaseCannotTell:
+    """Every commit of the push counts then, as it did before issue #350: a line too many is
+    better than work nobody hears about."""
+
+    HISTORY = (
+        on("main-0"),
+        on("earlier", "main-0"),
+        on(BEFORE, "earlier"),
+        on("main-1", "main-0", message="On main already"),
+        on("work", BEFORE),
+        on(AFTER, "work", "main-1"),
+    )
+
+    async def test_a_base_that_is_gone(
+        self, registered: Repository, db_engine: AsyncEngine
+    ) -> None:
+        github = github_with(*self.HISTORY, main=None)
+
+        assert await titles_after(db_engine, github) == ["On main already", "work"]
+        assert len(github.compare_calls) == 2
+
+    async def test_a_base_github_did_not_name(
+        self, registered: Repository, db_engine: AsyncEngine
+    ) -> None:
+        github = github_with(*self.HISTORY)
+
+        assert await titles_after(db_engine, github, base={}) == ["On main already", "work"]
+        assert len(github.compare_calls) == 1, "it asked for a branch with no name"
+
+    async def test_a_base_that_already_holds_the_head(
+        self, registered: Repository, db_engine: AsyncEngine
+    ) -> None:
+        """Merged before this delivery was handled. The base then has the pull request's own work
+        as well, so it can no longer say which is which."""
+        github = github_with(*self.HISTORY, on("landed", "main-1", AFTER), main="landed")
+
+        assert await titles_after(db_engine, github) == ["On main already", "work"]
+
+    async def test_a_pull_request_too_long_for_github_to_list(
+        self, registered: Repository, db_engine: AsyncEngine
+    ) -> None:
+        """It has four commits of its own and GitHub lists three, so one that is missing from the
+        list may be the pull request's own. The push is three, and all of them are listed."""
+        github = github_with(*self.HISTORY, listed=3)
+
+        assert await titles_after(db_engine, github) == ["On main already", "work"]
+        assert len(github.compare_calls) == 2
 
 
 class TestABranchThatWasRewritten:
@@ -636,6 +907,44 @@ class TestADeliveryThatDidNotFinish:
         assert github.compare_calls == []
         assert said(threads) == []
         assert await client.outcome_of("push-1") == "processed", "the delivery was left to retry"
+
+    async def test_github_down_for_the_second_compare_is_asked_again(
+        self, registered: Repository, db_sessionmaker
+    ) -> None:
+        """Issue #350. Nothing is said on half an answer, and the retry says what is new."""
+
+        class DownForTheBase(FakeGitHubClient):
+            down = True
+
+            async def compare_commits(self, owner, name, base, head):
+                found = await super().compare_commits(owner, name, base, head)
+                if self.down and (base, head) == ON_THE_PULL_REQUEST:
+                    raise GitHubUnavailableError("GitHub is having a moment")
+                return found
+
+        history = (
+            on("main-0"),
+            on(BEFORE, "main-0"),
+            on("main-1", "main-0"),
+            on("work", BEFORE),
+            on(AFTER, "work", "main-1"),
+        )
+        answers = github_with(*history)
+        github = DownForTheBase(compares=answers.compares, commits=answers.commits)
+        threads = FakeThreadGateway()
+        handle = handler_for(db_sessionmaker, threads, github)
+        await handle("opened", payloads.pull_request_event("opened"), 900_001)
+        await asking_for_commit_lines(db_sessionmaker)
+        push = payloads.push_event()
+
+        with pytest.raises(GitHubUnavailableError):
+            await handle("synchronize", push, 900_002)
+        assert said(threads) == []
+
+        github.down = False
+        await handle("synchronize", push, 900_002)
+
+        assert titles(threads) == ["work"]
 
 
 class TestTheQueueItNowGoesThrough:
