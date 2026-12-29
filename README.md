@@ -292,8 +292,11 @@ in the repository. Nothing is read from GitHub for it.
   GitHub rewrites a review in place when it is dismissed, and the bot receives no event for that,
   so a count would keep an approval somebody had taken back.
 - A comment left after an approval does not clear it, the same as GitHub's own rule.
-- It is said once per commit. A push that invalidates the approvals, then a fresh round, says it
-  again.
+- A dismissed review does not count either, the same as on GitHub. Somebody else's approval is
+  enough, whether or not its author reviews again.
+- It is said once per round of approvals. A new commit starts a new round, and so does a review
+  that is dismissed or asks for changes. The next time everybody has approved, it is said again, on
+  the same commit or not.
 - It is not said while anybody asked has still to answer. That includes a team, because no payload
   says who is in one.
 - Withdrawing the last outstanding review request says it too. At that moment everybody remaining
