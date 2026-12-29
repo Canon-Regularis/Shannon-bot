@@ -127,6 +127,7 @@ from shannon.services.delivery.worker import DeliveryWorker, Dispatch, SpentLink
 from shannon.services.installations import InstallationDirectory
 from shannon.services.label_definitions import DefinesLabels, LabelDefinitions
 from shannon.services.labels import ListsLabels
+from shannon.services.landed import KnowsWhatLanded, LandedBelow
 from shannon.services.linking import KnowsAccountKinds, TeamLinkingService, UserLinkingService
 from shannon.services.mentions import MentionPreferences
 from shannon.services.notes import ItemNoteMirror, MirrorsNotes
@@ -218,6 +219,7 @@ from tests.fakes.discord_objects import (
 from tests.fakes.github import FakeGitHubClient, FakeGitHubTransport
 from tests.fakes.grants import FakeGrants
 from tests.fakes.handlers import RecordingHandler
+from tests.fakes.landed import FakeLanded
 from tests.fakes.liveness import FakeLiveness
 from tests.fakes.queues import InMemoryDeliveryQueue
 from tests.fakes.threads import FakeThreadGateway
@@ -268,6 +270,8 @@ IMPLEMENTATIONS: list[tuple[type[Any], type[Any]]] = [
     (ReadsWhoWroteIt, HttpGitHubClient),
     (ReadsReviewComments, FakeGitHubClient),
     (ReadsReviewComments, HttpGitHubClient),
+    (KnowsWhatLanded, FakeLanded),
+    (KnowsWhatLanded, LandedBelow),
     (ReadsDismissals, FakeGitHubClient),
     (ReadsDismissals, HttpGitHubClient),
     (ReadsFileHistory, FakeGitHubClient),

@@ -120,7 +120,8 @@ class ReadsWhoWroteIt(Protocol):
     """The commits on one pull request, which is how a CI result finds who to ring.
 
     A review asking for changes reads them too, issue #263: the commits a file's history is kept
-    to, and the authors the review names when it cannot name them file by file.
+    to, and the authors the review names when it cannot name them file by file. Both read a merged
+    layer's below it as well, to tell its commits from the pull request's own (#349).
 
     Its own protocol rather than a third method on `ReadsCommits`: that one is about what a PUSH
     did to a branch and answers from a range of two SHAs, while this answers from a pull request
