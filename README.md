@@ -1440,7 +1440,7 @@ do the action twice.
 | `tracked_items` | One row per mirrored PR, issue or draft card: its thread, its message and its state. A card's state is where it stands on the board: open, archived or deleted. Also the high water mark, `github_updated_at`: the newest GitHub update time already applied to the item, so an older delivery cannot overwrite a newer one. `tracking` holds only what `/track` was told in that thread. A kind nobody chose is not written, so it follows the default. A pull request also keeps its base and head branch names, whether its payload named a GitHub stack (`pr_names_stack`), and its place in a merge stack or a chain made by hand: the stack's number (a chain's is its bottom pull request), its position (1 is the bottom), the stack's size, three counters (one raised on every write, the one its block last showed, so a block that shows an older place owes a redraw, and one raised only when its own place in a GitHub stack is written or forgotten, which its lines are keyed on), whether the other layers' blocks list it, the thread the stack last saw it in, and the newest delivery of it that reads the stack (`stack_payload_updated_at`, `stack_payload_delivery_id`) |
 | `item_assignments` | Who is on an item and in what capacity. `notified_at` is the claim on the ping. `fulfilled_at` closes a review request |
 | `mirrored_notes` | Comments, reviews and thread announcement lines (commits, check reports, approvals, force pushes, commits left, dismissed reviews, label, draft, state, base branch and merge stack changes, merges into a branch) already posted. Each is claimed before posting, so a retry cannot repeat one |
-| `webhook_events` | The queue: payload, status, attempts, backoff (when to retry), lease (how long a worker holds it), last error |
+| `webhook_events` | The queue: payload, what the delivery is about (`subject`), status, attempts, backoff (when to retry), lease (how long a worker holds it), last error |
 | `user_links` | GitHub login to Discord account, per server. `created_at` is the day `/linked` shows for a link. It is kept when the same login is linked again or a rename is followed. It starts again when a different login is linked |
 | `muted_members` | Who asked not to be notified, per server. A row is the whole fact: no row means pinged |
 | `team_links` | GitHub team slug to Discord role, per server. Separate from `user_links` because on GitHub a slug and a login are separate namespaces, and only a login can be claimed here |
@@ -1457,7 +1457,7 @@ Enums are stored as `VARCHAR`, not as native PostgreSQL types, so adding a statu
 `shannon/db/base.py`) leaves SQLAlchemy's `create_constraint` at its default of off, so no `CHECK`
 is emitted. The column accepts any string that fits, and only the application enforces the values.
 
-Alembic revisions `0001` to `0042`. Two tests keep this section true:
+Alembic revisions `0001` to `0043`. Two tests keep this section true:
 
 - one applies the revisions to an empty database and compares the result with the models, so the
   two cannot drift apart;

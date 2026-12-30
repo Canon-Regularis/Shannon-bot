@@ -295,6 +295,24 @@ def test_going_back_from_0042_clears_the_chains_and_keeps_the_stacks(migration_u
     assert asyncio.run(_run(migration_url, read + "2")) == "42 1 2 true 502 3"
 
 
+def test_0043_fills_nothing_and_goes_back(migration_url: str) -> None:
+    """A delivery from before says nothing about its subject, and the queue is kept both ways."""
+    config = alembic_config(migration_url)
+    command.upgrade(config, "0042")
+    stored = (
+        "INSERT INTO webhook_events (id, github_delivery_id, event_type, payload_hash, status, "
+        "payload) VALUES (1, 'before', 'issues', 'x', 'PENDING', '{}')"
+    )
+    asyncio.run(_run(migration_url, stored))
+
+    command.upgrade(config, "0043")
+    assert asyncio.run(_run(migration_url, "SELECT subject IS NULL FROM webhook_events")) is True
+
+    command.downgrade(config, "0042")
+    kept = "SELECT status FROM webhook_events WHERE github_delivery_id = 'before'"
+    assert asyncio.run(_run(migration_url, kept)) == "PENDING"
+
+
 @pytest.mark.parametrize(
     "column", ["stack_revision", "stack_shown_revision", "stack_place_revision"]
 )

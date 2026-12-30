@@ -42,6 +42,7 @@ class WebhookEventStore:
         event_type: str,
         payload_hash: str,
         payload: JsonObject,
+        subject: str | None,
     ) -> bool:
         """Write a delivery down, returning False if it was already here.
 
@@ -55,6 +56,7 @@ class WebhookEventStore:
                 event_type=event_type,
                 payload_hash=payload_hash,
                 payload=payload,
+                subject=subject,
                 status=DeliveryStatus.PENDING,
                 attempts=0,
             )
@@ -64,9 +66,9 @@ class WebhookEventStore:
         if (await self._session.execute(statement)).scalar_one_or_none() is not None:
             return True
 
-        return await self._revive(delivery_id, payload)
+        return await self._revive(delivery_id, payload, subject)
 
-    async def _revive(self, delivery_id: str, payload: JsonObject) -> bool:
+    async def _revive(self, delivery_id: str, payload: JsonObject, subject: str | None) -> bool:
         """Put a delivery that was given up on back on the queue, reporting whether it moved.
 
         GitHub's Redeliver button reuses the delivery id, so without this a FAILED delivery reads
@@ -82,6 +84,7 @@ class WebhookEventStore:
             .values(
                 status=DeliveryStatus.PENDING,
                 payload=payload,
+                subject=subject,
                 attempts=0,
                 next_attempt_at=None,
                 locked_until=None,

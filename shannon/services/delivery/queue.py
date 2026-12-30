@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from shannon.db.stores.webhook_events import WebhookEventStore
 from shannon.domain.enums import DeliveryStatus
 from shannon.domain.json import JsonObject, is_json_object
+from shannon.github.webhooks.subjects import subject_of
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +99,7 @@ class WebhookDeliveryQueue:
                 event_type=event_type,
                 payload_hash=hashlib.sha256(body).hexdigest(),
                 payload=payload,
+                subject=subject_of(event_type, payload),
             )
         if not accepted:
             logger.info("delivery %s already seen, skipping", delivery_id)
