@@ -123,15 +123,14 @@ class Settings(BaseSettings):
     github_access_grants_tiers: bool = False
     github_timeout_seconds: float = Field(default=10.0, gt=0)
 
-    # Whether THIS process reads project boards at all. Polled rather than delivered: GitHub
+    # Whether THIS process may read project boards. Polled rather than delivered: GitHub
     # sends projects_v2 webhooks for organisation projects only, and a personal account gets no
     # such event at all.
     #
-    # Run the poller in ONE replica. Nothing elects a leader, so two pollers racing on one card
-    # can each put its row back and undo the other's finished move, permanently. This is the
-    # switch that says which replica - a job a board number in the environment used to do, badly:
-    # a board is linked by /board link now, so a second replica would start polling the moment
-    # somebody ran the command, with no environment change anywhere to notice.
+    # Two pollers racing on one card can each put its row back and undo the other's finished move,
+    # permanently, so only one may run. Which one is not this setting's job any more: every
+    # replica with it on stands for the lead, and the one that gets it polls (`db.poll_lead`,
+    # issue #214). Off, a replica never stands.
     #
     # There is no setting naming a board any more. Since issue #170 a board is read under the
     # authorisation of whoever linked it, and one named here had nobody recorded against it, so

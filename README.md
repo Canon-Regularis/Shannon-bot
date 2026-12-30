@@ -874,11 +874,11 @@ What is shared, and what that costs:
     stops reading it until somebody links it again. After a transfer, link it naming the old
     owner, since a bare number would now mean the new owner's board. After an account only renamed
     itself, link it by the bare number, because GitHub releases the old login.
-- **One poller, still.** Nothing elects a leader. Two pollers racing on one card can each put its
-  row back and undo the other's finished move, permanently. Set `SHANNON_POLL_BOARDS=false` on
-  every replica but one to prevent that. This used to be done by setting the project number to
-  zero. That stopped being enough once a board could be linked by a command: a second replica
-  would start polling as soon as somebody ran it, with no environment change anywhere to notice.
+- **One poller, elected.** Two pollers racing on one card can each put its row back and undo the
+  other's finished move, permanently. So the replicas elect one through a lock in PostgreSQL
+  (#214). The others stand by, and one of them takes over when the holder stops or dies. The log
+  says who has the lead. The lock needs a direct connection to PostgreSQL, so do not put a pooler
+  in transaction mode, such as PgBouncer, in between.
 
 ### Adding a server
 
@@ -1019,7 +1019,7 @@ See [Commands](#commands).
 | `SHANNON_GITHUB_BOARD_CLIENT_ID` | empty | The **second** registered application: a classic **OAuth App**, not a GitHub App. Used only to authorise a project board. See below |
 | `SHANNON_GITHUB_BOARD_CLIENT_SECRET` | empty | Exchanges the OAuth code for a board authorisation. Empty makes `/board link` and `/board authorise` refuse, rather than send somebody to GitHub to grant something that cannot be used. An empty `SHANNON_BOARD_CREDENTIAL_KEY` does the same |
 | `SHANNON_BOARD_CREDENTIAL_KEY` | empty | The Fernet key that board authorisations are encrypted with. See below |
-| `SHANNON_POLL_BOARDS` | `true` | Whether **this** process reads project boards. Run the poller in one replica only: nothing elects a leader, and two pollers racing on one card can each undo the other's finished move. This switch says which replica polls, a job a board number in the environment used to do |
+| `SHANNON_POLL_BOARDS` | `true` | Whether **this** process may read project boards. Several replicas can have it on: they elect one, and only that one polls. Set it to `false` on a replica that must never poll |
 | `SHANNON_PROJECT_POLL_SECONDS` | `2.0` | How often linked boards are read. It must be at least `1.0`, or Shannon does not start. A board that fits in one page is read with a conditional request, so an unchanged board costs no rate-limit budget. A board that needs more than one page cannot be read that way and is read whole every time, so that board alone is read every 60 s instead. Every other board keeps this interval |
 | `SHANNON_BOARD_MAY_MOVE_CARDS` | `true` | Whether a status set in Discord moves the item's card on the board. See below |
 | `SHANNON_BOARD_MAY_SET_STATUS` | `false` | Whether dragging a card may change the item's status. Off, because nothing GitHub sends says who moved a card. A board that could move items would be a way past the Project Manager role |
@@ -1545,8 +1545,9 @@ report, the task would end with one line in the log, and every later check would
 What the flusher and the reminder sender have not done waits in the database for a process that
 can do it.
 
-`poller` is also true where `SHANNON_POLL_BOARDS` is off, because then nothing polls. `reminders`
-is also true where there is no Discord token.
+`poller` is also true where `SHANNON_POLL_BOARDS` is off, because then nothing polls, and on a
+replica that stands by while another one polls. `reminders` is also true where there is no Discord
+token.
 
 ### Other routes
 
