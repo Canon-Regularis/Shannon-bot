@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta
 
-from sqlalchemy import Update, delete, func, or_, select, update
+from sqlalchemy import Update, delete, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,17 +13,20 @@ from shannon.domain.enums import DeliveryStatus
 from shannon.domain.json import JsonObject
 
 
-def _held(event_id: int) -> Update:
-    """An update of a delivery, only while it is still PROCESSING: the row this worker holds.
+def _held(event_id: int, held_until: datetime) -> Update:
+    """An update of a delivery, only while this worker still holds it.
 
     The one guard `finish`, `retry_later` and `give_up` share. Issue #268. Why the guard is there
-    at all is on `finish`.
+    at all is on `finish`. PROCESSING alone would not do: a row whose lease ran out and which
+    another worker took is PROCESSING too. The lease's own end tells the two apart, because each
+    lease of a row ends later than the one before it. Issue #215.
     """
     return (
         update(WebhookEvent)
         .where(
             WebhookEvent.id == event_id,
             WebhookEvent.status == DeliveryStatus.PROCESSING,
+            WebhookEvent.locked_until == held_until,
         )
         .execution_options(synchronize_session=False)
     )
@@ -140,39 +143,45 @@ class WebhookEventStore:
         # RETURNING makes no promise about order, and the order is the point.
         return sorted(claimed, key=lambda row: row.id)
 
-    async def release(self, event_ids: Sequence[int]) -> None:
+    async def release(self, leases: Sequence[tuple[int, datetime]]) -> None:
         """Hand leased deliveries back without counting an attempt against them.
 
-        Leaving them locked would keep the replacement process from touching them until the lease
-        ran out.
+        Each by its id and when its lease ends, so one another worker has since taken is left to
+        it. Leaving them locked would keep the replacement process from touching them until the
+        lease ran out.
         """
-        if not event_ids:
+        if not leases:
             return
         await self._session.execute(
             update(WebhookEvent)
-            .where(WebhookEvent.id.in_(event_ids), WebhookEvent.status == DeliveryStatus.PROCESSING)
+            .where(
+                tuple_(WebhookEvent.id, WebhookEvent.locked_until).in_(leases),
+                WebhookEvent.status == DeliveryStatus.PROCESSING,
+            )
             .values(status=DeliveryStatus.PENDING, locked_until=None)
             .execution_options(synchronize_session=False)
         )
 
-    async def finish(self, event_id: int, status: DeliveryStatus) -> None:
-        """Record the outcome, on the row this worker still holds.
+    async def finish(self, event_id: int, status: DeliveryStatus, *, held_until: datetime) -> bool:
+        """Record the outcome, on the row this worker still holds, and say whether it did.
 
-        Guarded on PROCESSING the way `release` is. Unreachable today, because a lease is
-        fifteen minutes and a batch cannot outlive its own: `Settings._lease_fits_a_batch`
-        refuses a configuration where it could. Shorten the lease past that guard and this is
-        a worker writing an outcome onto a delivery another replica has already taken.
+        Guarded the way `release` is. A batch cannot outlive its lease by running long, because
+        `Settings._lease_fits_a_batch` refuses a configuration where it could. A process or a
+        machine that was suspended can, and what it then has to say is about a delivery another
+        worker may have taken, and may be in the middle of.
         """
-        await self._session.execute(
-            _held(event_id).values(
+        return await self._record(
+            _held(event_id, held_until).values(
                 status=status, processed_at=func.now(), locked_until=None, last_error=None
             )
         )
 
-    async def retry_later(self, event_id: int, *, error: str, delay: timedelta) -> None:
+    async def retry_later(
+        self, event_id: int, *, held_until: datetime, error: str, delay: timedelta
+    ) -> bool:
         """Send it round again, on the row this worker still holds. See `finish`."""
-        await self._session.execute(
-            _held(event_id).values(
+        return await self._record(
+            _held(event_id, held_until).values(
                 status=DeliveryStatus.PENDING,
                 attempts=WebhookEvent.attempts + 1,
                 next_attempt_at=func.now() + interval(delay),
@@ -181,10 +190,10 @@ class WebhookEventStore:
             )
         )
 
-    async def give_up(self, event_id: int, *, error: str) -> None:
+    async def give_up(self, event_id: int, *, held_until: datetime, error: str) -> bool:
         """Stop trying, on the row this worker still holds. See `finish`."""
-        await self._session.execute(
-            _held(event_id).values(
+        return await self._record(
+            _held(event_id, held_until).values(
                 status=DeliveryStatus.FAILED,
                 attempts=WebhookEvent.attempts + 1,
                 processed_at=func.now(),
@@ -192,6 +201,9 @@ class WebhookEventStore:
                 last_error=error,
             )
         )
+
+    async def _record(self, outcome: Update) -> bool:
+        return bool(await rows_changed(self._session, outcome))
 
     async def prune(self, *, keep_for: timedelta) -> int:
         """Drop finished deliveries older than `keep_for`.

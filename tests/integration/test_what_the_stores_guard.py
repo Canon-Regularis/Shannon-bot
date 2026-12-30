@@ -170,6 +170,10 @@ class TestAWriteAboutTheThreadTheItemStillHas:
         assert await the_column(db_session, item_id, writer.column) == writer.landed
 
 
+# When the lease the row is held under ends.
+HELD_UNTIL = EARLIER + timedelta(minutes=15)
+
+
 async def a_delivery(session: AsyncSession, status: DeliveryStatus) -> int:
     """A delivery with something in every column an outcome writes."""
     event = WebhookEvent(
@@ -181,7 +185,7 @@ async def a_delivery(session: AsyncSession, status: DeliveryStatus) -> int:
         attempts=2,
         processed_at=EARLIER,
         next_attempt_at=EARLIER,
-        locked_until=EARLIER + timedelta(minutes=15),
+        locked_until=HELD_UNTIL,
         last_error="an earlier error",
     )
     session.add(event)
@@ -206,17 +210,19 @@ async def the_delivery(session: AsyncSession, event_id: int) -> tuple[object, ..
 
 
 async def finish(session: AsyncSession, event_id: int) -> None:
-    await WebhookEventStore(session).finish(event_id, DeliveryStatus.PROCESSED)
+    await WebhookEventStore(session).finish(
+        event_id, DeliveryStatus.PROCESSED, held_until=HELD_UNTIL
+    )
 
 
 async def retry_later(session: AsyncSession, event_id: int) -> None:
     await WebhookEventStore(session).retry_later(
-        event_id, error="discord is down", delay=timedelta(minutes=1)
+        event_id, held_until=HELD_UNTIL, error="discord is down", delay=timedelta(minutes=1)
     )
 
 
 async def give_up(session: AsyncSession, event_id: int) -> None:
-    await WebhookEventStore(session).give_up(event_id, error="still down")
+    await WebhookEventStore(session).give_up(event_id, held_until=HELD_UNTIL, error="still down")
 
 
 Outcome = Callable[[AsyncSession, int], Awaitable[None]]

@@ -248,7 +248,7 @@ class DeliveryWorker:
             logger.error(
                 "delivery %s (%s) cannot be handled: %s",
                 delivery.delivery_id,
-                delivery.subject,
+                delivery.described,
                 error.message,
             )
             await self._queue.give_up(delivery, error=self._reason(error))
@@ -286,7 +286,7 @@ class DeliveryWorker:
             logger.error(
                 "giving up on delivery %s (%s) after %s attempts: %s",
                 delivery.delivery_id,
-                delivery.subject,
+                delivery.described,
                 attempts,
                 reason,
                 exc_info=trace,
@@ -298,7 +298,7 @@ class DeliveryWorker:
         logger.warning(
             "delivery %s (%s) failed (attempt %s), retrying in %ss: %s",
             delivery.delivery_id,
-            delivery.subject,
+            delivery.described,
             attempts,
             int(delay.total_seconds()),
             reason,

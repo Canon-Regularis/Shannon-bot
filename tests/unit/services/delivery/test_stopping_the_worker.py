@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -35,6 +35,7 @@ def a_delivery(number: int) -> Delivery:
         event_type="issues",
         payload={"action": "opened"},
         attempts=0,
+        held_until=datetime(2026, 12, 30, 12, 0, tzinfo=UTC),
     )
 
 
