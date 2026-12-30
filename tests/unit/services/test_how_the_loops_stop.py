@@ -34,6 +34,7 @@ from shannon.services.transcripts.flush import TranscriptFlusher
 from shannon.services.transcripts.publish import TranscriptPublisher
 from shannon.services.workflow import WorkflowOutcome
 from tests.fakes.boards import FakeBoard
+from tests.fakes.lead import FakeLead
 from tests.fakes.threads import FakeThreadGateway
 from tests.support.loops import SkippingLoop
 from tests.support.waiting import until
@@ -216,9 +217,21 @@ class Unmoved:
         raise AssertionError("every pass is stood in for, so nothing is moved")
 
 
-def a_poller(passes: Passes, monkeypatch: pytest.MonkeyPatch, *, interval: float) -> ProjectPoller:
+def a_poller(
+    passes: Passes,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    interval: float,
+    lead: FakeLead | None = None,
+) -> ProjectPoller:
     poller = ProjectPoller(
-        NOWHERE, FakeBoard(), Unsynced(), Unmoved(), FakeThreadGateway(), interval=interval
+        NOWHERE,
+        FakeBoard(),
+        Unsynced(),
+        Unmoved(),
+        FakeThreadGateway(),
+        lead or FakeLead(),
+        interval=interval,
     )
     monkeypatch.setattr(poller, "run_once", passes)
     return poller
@@ -255,6 +268,64 @@ class TestThePoller:
             assert await stopped_while_waiting(poller.run_forever(), poller.stop, passes) < 1
 
         on_a_skipping_clock(scenario)
+
+    def test_a_stop_ends_the_wait_of_a_copy_that_stands_by(self) -> None:
+        """Issue #214. It waits the interval between tries like any other pass."""
+
+        async def scenario() -> None:
+            lead = FakeLead(leads=False)
+            poller = ProjectPoller(
+                NOWHERE,
+                FakeBoard(),
+                Unsynced(),
+                Unmoved(),
+                FakeThreadGateway(),
+                lead,
+                interval=600.0,
+            )
+            task = asyncio.create_task(poller.run_forever())
+            await until(lambda: lead.taken == 1)
+            clock = asyncio.get_running_loop().time
+            started = clock()
+
+            poller.stop()
+            await task
+
+            assert clock() - started < 1
+            assert lead.taken == 1, "it stood for the lead again after being asked to stop"
+
+        on_a_skipping_clock(scenario)
+
+    async def test_the_lead_is_given_back_when_it_stops(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        lead = FakeLead()
+        passes = Passes()
+        poller = a_poller(passes, monkeypatch, interval=600.0, lead=lead)
+        task = asyncio.create_task(poller.run_forever())
+        await until(lambda: passes.count == 1)
+        assert lead.given_back == 0
+
+        poller.stop()
+        await asyncio.wait_for(task, timeout=PROMPTLY)
+
+        assert lead.given_back == 1
+
+    async def test_the_lead_is_given_back_when_it_is_cancelled(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        lead = FakeLead()
+        passes = Passes()
+        task = asyncio.create_task(
+            a_poller(passes, monkeypatch, interval=600.0, lead=lead).run_forever()
+        )
+        await until(lambda: passes.count == 1)
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert lead.given_back == 1
 
     def test_it_says_it_is_stopping_once_asked(self, monkeypatch: pytest.MonkeyPatch) -> None:
         poller = a_poller(Passes(), monkeypatch, interval=600.0)

@@ -34,6 +34,7 @@ from shannon.commands.track import build_track_command
 from shannon.commands.unregister import build_unregister_command
 from shannon.commands.workflow import build_workflow_commands
 from shannon.config import Settings, get_settings
+from shannon.db.poll_lead import PollLead
 from shannon.db.session import build_engine, build_sessionmaker
 from shannon.db.stores.muted_members import MutedMemberStore
 from shannon.db.stores.team_links import TeamLinkStore
@@ -200,7 +201,8 @@ class Container:
     commands: tuple[Installable, ...]
     # Opened in `build_container` and reachable from nowhere else, so this is the only
     # thing that can close them: the App's own HTTP client, and the transport the API client
-    # and the board reader share, which is built whether or not card writes are on. Issue #271.
+    # and the board reader share, which is built whether or not card writes are on. Issue #271. The
+    # connection the poller leads on too, which it lets go of itself when it is stopped (#214).
     # Kept apart from `github` because that one may be a fake with nothing to close.
     also_opened: tuple[Closes, ...]
     # Held so the three OAuth routes can reach it. They are the one place in this project that is
@@ -1267,6 +1269,9 @@ def build_container(
     # outage stretches the two together.
     worker_settings = WorkerSettings.from_settings(settings)
 
+    # Opens nothing until the poller asks for the lead, so a process that may not poll never does.
+    poll_lead = PollLead(engine)
+
     return Container(
         settings=settings,
         engine=engine,
@@ -1280,6 +1285,7 @@ def build_container(
             build_item_sync(sessionmaker, threads, TicketPolicy()),
             workflow,
             threads,
+            poll_lead,
             polling=settings.poll_boards,
             interval=settings.project_poll_seconds,
             may_set_status=settings.board_may_set_status,
@@ -1339,5 +1345,5 @@ def build_container(
             conversations,
             capturing=settings.capture_discord_messages,
         ),
-        also_opened=(app_http, transport),
+        also_opened=(app_http, transport, poll_lead),
     )

@@ -40,6 +40,7 @@ from shannon.domain.models import RepositorySnapshot
 from shannon.domain.tracking import TrackedEvent
 from shannon.github.errors import GitHubRateLimitError
 from shannon.github.projects import BoardItem
+from shannon.services.leading import BoardLead, LeadLostError
 
 # The poller's name, not this module's. Operators read the poller's log as one stream, and tests
 # filter on that name: a card's fate is still the poller's news, wherever its code lives.
@@ -162,9 +163,11 @@ class CardFates:
         sessionmaker: async_sessionmaker[AsyncSession],
         cards: ReadsOneCard,
         threads: SaysAndShuts,
+        lead: BoardLead,
         clock: Callable[[], float],
     ) -> None:
         self._sessionmaker = sessionmaker
+        self._lead = lead
         self._cards = cards
         self._threads = threads
         self._clock = clock
@@ -175,6 +178,14 @@ class CardFates:
         self._asked: dict[int, float] = {}
         self._gone_once: set[int] = set()
         self._card_read_at: dict[tuple[str, int], float] = {}
+
+    def forget_doubts(self) -> None:
+        """Drop every first "no such card", because another copy follows the cards now.
+
+        A deletion needs two answers a few seconds apart, see `_gone`. One kept through another
+        copy's turn at the boards would let a single answer much later pass for the second.
+        """
+        self._gone_once.clear()
 
     async def settle(self, board: Board, items: Sequence[BoardItem]) -> Settled:
         """Follow every mirrored draft card to wherever the board has put it. Issue #198.
@@ -217,6 +228,8 @@ class CardFates:
                 await self._keep_its_page(board, row, card)
                 if not await self._follow(row, card):
                     owed.add(row.card_id)
+            except LeadLostError:
+                raise
             except Exception:
                 # One card's surprise is that card's, as in the poller's `_mirror_drafts`, and held
                 # back from its sync as well: whatever went wrong may have left its row half way.
@@ -234,11 +247,12 @@ class CardFates:
         card coming back out of its sync meanwhile, see `settle`.
         """
         fate = _fate_of(card, archived=row.archived)
+        if fate is None:
+            return True
+        await self._lead.must_hold()
         if fate is _Fate.ARCHIVED:
             return await self._archive(row)
-        if fate is _Fate.RESTORED:
-            return await self._restore(row)
-        return True
+        return await self._restore(row)
 
     def _still_in(self, guild_id: int) -> bool:
         """Whether the bot is in a server now. Not connected counts as no: waiting suits both."""
@@ -334,6 +348,7 @@ class CardFates:
                 row.thread_id,
             )
             return
+        await self._lead.must_hold()
         self._gone_once.discard(row.tracked_item_id)
         await self._retire(row)
 
@@ -499,6 +514,8 @@ class CardFates:
                     # GitHub has said what became of the card and only Discord is behind, so it is
                     # due again at the board's next question rather than after its wait.
                     self._asked.pop(row.tracked_item_id, None)
+        except LeadLostError:
+            raise
         except Exception:
             logger.exception("could not follow card %s to where the board has put it", row.card_id)
         return None

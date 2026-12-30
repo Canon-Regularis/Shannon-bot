@@ -129,6 +129,7 @@ from shannon.services.card_fates import (
     say_and_shut_again,
     shut_before_saying,
 )
+from shannon.services.leading import BoardLead, HoldsTheLead, LeadLostError
 from shannon.services.stopping import StopSignal
 from shannon.services.sync.draft_cards import (
     ReadsBoards,
@@ -205,6 +206,7 @@ class ProjectPoller:
         sync: SyncsItems,
         workflow: MovesStatus,
         threads: SaysAndShuts,
+        lead: HoldsTheLead,
         *,
         polling: bool = True,
         interval: float = 2.0,
@@ -224,7 +226,8 @@ class ProjectPoller:
         # because a wall clock stepped back by an NTP correction would hold a board back for as
         # long as it moved.
         self._clock = clock
-        self._fates = CardFates(sessionmaker, projects, threads, clock)
+        self._lead = BoardLead(lead)
+        self._fates = CardFates(sessionmaker, projects, threads, self._lead, clock)
         # Boards already said to be unreadable, so the line is loud once and then DEBUG. This
         # runs every couple of seconds since issue #189, and a board nobody's authorisation
         # stands behind - every board linked before issue #170, until somebody links it again -
@@ -251,17 +254,16 @@ class ProjectPoller:
 
     @property
     def enabled(self) -> bool:
-        """Whether this process reads boards at all.
+        """Whether this process may read boards at all.
 
         It used to mean "a board is configured", read once from a number at boot - which made a
         board linked afterwards invisible until a restart, because the task itself was only
         created when this was true. It now means what the operator actually decides: whether
-        THIS process is the one that polls. Which boards exist is a question for the database,
+        THIS process may be the one that polls. Which boards exist is a question for the database,
         asked afresh every pass.
 
-        That moves where the multi-replica off switch lives. Setting the number to zero on every
-        replica used to be what stopped two pollers racing on one card and undoing each other's
-        moves; `SHANNON_POLL_BOARDS` is now that switch, and the number no longer is.
+        Which of several copies does poll is not decided here. They elect one, see `BoardLead`,
+        and a copy with this off never stands. Issue #214.
         """
         return self._polling
 
@@ -285,6 +287,9 @@ class ProjectPoller:
         """
         if not self.enabled:
             return 0
+        if not await self._lead.take():
+            self._fates.forget_doubts()
+            return 0
 
         moved = 0
         for board in await self._boards():
@@ -294,6 +299,11 @@ class ProjectPoller:
                 continue
             try:
                 moved += await self._poll(board)
+            except LeadLostError:
+                # Everything this pass read may be out of date by now, for the boards after this
+                # one as well. The next pass stands for the lead again and reads afresh.
+                logger.info("ending this pass over the project boards part way")
+                break
             except GitHubRateLimitError:
                 # The App installation's limit, from moving a card: every board's, not this
                 # one's, so only the loop can wait it out.
@@ -453,6 +463,7 @@ class ProjectPoller:
             stored, thread_id = seen.get(item.item_id, (None, None))
             if not _has_moved(item, stored, thread_id):
                 continue
+            await self._lead.must_hold()
             try:
                 result = await self._sync.sync(self._snapshot(board, item))
             except ShannonError as error:
@@ -546,9 +557,10 @@ class ProjectPoller:
         for item in wrapped:
             try:
                 moved += await self._move_one(board, item, state, readable)
-            except GitHubRateLimitError:
-                # The one failure that is about the pass rather than about the card. Waiting is
-                # the only thing that helps and `run_forever` is where the waiting is done.
+            except (GitHubRateLimitError, LeadLostError):
+                # The two failures that are about the pass rather than about the card. A limit can
+                # only be waited out, and `run_forever` is where the waiting is done. A lead that
+                # is lost means another copy may be moving these cards now.
                 raise
             except Exception:
                 # The same bargain the draft half makes, for the same reason. Everything below
@@ -646,6 +658,7 @@ class ProjectPoller:
             await self._remember_column(tracked, column, readable)
             return 0
 
+        await self._lead.must_hold()
         try:
             # Nobody is acting, which is both the mechanism and the truth. This runs BECAUSE
             # the card moved, so writing to the board would put back the column it has just
@@ -781,6 +794,10 @@ class ProjectPoller:
                 tracked.column,
             )
             return False
+        # Without asking whether this copy still leads. A move that went through is written down
+        # even where the lead went meanwhile, or a card seen for the first time would stay unseen
+        # and its next move would be taken for a first look. A column written late, over a newer
+        # one, costs little: it differs from the board, so the next pass makes the newer move again.
         async with self._sessionmaker() as session, session.begin():
             await TrackedItemStore(session).remember_column(tracked.tracked_item_id, column)
         return True
@@ -830,6 +847,7 @@ class ProjectPoller:
             if ghost is None or ghost.thread_id is None:
                 continue
 
+            await self._lead.must_hold()
             async with self._sessionmaker() as session, session.begin():
                 let_go = await ThreadPointerStore(session).forget_thread(
                     ghost.tracked_item_id, dead_thread_id=ghost.thread_id
@@ -977,6 +995,7 @@ class ProjectPoller:
         if not pairs:
             return
 
+        await self._lead.must_hold()
         async with self._sessionmaker() as session, session.begin():
             await TrackedItemStore(session).remember_cards(pairs)
 
@@ -990,7 +1009,16 @@ class ProjectPoller:
         A failure is logged and waited out rather than ending the loop, for the reason the
         delivery worker does the same: a board that cannot be read this minute is usually
         readable the next, and a poller that dies takes the feature with it until a restart.
+
+        The lead is given back on the way out however this ends, so another copy takes over at its
+        next pass rather than when this process has finished closing.
         """
+        try:
+            await self._read_until_stopped()
+        finally:
+            await self._lead.give_back()
+
+    async def _read_until_stopped(self) -> None:
         while not self._stop.requested:
             wait = self._interval
             try:
