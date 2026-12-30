@@ -260,6 +260,10 @@ class ItemRecorder:
         # which for a quiet repository may never come. The rest of this method already refuses to
         # believe such a payload about anything; the name is the piece that was believing it.
         #
+        # That answer is about the item. A delivery newer than anything its own item was written
+        # from can still be older than another item's, so `follow_rename` compares its number with
+        # the newest one applied to any of them.
+        #
         # Below the item, because until the row is there the answer above is not known yet.
         #
         # And never for a ticket. A draft card has no repository on GitHub, so its snapshot carries
@@ -274,6 +278,7 @@ class ItemRecorder:
                 repo_url=snapshot.repository.html_url,
                 private=snapshot.repository.private,
                 owner_id=snapshot.repository.owner_id,
+                arrived=arrived,
             )
 
         roles: Mapping[ActorRole, Sequence[Actor]] = self._policy.assignments(snapshot)

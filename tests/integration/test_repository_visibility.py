@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
 
 import pytest
 from sqlalchemy import text
@@ -23,6 +24,7 @@ from shannon.db.models import Repository
 from shannon.db.stores.repositories import RepositoryStore
 from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.domain.enums import ObjectType, Status
+from shannon.services.sync.items import ItemSyncService
 from tests.support.db import blocked_on_a_row
 
 pytestmark = pytest.mark.integration
@@ -608,3 +610,134 @@ class TestKeepingItCurrent:
             )
 
         assert "now public" in caplog.text
+
+
+class TestADeliveryThatWasOvertaken:
+    """Issue #215. Two items' deliveries are not kept in order, and each carries the repository as
+    it was when GitHub sent it. Being current for its own item says nothing about that."""
+
+    async def applied(self, session: AsyncSession, stored: Repository, *arrived: int) -> None:
+        """An item for each of these, last written by that delivery."""
+        for number in arrived:
+            item = await TrackedItemStore(session).get_or_create(
+                repository_id=stored.id,
+                object_type=ObjectType.ISSUE,
+                github_object_id=number,
+                github_object_number=number,
+                github_url=f"https://github.com/acme/widget/issues/{number}",
+                title="seeded",
+                github_state="open",
+                status=Status.NOT_REVIEWED,
+            )
+            item.last_delivery_id = number
+        await session.commit()
+
+    async def follow(
+        self,
+        session: AsyncSession,
+        stored: Repository,
+        name: str,
+        *,
+        arrived: int | None,
+        private: bool | None = None,
+        owner_id: int | None = None,
+    ) -> bool:
+        moved = await RepositoryStore(session).follow_rename(
+            stored,
+            repo_name=name,
+            repo_url=f"https://github.com/{name}",
+            private=private,
+            owner_id=owner_id,
+            arrived=arrived,
+        )
+        await session.commit()
+        return moved
+
+    async def test_it_does_not_put_the_old_name_back(
+        self, db_session: AsyncSession, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        stored = await a_repository(db_session)
+        await self.applied(db_session, stored, 20, 7)
+
+        with caplog.at_level(logging.INFO):
+            assert await self.follow(db_session, stored, "acme/older", arrived=19) is False
+
+        assert stored.repo_name == "acme/widget"
+        assert stored.repo_url == "https://github.com/acme/widget"
+        assert "acme/widget, under the name acme/older, is older than one" in caplog.text
+
+    async def test_nor_the_old_visibility_or_the_old_owner(self, db_session: AsyncSession) -> None:
+        stored = await a_repository(db_session, private=True, owner_id=8)
+        await self.applied(db_session, stored, 20)
+
+        await self.follow(db_session, stored, "acme/widget", arrived=19, private=False, owner_id=7)
+
+        assert (stored.private, stored.github_owner_id) == (True, 8)
+
+    @pytest.mark.parametrize("arrived", [20, 21])
+    async def test_a_newer_one_is_followed_and_so_is_the_same_one_again(
+        self, db_session: AsyncSession, arrived: int
+    ) -> None:
+        stored = await a_repository(db_session)
+        await self.applied(db_session, stored, 20)
+
+        assert await self.follow(db_session, stored, "acme/gadget", arrived=arrived) is True
+
+        assert stored.repo_name == "acme/gadget"
+
+    async def test_another_repositorys_deliveries_say_nothing_about_this_one(
+        self, db_session: AsyncSession
+    ) -> None:
+        stored = await a_repository(db_session)
+        other = await RepositoryStore(db_session).add(
+            github_repo_id=501,
+            repo_name="acme/other",
+            repo_url="https://github.com/acme/other",
+            discord_guild_id=GUILD + 1,
+        )
+        await self.applied(db_session, other, 20)
+
+        assert await self.follow(db_session, stored, "acme/gadget", arrived=19) is True
+
+    async def test_a_command_is_followed_whatever_was_applied(
+        self, db_session: AsyncSession
+    ) -> None:
+        """It has no number, and has just asked GitHub."""
+        stored = await a_repository(db_session)
+        await self.applied(db_session, stored, 20)
+
+        assert await self.follow(db_session, stored, "acme/gadget", arrived=None) is True
+
+    async def test_a_newer_one_that_changed_nothing_counts_too(
+        self, db_session: AsyncSession, db_sessionmaker: async_sessionmaker[AsyncSession]
+    ) -> None:
+        """Made private and public again: the later word agrees with the row and leaves it alone.
+        It lands after this one has read the row, as the other worker's would."""
+        stored = await a_repository(db_session, private=False)
+        await db_session.commit()
+        await db_session.refresh(stored)
+        async with db_sessionmaker() as other:
+            await self.applied(other, stored, 20)
+
+        await self.follow(db_session, stored, "acme/widget", arrived=19, private=True)
+
+        assert stored.private is False
+
+    async def test_a_delivery_that_is_current_for_its_item_does_not_rename_the_repository(
+        self,
+        db_session: AsyncSession,
+        registered: Repository,
+        issue_service: ItemSyncService,
+        sync_service: ItemSyncService,
+        issue_event,
+        pr_event,
+    ) -> None:
+        """The whole way through: the rename arrives with one item, the older name with another."""
+        sent = pr_event("opened")
+        renamed = replace(sent, repository=replace(sent.repository, name="new-name"))
+        await sync_service.sync(renamed, arrived=20)
+
+        await issue_service.sync(issue_event("opened"), arrived=19)
+
+        await db_session.refresh(registered)
+        assert registered.repo_name == renamed.repository.full_name
