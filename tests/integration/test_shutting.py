@@ -13,15 +13,20 @@ and the refusal it has to swallow.
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import logging
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from shannon.db.models import Repository
+from shannon.services.sync import shutting as shutting_module
 from shannon.services.sync.items import ItemSyncService
+from shannon.services.sync.one_at_a_time import ItemLock
 from shannon.services.sync.shutting import KeepsThreadsShut
 from tests.fakes.threads import FakeThreadGateway
+from tests.support.db import blocked_on_a_row
 
 pytestmark = pytest.mark.integration
 
@@ -137,6 +142,69 @@ async def test_a_thread_that_is_gone_is_the_same_answer(
     await KeepsThreadsShut(db_sessionmaker, threads).again(
         tracked_item_id=result.tracked_item_id, thread_id=result.thread_id
     )
+
+
+async def test_a_thread_reopened_in_the_meantime_is_left_open(
+    registered: Repository,
+    issue_service: ItemSyncService,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+    threads: FakeThreadGateway,
+    issue_event,
+) -> None:
+    """Issue #215. The row is read, the item is reopened by somebody else, and only then is the
+    thread shut: closed for good, on an item that is open."""
+    result = await issue_service.sync(issue_event("opened"))
+    assert result.tracked_item_id is not None
+    assert result.thread_id is not None
+    await issue_service.sync(issue_event("closed", **CLOSED))
+    item = issue_event("reopened").github_object_id
+
+    async with ItemLock(db_sessionmaker).held(item):
+        # Its own context, or it would find the lock already its own.
+        shutting = asyncio.create_task(
+            KeepsThreadsShut(db_sessionmaker, threads).again(
+                tracked_item_id=result.tracked_item_id, thread_id=result.thread_id
+            ),
+            context=contextvars.Context(),
+        )
+        await blocked_on_a_row(db_sessionmaker, shutting)
+        await issue_service.sync(issue_event("reopened", updated_at="2026-08-12T12:00:00Z"))
+    await shutting
+
+    assert threads.threads[result.thread_id].locked is False
+    assert threads.threads[result.thread_id].archived is False
+
+
+async def test_an_item_somebody_keeps_hold_of_is_not_waited_out(
+    registered: Repository,
+    issue_service: ItemSyncService,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+    threads: FakeThreadGateway,
+    issue_event,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The line was said, so the delivery that said it must not fail for this."""
+    monkeypatch.setattr(shutting_module, "SHUT_WAIT_SECONDS", 0.1)
+    result = await issue_service.sync(issue_event("opened"))
+    assert result.tracked_item_id is not None
+    assert result.thread_id is not None
+    await issue_service.sync(issue_event("closed", **CLOSED))
+    asked = len(threads.shut_calls)
+
+    async with ItemLock(db_sessionmaker).held(issue_event("closed").github_object_id):
+        with caplog.at_level(logging.WARNING):
+            # Well under the wait a sync allows itself, which this must not take.
+            async with asyncio.timeout(10):
+                await asyncio.create_task(
+                    KeepsThreadsShut(db_sessionmaker, threads).again(
+                        tracked_item_id=result.tracked_item_id, thread_id=result.thread_id
+                    ),
+                    context=contextvars.Context(),
+                )
+
+    assert threads.shut_calls[asked:] == []
+    assert "could not shut the thread" in caplog.text
 
 
 class TestAfterAPostThatKnowsOnlyWhereItWent:
