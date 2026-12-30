@@ -181,7 +181,8 @@ A review that asks for changes reaches whoever has to make them.
   thread: ``Merged into `feat-a` ``, `That is #12's branch`. That thread is told too: `#13 was
   merged into this branch`. Where two open pull requests share the branch, neither is named or told.
 - A pull request given another base says so, whoever changed it: ``Now targets `main` ``,
-  ``Was `feat-a` ``. GitHub changes it by itself once a merged pull request's branch is deleted.
+  ``Was `feat-a` ``. GitHub changes it by itself when it deletes the branch of a merged pull
+  request, and in one of its own stacks when the layer below merges.
 - A finished item's thread is shut: locked, and archived out of the channel. It opens again if the
   item does.
 - A draft card's thread follows its card off the board the same way:
@@ -242,10 +243,10 @@ opened in a new thread is linked in the other blocks from the next read of its s
   moved to, and an open layer written down at that same place leaves the other layers' blocks. The
   other layers' blocks in both stacks are redrawn. A close is not told. A new position in the same
   stack, and every other layer's place, wait for the next delivery that can ask.
-- The bottom note is read off GitHub's list, which keeps merged layers. If GitHub drops them, the
-  layers above are counted again without a line, the bottom note goes unsaid, and a landing is told
-  only to the layers still listed and counted from them: a landed stack that lists nothing says no
-  landing.
+- The bottom note is read off GitHub's list, which keeps merged layers in their places, before and
+  after the stack has landed. If GitHub ever drops one, the layers above are counted again without a
+  line, the bottom note goes unsaid, and a landing is told only to the layers still listed and
+  counted from them: a landed stack that lists nothing says no landing.
 - An untracked layer counts towards the size, but is not listed. A layer not placed in a list's
   stack (in no stack yet, or in another) is told no note from that list; where it is that list's
   lowest open layer, nobody is told they are the bottom.
@@ -273,6 +274,9 @@ that one has merged.
   keeps the place it last showed until its next sync or a `/regenerate` in its thread.
 - A merged or closed layer stays in the chain while an open one stands on it. When GitHub moves a
   layer onto the merged one's own base, it keeps its place.
+- GitHub moves a layer when it deletes the merged branch itself, as it does with "Automatically
+  delete head branches" on. If that branch is deleted through GitHub's API, GitHub closes the layer
+  on it instead, and its thread says it was closed.
 - Where two pull requests target the same branch, the one already in the chain keeps the place. With
   neither in it yet, neither is placed until one of them goes. One that merged into the branch
   while the other had the place still takes it then, with the layers on it. Nothing new is placed on

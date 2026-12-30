@@ -481,6 +481,10 @@ class HttpGitHubClient:
         the one every other read pins. Only this read moves forward. A body that cannot be read is
         an outage rather than an empty stack: reading it as empty would tell every layer it left.
         So is one about another stack, which would be planned as this one.
+
+        An App's token reads it with Pull requests: read, and is answered 403 without that:
+        checked against a real stack on 2026-12-30, with the token GitHub gives a workflow.
+        Issue #351.
         """
         endpoint = f"{_repository(owner, name)}/stacks/{number}"
         try:
