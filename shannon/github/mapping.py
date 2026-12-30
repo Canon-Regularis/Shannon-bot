@@ -465,12 +465,17 @@ def _note_fields(payload: JsonObject, *, created: str) -> _NoteFields:
     }
 
 
+def _sha(payload: object) -> str | None:
+    sha = payload.get("sha") if is_json_object(payload) else None
+    return sha if isinstance(sha, str) and sha else None
+
+
 def commit_ref(payload: object) -> CommitRef | None:
     """One row of a compare; a row with no SHA is dropped rather than rendered as a gap."""
     if not is_json_object(payload):
         return None
-    sha = payload.get("sha")
-    if not isinstance(sha, str) or not sha:
+    sha = _sha(payload)
+    if sha is None:
         return None
 
     inner = payload.get("commit")
@@ -482,6 +487,7 @@ def commit_ref(payload: object) -> CommitRef | None:
         # email address; the second is whatever the committer typed into their git config.
         author=actor(payload.get("author")),
         merge=is_json_list(parents) and len(parents) > 1,
+        parents=_each(parents, _sha),
     )
 
 

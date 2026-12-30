@@ -673,8 +673,9 @@ later. Do not start one until it has been rewritten and agreed.
 ### Decided against
 
 - **Encrypting every table.** See "Only the board token is encrypted" above.
-- **Hiding a commit announced in two threads.** It would take a GitHub call per commit. That
-  triples what a push costs, to hide something true.
+- **Hiding a commit announced in two threads.** A pull request does not announce commits its base
+  branch already has: one compare answers that for the whole push. A commit that came from any other
+  branch is new to the pull request, so its line is true.
 - **Checking each commit hash with GitHub.** It would take a call per hash. The bot recognises
   hashes by their shape.
 

@@ -234,6 +234,19 @@ class TestOneCommitOffACompare:
         assert found is not None
         assert found.merge is False
 
+    def test_the_commits_under_it_are_named_in_githubs_order(self) -> None:
+        found = mapping.commit_ref(commit_row(parents=[{"sha": "b"}, {"sha": "c"}]))
+
+        assert found is not None
+        assert found.parents == ("b", "c")
+
+    @pytest.mark.parametrize("parents", [None, "b", [None, {}, {"sha": None}, {"sha": ""}]])
+    def test_a_parent_with_no_sha_is_left_out(self, parents: object) -> None:
+        found = mapping.commit_ref(commit_row(parents=parents))
+
+        assert found is not None
+        assert found.parents == ()
+
     @pytest.mark.parametrize("sha", UNUSABLE_NAMES)
     def test_a_row_without_a_sha_is_no_commit(self, sha: object) -> None:
         """Nothing downstream could claim it: the note key is the SHA, so a row without one cannot

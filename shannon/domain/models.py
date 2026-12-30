@@ -454,6 +454,9 @@ class CommitRef:
     # More than one parent. A merge itself is announced by nothing: the commits it brings in are
     # each judged on their own terms.
     merge: bool
+    # The SHAs right under it, which is how a push tells what the pull request already had from
+    # what it brought in (#350). Nothing else reads them.
+    parents: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -468,7 +471,10 @@ class CommitStats:
 
 @dataclass(frozen=True, slots=True)
 class CommitRange:
-    """What one push did to a branch, as the compare endpoint answers it."""
+    """What one end of a compare has that the other does not, as GitHub answers it.
+
+    The two heads of a push, or a pull request's base branch and its head (#350).
+    """
 
     # GitHub's own word: "ahead", "behind", "diverged" or "identical". Kept as the word because
     # two of the four mean the branch was rewritten and the caller is the one that says which two.
