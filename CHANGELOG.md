@@ -9996,3 +9996,34 @@ feature end to end rather than assuming a predecessor the file never recorded.
 - **Tests.** Two copies started together; the reader stopped, killed, and cut off part way through
   drafts, archived, deleted, converted and moved cards; a database that stops answering; and a move
   undone while the lead changes.
+
+## The queue keeps each item's deliveries in order
+
+- **Two workers could handle the deliveries of one pull request the wrong way round.** The queue
+  never gave one delivery to two workers, and promised nothing more. A comment handled before the
+  pull request it is on was there is ignored for good, and lines could land in the wrong order. One
+  worker runs today, so nobody has seen this. It is the first part of #215, which adds more.
+- **Now a worker leaves alone what another one has.** Each delivery is stored with what it is about:
+  the repository and number, or the account for an installation. While a worker holds a delivery
+  about an item, no other worker takes one about the same item.
+- **A failed delivery still holds nothing up.** It waits for its next attempt, and the ones behind
+  it go ahead, as before.
+- **A worker that lost a delivery can no longer finish it.** Where its lease ran out and another
+  worker took over, its late answer changes nothing, and the log says so.
+- **A delivery that was overtaken no longer puts back a repository's old name**, its visibility or
+  its owner. Its number is compared with the newest delivery applied to any item of the repository.
+- **A thread is no longer shut just after somebody reopened its item.** A line posted in a closed
+  item's thread shuts it again afterwards, and now waits up to 2 seconds for whoever is changing the
+  item, and looks again before it shuts.
+- **A stop hands back the delivery it cuts off too.** That one used to stay leased for up to 15
+  minutes, and now the item's later deliveries would have waited with it. A worker that could not
+  hand its deliveries back, because the database was away, does so before it takes any more.
+- **What gets slower with one worker.** Only this: when the process is killed outright, later
+  deliveries about the items it was on wait until its lease ends, up to 15 minutes. They used to go
+  ahead.
+- **For whoever deploys it.** Migration `0043` adds one empty column and fills nothing. The deploy
+  script does not roll back past a migration by itself. Two more database connections are allowed
+  for in the pool.
+- **Tests.** Three workers emptying one backlog; two choosing at the same moment; one frozen while
+  it chooses; one that outlived its lease; and a comment that arrives while another worker is still
+  opening its pull request's thread.
