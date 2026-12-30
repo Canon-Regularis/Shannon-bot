@@ -35,6 +35,7 @@ class StackRef:
     a stack, and leaves it off once it is not. The number is enough to read the stack whole, which
     is where every place is taken from; the position and size, where the payload gives them, are
     only for placing this pull request when the stack cannot be read. They come both or neither.
+    Merged layers count in both, as they do in GitHub's list.
     """
 
     number: int
@@ -61,11 +62,14 @@ class StackSnapshot:
     """A whole stack, as `GET /repos/{owner}/{repo}/stacks/{number}` answers it.
 
     The layers come bottom first, and a layer's position is its place in that order: GitHub sends
-    no position of its own here. Each layer carries its merge time, so a merged layer is expected
-    to stay in the list, and the bottom and landing notes are read off it. GitHub does not say so
-    in as many words, so a list that drops one is handled too: the layers above are counted again
-    quietly, the bottom note goes unsaid, and a landing is told only to the layers still listed and
-    counted from them; a landed stack that lists nothing says no landing.
+    no position of its own here. Each layer carries its merge time, and the bottom and landing
+    notes are read off it.
+
+    A merged layer stays in the list, in its place, and a stack that has landed still lists all of
+    them: checked against a real stack on 2026-12-30, issue #351. A list that drops one is handled
+    all the same: the layers above are counted again quietly, the bottom note goes unsaid, and a
+    landing is told only to the layers still listed and counted from them; a landed stack that
+    lists nothing says no landing.
     """
 
     number: int

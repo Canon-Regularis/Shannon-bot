@@ -9951,3 +9951,20 @@ feature end to end rather than assuming a predecessor the file never recorded.
 - **Tests.** Merges of the base by the pusher, by somebody else and with no account; work pushed
   with the merge, older than the list and past ten; another branch; every case where the base cannot
   tell; GitHub down, then the retry; and which pushes make the call.
+
+## What GitHub does with stacks and with a base it changes itself is checked
+
+- **Two things the stack and chain lines rely on are not clearly documented by GitHub** (#351). Both
+  were tried in a scratch repository on 2026-12-30, and both hold. No behaviour changes.
+- **Reading a stack.** An App's token reads one with Pull requests: read, which this App has, and is
+  answered 403 without it. Merged layers stay in GitHub's list, in their places, before and after
+  the stack has landed. So the bottom note and the landing have what they need.
+- **A base GitHub changed itself.** The `edited` delivery names the old base, so the thread says
+  `Now targets`. GitHub sends it for a stack once the layer below has merged, and for a chain made
+  by hand once it has deleted the merged branch.
+- **New to know, for chains made by hand.** When the merged branch is deleted through the API
+  instead, GitHub closes the pull request on it and does not move it.
+- **For whoever deploys it.** Nothing new. The two checks the entries for #289 ask for after a
+  deploy are still worth one look in a real thread: the token tried here was the one GitHub gives a
+  workflow, and not this App's.
+- **Tests.** The real bodies, cut down, with the tests' own repository and numbers put in.

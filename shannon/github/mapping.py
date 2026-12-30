@@ -255,7 +255,13 @@ def _ref_or_none(value: object) -> str | None:
 
 def base_was(payload: JsonObject) -> str | None:
     """The base branch a pull request had before this `edited` delivery, or None where the edit
-    was of something else. `changes` holds only what changed, each with what it was. Issue #289."""
+    was of something else. `changes` holds only what changed, each with what it was. Issue #289.
+
+    GitHub sends the same when it changes the base itself, because the layer below merged: checked
+    on 2026-12-30, issue #351, on a chain whose branch GitHub deleted with the merge and on a stack.
+    In a chain whose merged branch is deleted through the API, GitHub closes the pull request on it
+    instead, and sends a `closed` with the old base still on it and no `changes`.
+    """
     changes = payload.get("changes")
     base = changes.get("base") if is_json_object(changes) else None
     ref = base.get("ref") if is_json_object(base) else None
