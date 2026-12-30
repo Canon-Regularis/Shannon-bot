@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Protocol
@@ -120,6 +121,9 @@ class DeliveryWorker:
         self._settings = settings or WorkerSettings()
         self._links = links
         self._stop = StopSignal()
+        # What is still leased here though nobody is working on it, because the database could not
+        # take it back at the time.
+        self._not_handed_back: Sequence[Delivery] = ()
 
     def stop(self) -> None:
         """Ask the worker to finish the delivery it is on and come back."""
@@ -131,6 +135,7 @@ class DeliveryWorker:
         Deliveries are handled one at a time in arrival order, so two events for the same item
         keep their order.
         """
+        await self._hand_back(self._not_handed_back)
         deliveries = await self._queue.lease(
             limit=self._settings.batch_size, lease_for=self._settings.lease
         )
@@ -139,7 +144,7 @@ class DeliveryWorker:
             if self._stop.requested:
                 # Anything not started is handed straight back, or it sits locked for the whole
                 # lease while the replacement process polls a queue that looks empty.
-                await self._queue.release(deliveries[index:])
+                await self._hand_back(deliveries[index:])
                 return index
             try:
                 await self._handle(delivery)
@@ -147,18 +152,42 @@ class DeliveryWorker:
                 # Only the queue write recording the outcome reaches here; a database that cannot
                 # take it leaves this delivery and every one behind it leased and PROCESSING
                 # until the lease runs out. Released from this one inclusive: `release` moves
-                # only rows still marked PROCESSING, so an outcome that did commit is left alone.
-                await self._queue.release(deliveries[index:])
+                # only rows still held under this lease, so an outcome that did commit is left
+                # alone.
+                await self._hand_back(deliveries[index:])
                 raise
             except asyncio.CancelledError:
-                # Cancelled mid-delivery: hand back the rest of the batch rather than let it sit
-                # out the lease. One cancel is delivered once, so this await is an ordinary one
-                # and the release is waited for to its end. The shield is for a second cancel,
-                # which ends the wait and leaves the release running; if the process ends before
-                # it finishes, those rows wait out the lease instead (#272).
-                await asyncio.shield(self._queue.release(deliveries[index + 1 :]))
+                # Cancelled mid-delivery: hand back the batch rather than let it sit out the lease,
+                # from this one inclusive. Its handler has already unwound, and while its row stays
+                # held every later delivery about the same item waits for it (#215). One cancel is
+                # delivered once, so this await is an ordinary one and the release is waited for to
+                # its end. The shield is for a second cancel, which ends the wait and leaves the
+                # release running; if the process ends before it finishes, those rows wait out the
+                # lease instead (#272).
+                await asyncio.shield(self._hand_back(deliveries[index:]))
                 raise
         return len(deliveries)
+
+    async def _hand_back(self, deliveries: Sequence[Delivery]) -> None:
+        """Give up the lease on these, or remember to before the next batch is taken.
+
+        A database that is away for a moment would otherwise leave them held for the whole lease by
+        a worker with nothing in hand, and everything behind them about the same items with them.
+        Trying again is harmless however late: `release` moves only what this lease still holds.
+
+        A cancel that lands here would undo the release part way, so the release is a task of its
+        own and is waited for to its end before the cancel goes on.
+        """
+        if not deliveries:
+            return
+        self._not_handed_back = deliveries
+        release = asyncio.ensure_future(self._queue.release(deliveries))
+        try:
+            await asyncio.shield(release)
+        except asyncio.CancelledError:
+            await asyncio.wait({release})
+            raise
+        self._not_handed_back = ()
 
     async def run_forever(self, wait_for_ready: ReadyCheck | None = None) -> None:
         """Work the queue until asked to stop.

@@ -432,7 +432,7 @@ another:
 | --- | --- |
 | 1. uvicorn closes the port and waits for the requests still open. It cancels the rest | 10 s (`HTTP_GRACE_SECONDS`) |
 | 2. Ask all four loops (worker, poller, flusher, reminder sender) to stop, then wait for each in turn. The worker finishes the delivery in hand and hands back the ones it has not started. The flusher finishes the conversation in hand and starts no other | 5 s for each loop (`SHANNON_WORKER_SHUTDOWN_GRACE_SECONDS`), so 20 s |
-| 3. Cancel the loops still running, all together. A worker cut off here still hands back the rest of its batch | 12 s in all (`CANCEL_GRACE_SECONDS`) |
+| 3. Cancel the loops still running, all together. A worker cut off here still hands back its batch, the delivery in hand included | 12 s in all (`CANCEL_GRACE_SECONDS`) |
 | 4. Close the Discord client, then end the bot's task, then close the HTTP clients and the database pool | 5 s for each of the three (`CLOSE_SECONDS`) |
 
 That is 57 seconds at worst. The compose files allow 70 (`stop_grace_period`), and a test keeps

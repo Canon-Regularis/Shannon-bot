@@ -876,13 +876,51 @@ class TestBeingCancelledOutright:
         with pytest.raises(asyncio.CancelledError):
             await running
 
-        # The one in hand keeps its lease and waits it out; the untouched three come straight
-        # back, rather than sitting locked while the replacement process polls an empty queue.
-        # Read at once, because a cancelled worker waits for its hand-back to commit (#272).
-        for index in range(1, 4):
+        # The one in hand comes back with the untouched three, rather than sitting locked while the
+        # replacement process polls an empty queue: held, it would keep back every later delivery
+        # about its item as well (#215). Read at once, because a cancelled worker waits for its
+        # hand-back to commit (#272).
+        for index in range(4):
             event = await stored(db_session, f"delivery-{index}")
             assert event.status == DeliveryStatus.PENDING
-            assert event.attempts == 0, "a delivery nothing was tried on was charged an attempt"
+            assert event.attempts == 0, "a delivery nothing went wrong with was charged an attempt"
+
+    async def test_what_could_not_be_handed_back_is_before_the_next_batch(
+        self,
+        queue: WebhookDeliveryQueue,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Issue #215. The database goes away for both writes, and the worker lives on: without
+        this its item stands still for the whole lease, with nobody working on it."""
+        away = ["finish", "release"]
+        real = {name: getattr(queue, name) for name in away}
+
+        writes: list[str] = []
+
+        def fails_once(name: str) -> Any:
+            async def write(*args: Any) -> Any:
+                writes.append(name)
+                if name in away:
+                    away.remove(name)
+                    raise ConnectionError(f"no database for {name}")
+                return await real[name](*args)
+
+            return write
+
+        for name in tuple(away):
+            monkeypatch.setattr(queue, name, fails_once(name))
+        handler = Exploding(failures=0)
+        worker = build_worker(queue, handler)
+        await enqueue(queue, "delivery-0")
+        with pytest.raises(ConnectionError, match="release"):
+            await worker.run_once()
+
+        assert await worker.run_once() == 1
+        assert await worker.run_once() == 0
+
+        assert writes == ["finish", "release", "release", "finish"], "it went on handing it back"
+        assert (await stored(db_session, "delivery-0")).status == DeliveryStatus.PROCESSED
 
 
 class TestWhatGetsWrittenToLastError:

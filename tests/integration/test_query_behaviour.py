@@ -168,10 +168,10 @@ async def test_the_number_lookup_still_finds_the_right_row(
 class TestHandingBackNothing:
     """Both stores are asked to release an empty set on paths that reach them normally.
 
-    A worker cancelled on the last delivery of its batch hands back the empty remainder, and a
-    notifier that claimed nobody releases nobody. Neither should reach the database: `IN ()` is
-    not valid SQL, and SQLAlchemy renders it as a always-false expression that costs a round
-    trip to learn nothing.
+    A worker hands back whatever its last batch left behind before it takes the next, which is
+    nearly always nothing, and a notifier that claimed nobody releases nobody. Neither should
+    reach the database: `IN ()` is not valid SQL, and SQLAlchemy renders it as a always-false
+    expression that costs a round trip to learn nothing.
     """
 
     async def test_releasing_no_deliveries_sends_no_statement(
