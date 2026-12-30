@@ -442,7 +442,7 @@ class ItemWorkflow:
         # spoil for each other is the thread, and holding a connection across a rate
         # limited GitHub call would be paying for the wrong thing.
         async with self._one_item.held(found.github_object_id):
-            previous = await self._store_status(found, status)
+            previous = await self._store_status(found, status, acting=acting)
             # A column with no status keeps the status the row has NOW, read under its lock,
             # rather than the one read before three GitHub round trips: writing that back would
             # undo a move somebody else finished in between, and lift the lock theirs took.
@@ -1098,7 +1098,9 @@ class ItemWorkflow:
             )
         return _Lock(locked=locked)
 
-    async def _store_status(self, found: FoundItem, status: Status | None) -> Status:
+    async def _store_status(
+        self, found: FoundItem, status: Status | None, *, acting: int | None
+    ) -> Status:
         """Written before the re-render, because the render reads it back off the row.
 
         None writes nothing: a board column this bot has no status for keeps the status the row
@@ -1127,8 +1129,19 @@ class ItemWorkflow:
                     "running. Its label on GitHub was set; its thread was left alone."
                 )
             previous = item.status
-            if status is not None:
-                item.status = status
+            if status is None:
+                return previous
+            if acting is None and previous not in (found.status, status):
+                # Issue #214. The poller goes by a board read before those round trips, and a
+                # `/status`, or another copy that has the lead by now, may have made a newer move.
+                # Written over, that one is lost where its column is recorded after this one's: the
+                # card then matches, and no poll looks at it again. A person is different. They
+                # asked just now, and theirs is the later word.
+                raise ItemMovedError(
+                    f"{found.full_name}#{found.number} was set to {spoken(previous)} while its "
+                    f"card was being moved to {spoken(status)}, so it was left {spoken(previous)}."
+                )
+            item.status = status
             return previous
 
     async def _write_the_lock_down(self, tracked_item_id: int, thread_id: int, lock: _Lock) -> None:

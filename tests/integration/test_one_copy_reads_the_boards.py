@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from contextvars import copy_context
 from functools import partial
@@ -24,6 +24,7 @@ from shannon.db.stores.tracked_items import TrackedItemStore
 from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.threads import Notify, ThreadHandle
 from shannon.domain.enums import ObjectType, Status
+from shannon.domain.models import IssueSnapshot, PullRequestSnapshot
 from shannon.services.card_fates import CARD_READ_SPACING_SECONDS
 from shannon.services.leading import HoldsTheLead
 from shannon.services.projects import ProjectPoller
@@ -71,13 +72,49 @@ class SlowDiscord(FakeThreadGateway):
         )
 
 
+class SlowGitHub(FakeGitHubClient):
+    """Holds the next label it is asked to add until a test lets it go on."""
+
+    hold_the_next_label = False
+
+    def __init__(
+        self,
+        *,
+        pull_requests: dict[tuple[str, int], PullRequestSnapshot],
+        issues: dict[tuple[str, int], IssueSnapshot],
+    ) -> None:
+        super().__init__(pull_requests=pull_requests, issues=issues)
+        self.holding = asyncio.Event()
+        self.go_on = asyncio.Event()
+
+    async def add_label(self, owner: str, name: str, number: int, label: str) -> None:
+        if self.hold_the_next_label:
+            self.hold_the_next_label = False
+            self.holding.set()
+            await self.go_on.wait()
+        await super().add_label(owner, name, number, label)
+
+
+class InterruptedLead(FakeLead):
+    """Lets something else happen just before the first change of a pass."""
+
+    def __init__(self, meanwhile: Callable[[], Awaitable[object]]) -> None:
+        super().__init__()
+        self._meanwhile = meanwhile
+
+    async def still_held(self) -> bool:
+        if self.checked == 0:
+            await self._meanwhile()
+        return await super().still_held()
+
+
 class Copies:
     """Copies of the process, all on one database, one GitHub and one Discord."""
 
     def __init__(
         self,
         sessionmaker: async_sessionmaker[AsyncSession],
-        github: FakeGitHubClient,
+        github: SlowGitHub,
         threads: SlowDiscord,
     ) -> None:
         self.sessionmaker = sessionmaker
@@ -139,7 +176,7 @@ async def copies(
     issue_event,
 ) -> Copies:
     """A pull request and an issue mirrored from their own webhooks, neither seen on a board."""
-    github = FakeGitHubClient(
+    github = SlowGitHub(
         pull_requests={(REPO_FULL, 7): pr_event("opened")},
         issues={(REPO_FULL, 12): issue_event("opened")},
     )
@@ -332,6 +369,26 @@ class TestTheLeadGoesPartWay:
         assert await copies.start(board, FakeLead()).run_once() == 1
         assert (await row_of(db_session, pull)).status is Status.DONE
 
+    async def test_a_slow_move_does_not_undo_a_newer_one(
+        self, copies: Copies, pull: int, db_session: AsyncSession
+    ) -> None:
+        """The old leader is still in GitHub with a move while the new one makes the next. Written
+        over, the newer one is lost where its column is recorded last: nothing looks again."""
+        seen = FakeBoard(wraps(ObjectType.PR, pull, column="In Review"))
+        await copies.start(seen, FakeLead()).run_once()
+        old = copies.start(FakeBoard(wraps(ObjectType.PR, pull, column="Backlog")), FakeLead())
+        new = copies.start(FakeBoard(wraps(ObjectType.PR, pull, column="Done")), FakeLead())
+        copies.github.hold_the_next_label = True
+        moving = asyncio.create_task(old.run_once())
+        await until(copies.github.holding.is_set)
+
+        assert await new.run_once() == 1
+        copies.github.go_on.set()
+
+        assert await moving == 0
+        assert await columns(db_session, pull) == ["Done"]
+        assert (await row_of(db_session, pull)).status is Status.DONE
+
     async def test_no_card_is_paired_with_its_item(
         self, copies: Copies, pull: int, db_session: AsyncSession
     ) -> None:
@@ -414,6 +471,35 @@ async def test_a_card_missing_once_starts_again_after_another_copys_turn(
     now[0] += CARD_READ_SPACING_SECONDS
     await poller.run_once()
     assert (await row_of(db_session, 901)).discord_thread_id is None
+
+
+async def test_a_status_set_just_before_a_move_ends_with_the_card_and_the_item_agreeing(
+    copies: Copies, pull: int, db_session: AsyncSession
+) -> None:
+    """One copy is enough for this. The pass has read the card in Done, and somebody's `/status`
+    then moves it to Backlog. The older move is still made, and its column has to be written down
+    with it: the card is seen to differ, and the next pass puts the item where the card is."""
+    board = FakeBoard(wraps(ObjectType.PR, pull, column="In Review"))
+    await copies.start(board, FakeLead()).run_once()
+    row = await row_of(db_session, pull)
+    thread_id, row_id = row.discord_thread_id, row.id
+    assert thread_id is not None
+
+    async def put_back() -> None:
+        await copies.workflow().set_status(thread_id=thread_id, status=Status.BACKLOG, acting=1)
+        async with copies.sessionmaker() as session, session.begin():
+            await TrackedItemStore(session).remember_column(row_id, "Backlog")
+
+    board.items = [wraps(ObjectType.PR, pull, column="Done")]
+    lead = InterruptedLead(put_back)
+    await copies.start(board, lead).run_once()
+    assert lead.checked > 0, "nothing came in between"
+    assert (await row_of(db_session, pull)).status is Status.DONE
+    board.items = [wraps(ObjectType.PR, pull, column="Backlog")]
+    await copies.start(board, FakeLead()).run_once()
+
+    assert await columns(db_session, pull) == ["Backlog"]
+    assert (await row_of(db_session, pull)).status is Status.BACKLOG
 
 
 class TestTheFirstLookAtACard:

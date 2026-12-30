@@ -588,7 +588,8 @@ class TestWhatAReviewFound:
         """Whether to give the thread back was decided from a read taken three calls earlier.
 
         A pull request under review, one reviewer marking it done and another putting it back
-        to not reviewed, or the board poller doing the second. The one that was not finishing
+        to not reviewed. The board poller in place of the second gives way since issue #214, see
+        `test_one_copy_reads_the_boards`. The one that was not finishing
         the item read a status that was not DONE yet, so it never asked for the thread back,
         while `/status Done` locked it last. The item was left reading IN_REVIEW with its thread
         shut, both callers were told they had succeeded, and nothing lifted it: nothing else
@@ -614,7 +615,7 @@ class TestWhatAReviewFound:
             await holder.flush()
 
             catching_up = asyncio.create_task(
-                workflow.set_status(thread_id=thread_id, status=Status.NOT_REVIEWED)
+                workflow.set_status(thread_id=thread_id, status=Status.NOT_REVIEWED, acting=1)
             )
             await asyncio.wait_for(reached.wait(), timeout=5)
             assert not catching_up.done(), "nothing overlapped, so this proves nothing"
