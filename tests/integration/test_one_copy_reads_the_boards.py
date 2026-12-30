@@ -11,6 +11,8 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
+from contextvars import copy_context
+from functools import partial
 
 import pytest
 from sqlalchemy import select, text
@@ -18,11 +20,15 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from shannon.db.models import Repository, TrackedItem
 from shannon.db.poll_lead import PollLead
+from shannon.db.stores.tracked_items import TrackedItemStore
+from shannon.discord_bot.panels import Panel
+from shannon.discord_bot.threads import Notify, ThreadHandle
 from shannon.domain.enums import ObjectType, Status
 from shannon.services.card_fates import CARD_READ_SPACING_SECONDS
 from shannon.services.leading import HoldsTheLead
 from shannon.services.projects import ProjectPoller
 from shannon.services.sync.items import build_item_sync
+from shannon.services.sync.one_at_a_time import ItemLock
 from shannon.services.sync.policies import IssuePolicy, PullRequestPolicy, TicketPolicy
 from shannon.services.workflow import ItemWorkflow, build_item_workflow
 from tests.fakes.board_credentials import FakeBoardCredentials
@@ -30,12 +36,39 @@ from tests.fakes.boards import PROJECT, FakeBoard, card, wraps
 from tests.fakes.github import FakeGitHubClient
 from tests.fakes.lead import FakeLead
 from tests.fakes.threads import FakeThreadGateway
-from tests.support.db import link_board, map_channel, register_repository
+from tests.support.db import blocked_on_a_row, link_board, map_channel, register_repository
 from tests.support.waiting import until
 
 pytestmark = pytest.mark.integration
 
 REPO_FULL = "canon-regularis/shannon-bot"
+
+
+class SlowDiscord(FakeThreadGateway):
+    """Holds the next rewrite of a thread until a test lets it go on."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.hold_the_next_update = False
+        self.holding = asyncio.Event()
+        self.go_on = asyncio.Event()
+
+    async def update(
+        self,
+        *,
+        thread_id: int,
+        message_id: int | None,
+        name: str,
+        panel: Panel,
+        notify: Notify = None,
+    ) -> ThreadHandle:
+        if self.hold_the_next_update:
+            self.hold_the_next_update = False
+            self.holding.set()
+            await self.go_on.wait()
+        return await super().update(
+            thread_id=thread_id, message_id=message_id, name=name, panel=panel, notify=notify
+        )
 
 
 class Copies:
@@ -45,7 +78,7 @@ class Copies:
         self,
         sessionmaker: async_sessionmaker[AsyncSession],
         github: FakeGitHubClient,
-        threads: FakeThreadGateway,
+        threads: SlowDiscord,
     ) -> None:
         self.sessionmaker = sessionmaker
         self.github = github
@@ -84,8 +117,8 @@ class Copies:
 
 
 @pytest.fixture
-def threads() -> FakeThreadGateway:
-    return FakeThreadGateway()
+def threads() -> SlowDiscord:
+    return SlowDiscord()
 
 
 @pytest.fixture
@@ -101,7 +134,7 @@ async def registered(db_session: AsyncSession) -> Repository:
 async def copies(
     registered: Repository,
     db_sessionmaker: async_sessionmaker[AsyncSession],
-    threads: FakeThreadGateway,
+    threads: SlowDiscord,
     pr_event,
     issue_event,
 ) -> Copies:
@@ -381,3 +414,109 @@ async def test_a_card_missing_once_starts_again_after_another_copys_turn(
     now[0] += CARD_READ_SPACING_SECONDS
     await poller.run_once()
     assert (await row_of(db_session, 901)).discord_thread_id is None
+
+
+class TestTheFirstLookAtACard:
+    """A card nobody has seen before is written off where its item already agrees with it, or has
+    a status somebody chose. Either may be a move another writer is still making.
+
+    A poller started while this test holds the item is started `outside` it: a task inherits what
+    its maker holds, and would walk past the lock as another copy never could."""
+
+    @pytest.mark.parametrize("column", ["In Review", "Done"], ids=["agrees", "disagrees"])
+    async def test_a_move_undone_while_the_lead_changed_is_made_again(
+        self,
+        column: str,
+        copies: Copies,
+        pull: int,
+        db_session: AsyncSession,
+    ) -> None:
+        """The old leader has written the status and is in Discord when the new one looks. Discord
+        then fails, so the status is taken back: written off by then, the move is lost for good."""
+        old = copies.start(FakeBoard(wraps(ObjectType.PR, pull, column="In Review")), FakeLead())
+        new = copies.start(FakeBoard(wraps(ObjectType.PR, pull, column=column)), FakeLead())
+        copies.threads.hold_the_next_update = True
+        moving = asyncio.create_task(old.run_once())
+        await until(copies.threads.holding.is_set)
+
+        looking = asyncio.create_task(new.run_once())
+        await blocked_on_a_row(copies.sessionmaker, looking)
+        copies.threads.fail_next_update = True
+        copies.threads.go_on.set()
+
+        assert (await moving, await looking) == (0, 0)
+        assert await columns(db_session, pull) == [None], "a move nobody made was written off"
+        assert await new.run_once() == 1
+        assert await columns(db_session, pull) == [column]
+
+    async def test_a_move_that_went_through_meanwhile_is_not_written_over(
+        self, copies: Copies, pull: int, db_session: AsyncSession
+    ) -> None:
+        """The old leader moved the card to In Review, and it was dragged on to Done before the new
+        one looked. Written down as seen in Done, the item would stay in review for good. The old
+        one has let go of the item by the time it records the column, so only the row is held."""
+        row = await row_of(db_session, pull)
+        row_id = row.id
+        row.status = Status.IN_REVIEW
+        # Paired with its card already, or the pass would wait for the row there and not where it
+        # looks at the card.
+        row.project_item_id = 700
+        await db_session.commit()
+        poller = copies.start(FakeBoard(wraps(ObjectType.PR, pull, column="Done")), FakeLead())
+
+        async with copies.sessionmaker() as session, session.begin():
+            await TrackedItemStore(session).remember_column(row_id, "In Review")
+            looking = asyncio.create_task(poller.run_once())
+            await blocked_on_a_row(copies.sessionmaker, looking)
+        assert await looking == 0
+        assert await columns(db_session, pull) == ["In Review"]
+
+        assert await poller.run_once() == 1
+        assert await columns(db_session, pull) == ["Done"]
+        assert (await row_of(db_session, pull)).status is Status.DONE
+
+    async def test_an_item_held_too_long_is_looked_at_again(
+        self,
+        copies: Copies,
+        pull: int,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        monkeypatch.setattr("shannon.services.projects.ItemLock", partial(ItemLock, wait_for=0.05))
+        row = await row_of(db_session, pull)
+        row.status = Status.IN_REVIEW
+        await db_session.commit()
+        poller = copies.start(FakeBoard(wraps(ObjectType.PR, pull, column="In Review")), FakeLead())
+
+        outside = copy_context()
+        async with ItemLock(copies.sessionmaker).held(pull):
+            assert await asyncio.create_task(poller.run_once(), context=outside) == 0
+        assert await columns(db_session, pull) == [None]
+        assert errors(caplog.records) == []
+
+        await poller.run_once()
+        assert await columns(db_session, pull) == ["In Review"]
+
+    async def test_an_item_that_is_gone_is_passed_over(
+        self,
+        copies: Copies,
+        pull: int,
+        db_session: AsyncSession,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """`/unregister` deletes a repository's rows, and a pass may be in the middle of them."""
+        row = await row_of(db_session, pull)
+        row.status = Status.IN_REVIEW
+        await db_session.commit()
+        poller = copies.start(FakeBoard(wraps(ObjectType.PR, pull, column="In Review")), FakeLead())
+
+        outside = copy_context()
+        async with ItemLock(copies.sessionmaker).held(pull):
+            looking = asyncio.create_task(poller.run_once(), context=outside)
+            await blocked_on_a_row(copies.sessionmaker, looking)
+            await db_session.delete(row)
+            await db_session.commit()
+
+        assert await looking == 0
+        assert errors(caplog.records) == []

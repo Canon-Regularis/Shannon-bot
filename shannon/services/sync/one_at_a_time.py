@@ -81,7 +81,8 @@ def _lock_key(github_object_id: int) -> int:
 class ItemLock:
     """One writer at a time per item, across everything that writes to its thread.
 
-    Taken by the sync service around a whole sync, and by the status commands around their call.
+    Taken by the sync service around a whole sync, by the status commands around their call, and
+    by the board poller around writing off its first look at a card.
     """
 
     def __init__(

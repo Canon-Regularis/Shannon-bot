@@ -138,6 +138,7 @@ from shannon.services.sync.draft_cards import (
     snapshot_of,
 )
 from shannon.services.sync.items import SyncOutcome, SyncsItems
+from shannon.services.sync.one_at_a_time import ItemBusyError, ItemLock
 from shannon.services.workflow import WorkflowOutcome, WorkflowRefusedError
 
 logger = logging.getLogger(__name__)
@@ -227,6 +228,7 @@ class ProjectPoller:
         # long as it moved.
         self._clock = clock
         self._lead = BoardLead(lead)
+        self._one_item = ItemLock(sessionmaker)
         self._fates = CardFates(sessionmaker, projects, threads, self._lead, clock)
         # Boards already said to be unreadable, so the line is loud once and then DEBUG. This
         # runs every couple of seconds since issue #189, and a board nobody's authorisation
@@ -617,7 +619,7 @@ class ProjectPoller:
             # out, and it has to be written down or the same card is looked at again on every
             # poll for ever. A first look at a column this bot has no status for goes on to the
             # first-look rule below, the same as any other column.
-            await self._remember_column(tracked, column, readable)
+            await self._note_a_first_look(item.content_id, tracked, column)
             return 0
 
         if tracked.column is None and tracked.status is not Status.NOT_REVIEWED:
@@ -630,7 +632,7 @@ class ProjectPoller:
                 tracked.status.value,
                 column,
             )
-            await self._remember_column(tracked, column, readable)
+            await self._note_a_first_look(item.content_id, tracked, column)
             return 0
 
         # A card that has moved before goes through even where the status already matches.
@@ -759,6 +761,39 @@ class ProjectPoller:
 
         await self._remember_column(tracked, column, readable)
         return 1
+
+    async def _note_a_first_look(
+        self, github_object_id: int, tracked: BoardRow, column: str
+    ) -> None:
+        """Write off the first look at a card, if its item still says what the look went by.
+
+        Issue #214. The look goes by the status in `tracked`, read when the pass began, and that
+        may belong to a move still being made: by the copy that led until a moment ago, or by
+        somebody running `/status`. A move writes the status first and takes it back if Discord
+        then fails, see `ItemWorkflow._give_the_status_back`. Writing the column down on the
+        strength of it would leave a move nobody made and nothing would try again.
+
+        So this waits for whoever holds the item and reads the row again. A status that has changed
+        since, or a column that move has recorded, is left for the next pass, which looks at the
+        card afresh. The row is locked from the read to the write, because a move records its column
+        after it has let go of the item.
+        """
+        try:
+            async with (
+                self._one_item.held(github_object_id),
+                self._sessionmaker() as session,
+                session.begin(),
+            ):
+                store = TrackedItemStore(session)
+                row = await store.get_by_id(tracked.tracked_item_id, lock=True)
+                if row is None or row.status is not tracked.status:
+                    return
+                if row.project_column is not None:
+                    return
+                await store.remember_column(tracked.tracked_item_id, column)
+        except ItemBusyError:
+            # Said by the lock itself. The card is still unseen, so the next pass comes back to it.
+            return
 
     async def _remember_column(self, tracked: BoardRow, column: str, readable: bool) -> bool:
         """Record where the card was, storing the empty string for a card with no column at all.

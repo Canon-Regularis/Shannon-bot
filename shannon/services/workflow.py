@@ -1200,26 +1200,19 @@ class ItemWorkflow:
         again, because nothing else rederives a status from a board. A person running the command
         at least sees it fail and can run it again; nobody is standing over the poller.
 
-        Only where the row still says what this wrote, which is enough for one process and not
-        for two. Nothing in the deployment stops a second replica, and every replica with board
-        polling on reads the same boards on the same interval, so the two ask for the same
-        status for the same card. The other one, polling while this one is in Discord, finds the
-        row already saying DONE and records the column, which is this one's whole retry marker;
-        then this one cannot tell that from its own write and puts the row back, undoing a move
-        the other had finished. Comparing a stamp instead does not help: the render's own sync
-        writes the row before the Discord call it dies on, so the stamp has moved in the ordinary
-        single-process case too, and nothing on the row separates somebody else having acted from
-        the step being compensated for.
+        Only where the row still says what this wrote, so a status somebody else has set since is
+        left alone. Nothing on the row separates somebody else having written the same status from
+        the step being compensated for. Comparing a stamp does not help either: the render's own
+        sync writes the row before the Discord call it dies on, so the stamp has moved in the
+        ordinary case too.
 
-        That is the shape of a compensating write rather than a fault in this guard, and the
-        per-item lock does not close it, though it was written down as the thing that would. The
-        lock is taken here, around the write and the render and the compensation together, so no
-        other writer can be in the middle of this one. What the other poller acts on is not read
-        here: it decides from a batch of rows read before its move loop starts, a service and a
-        step earlier, so it has already read DONE off the row by the time it asks for anything
-        this could hold it out of. Closing it means the decision being made against the row it is
-        acted on, not against a snapshot. Until then the poller belongs in one replica, which is
-        said where the setting that enables it is defined.
+        What used to make that dangerous was a second poller. It could read DONE off the row while
+        this was in Discord and record the column, which is this one's whole retry marker, and then
+        this put the row back. Two things stand in front of that since issue #214. One copy of the
+        process reads the boards at a time (`db.poll_lead`). And the lead can change hands while a
+        card is being moved, so a poller seeing a card for the first time takes the item's lock,
+        which is held around the write, the render and this, and reads the row again before it
+        writes the column down (`ProjectPoller._note_a_first_look`).
 
         The label on GitHub is left where it was put. Setting it is idempotent, the next attempt
         sets it again, and somebody reading GitHub in between sees where the card was dragged
