@@ -8,6 +8,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shannon.db.base import interval, rows_changed
+from shannon.db.locks import hold_the_queue
 from shannon.db.models import WebhookEvent
 from shannon.domain.enums import DeliveryStatus
 from shannon.domain.json import JsonObject
@@ -100,16 +101,33 @@ class WebhookEventStore:
     async def lease(self, *, limit: int, lease_for: timedelta) -> Sequence[WebhookEvent]:
         """Take up to `limit` deliveries to work on, in the order they arrived.
 
-        `SKIP LOCKED` means a second worker picks up different rows rather than blocking. A
-        payload is required, which excludes rows written before this table became a queue, and a
+        A payload is required, which excludes rows written before this table became a queue, and a
         row still PROCESSING past its lease is taken back, so work belonging to a worker that
         died is retried instead of sitting there forever.
+
+        A delivery about something another worker holds a delivery about waits for it, however
+        many others are taken past it. Issue #215. Several about one thing may go to one worker:
+        it handles them one at a time, in this order. A delivery waiting for its next attempt
+        holds nothing up, as it never has: that can be a quarter of an hour.
+
+        One worker chooses at a time, so what each sees as held is what is held. `SKIP LOCKED` is
+        for a row somebody is writing for another reason, such as a worker recording an outcome
+        after its lease ran out: that is worth neither waiting for nor taking.
         """
+        await hold_the_queue(self._session)
+
         now = func.now()
+        spoken_for = select(WebhookEvent.subject).where(
+            WebhookEvent.status == DeliveryStatus.PROCESSING,
+            WebhookEvent.locked_until > now,
+            # One null in the list would make NOT IN true of nothing at all.
+            WebhookEvent.subject.is_not(None),
+        )
         eligible = (
             select(WebhookEvent.id)
             .where(
                 WebhookEvent.payload.is_not(None),
+                WebhookEvent.subject.is_(None) | WebhookEvent.subject.not_in(spoken_for),
                 or_(
                     (WebhookEvent.status == DeliveryStatus.PENDING)
                     & (

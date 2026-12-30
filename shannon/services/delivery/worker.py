@@ -58,7 +58,8 @@ class WorkerSettings:
     first_backoff: timedelta = timedelta(seconds=5)
     max_backoff: timedelta = timedelta(minutes=15)
     # Long enough for a whole batch of deliveries each running to the timeout: a lease that
-    # expires mid-batch lets a second replica take deliveries this one is still working.
+    # expires mid-batch lets a second replica take deliveries this one is still working. Also how
+    # long the later deliveries for an item wait when the worker holding one is killed outright.
     lease: timedelta = timedelta(minutes=15)
     # How long the first batch waits on Discord before going ahead without it. Long enough for a
     # slow login, short enough that a gateway which is never coming back does not take the queue
@@ -133,7 +134,8 @@ class DeliveryWorker:
         """Work through one batch, returning how many deliveries were handled.
 
         Deliveries are handled one at a time in arrival order, so two events for the same item
-        keep their order.
+        keep their order. Two in two workers do as well: the lease gives a worker nothing about an
+        item another one holds a delivery for.
         """
         await self._hand_back(self._not_handed_back)
         deliveries = await self._queue.lease(
