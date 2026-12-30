@@ -16,8 +16,8 @@ This project has already decided against a pull loop or a push-to-deploy job. Ei
 the live bot after every green merge, with nobody watching. A restart has a cost here. A delivery
 is one queued event for the bot to post to Discord. The worker takes deliveries in batches and
 holds a lease on each one: a lock that marks it `PROCESSING`. A worker killed mid-batch leaves up
-to nine deliveries leased until `worker_lease_seconds` (900) runs out. Those deliveries are not
-posted for up to fifteen minutes, and nothing says so.
+to nine deliveries leased until `worker_lease_seconds` (900) runs out. Those deliveries, and any
+later ones about the same items, are not posted for up to fifteen minutes, and nothing says so.
 
 Deploying is not hard. The risk is that nobody notices a deploy that did not happen. `/health`
 reports the commit, so the workflow can check it, and the trigger stays with a person.

@@ -191,10 +191,13 @@ where each step lives in the code.
    GitHub's Redeliver button works. A full connection pool answers 503, not 500.
 4. **Lease it.** To lease a delivery is to claim it for a while, so no other worker takes it. The
    worker ([services/delivery/worker.py](shannon/services/delivery/worker.py)) leases up to 10
-   deliveries with `FOR UPDATE SKIP LOCKED`. It handles them one at a time, oldest first, 60
-   seconds each at most. After a failure it waits and tries again. The wait grows from 5 seconds
-   up to 15 minutes, for 16 attempts in all: about two hours. The worker drops a `PermanentError`
-   at once.
+   deliveries. It handles them one at a time, oldest first, 60 seconds each at most. It leaves
+   alone a delivery about an item that another worker holds a delivery about, so one item's
+   deliveries keep their order however many workers there are. What a delivery is about is its
+   `subject`, stored with it ([subjects.py](shannon/github/webhooks/subjects.py)). One worker
+   chooses at a time, under an advisory lock that lasts as long as the choosing. After a failure
+   the worker waits and tries again. The wait grows from 5 seconds up to 15 minutes, for 16
+   attempts in all: about two hours. The worker drops a `PermanentError` at once.
 5. **Parse it.** A parser in [github/webhooks/](shannon/github/webhooks/) turns the payload into a
    frozen snapshot from [domain/models.py](shannon/domain/models.py). The REST client makes the
    same snapshots, so a webhook and a command can share one sync service.
@@ -522,9 +525,9 @@ run at a time ([README](README.md#running-it-on-a-server)).
 One `issues.opened` can take eight Discord calls. When the handler made them inside the request,
 GitHub timed out and the event was lost. So the route only writes the delivery down, body
 included, and the worker does the rest ([api/routes/webhooks.py](shannon/api/routes/webhooks.py),
-CHANGELOG). With `SKIP LOCKED`, a second worker would take different rows, not the same ones. Only
-one worker runs today (#215). No source says why PostgreSQL was chosen over a separate broker; it
-is the database the bot already has.
+CHANGELOG). Workers choose one at a time, so a second one takes different rows, and none about an
+item the first one has. Only one worker runs today (#215). No source says why PostgreSQL was chosen
+over a separate broker; it is the database the bot already has.
 
 **Every step safe to repeat.** The queue delivers each event at least once, and GitHub does not
 promise any order. So:

@@ -1161,10 +1161,11 @@ leased_now() {
 # Wait for the queue to go quiet.
 #
 # A worker killed mid-batch leaves every delivery it has leased and not yet finished sitting in
-# PROCESSING until worker_lease_seconds (900) lapses: up to nine rows and up to fifteen minutes of
-# mirroring that silently does not happen. Waiting up to two minutes for the batch in hand to drain
-# is how that bill is avoided, and there is no other way to avoid it. Fails, with the count in
-# STILL_LEASED, if it does not drain and --force was not given.
+# PROCESSING until worker_lease_seconds (900) lapses: up to nine rows, every later delivery about
+# the same items, and up to fifteen minutes of mirroring that silently does not happen. Waiting up
+# to two minutes for the batch in hand to drain is how that bill is avoided, and there is no other
+# way to avoid it. Fails, with the count in STILL_LEASED, if it does not drain and --force was not
+# given.
 STILL_LEASED=""
 wait_for_quiet() {
   local n deadline
