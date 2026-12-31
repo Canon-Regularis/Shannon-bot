@@ -471,7 +471,15 @@ class DiscordThreadGateway:
         return True
 
     async def set_shut(self, *, thread_id: int, shut: bool) -> None:
+        """Shut a thread, or give it back, doing nothing to one Discord says is that way already.
+
+        Discord says, and not the cache: another process may have shut a thread this one still
+        has down as open, since the cache hears of it only from the gateway. Trusted, that would
+        leave a reopened item's thread locked for good, with the row saying it is not (#215).
+        """
         thread = await self._thread(thread_id)
+        if thread.locked == shut and thread.archived == shut:
+            thread = await self._as_discord_has_it(thread)
         if thread.locked == shut and thread.archived == shut:
             return
 
@@ -660,6 +668,7 @@ class DiscordThreadGateway:
         *,
         noun: str,
         missing: type[ChannelNotFoundError] | type[ThreadNotFoundError],
+        cached: bool = True,
     ) -> discord.abc.GuildChannel | discord.Thread | discord.abc.PrivateChannel:
         """Whatever Discord has under an id, keeping a refusal, an outage and absence apart.
 
@@ -672,7 +681,7 @@ class DiscordThreadGateway:
         errors. One body for channels and threads, so that rule is kept in one place. Issue #269.
         """
         self._require_a_connection()
-        found = self._client.get_channel(snowflake)
+        found = self._client.get_channel(snowflake) if cached else None
         if found is not None:
             return found
         try:
@@ -698,9 +707,17 @@ class DiscordThreadGateway:
         # Whatever Discord has under the id, which each caller narrows to what it can use.
         return await self._resolve(channel_id, noun="channel", missing=ChannelNotFoundError)
 
-    async def _thread(self, thread_id: int) -> discord.Thread:
+    async def _as_discord_has_it(self, thread: discord.Thread) -> discord.Thread:
+        """The same thread asked about again, unless it was only just fetched."""
+        if self._client.get_channel(thread.id) is None:
+            return thread
+        return await self._thread(thread.id, cached=False)
+
+    async def _thread(self, thread_id: int, *, cached: bool = True) -> discord.Thread:
         """The thread behind an id; anything else Discord has under it reads as no thread."""
-        channel = await self._resolve(thread_id, noun="thread", missing=ThreadNotFoundError)
+        channel = await self._resolve(
+            thread_id, noun="thread", missing=ThreadNotFoundError, cached=cached
+        )
         if not isinstance(channel, discord.Thread):
             raise ThreadNotFoundError(f"{thread_id} is not a thread")
         return channel

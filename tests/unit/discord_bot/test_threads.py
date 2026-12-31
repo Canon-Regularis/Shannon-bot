@@ -775,7 +775,35 @@ class TestArchivedThreads:
         ]
         assert (existing.archived, existing.locked) == (True, True)
 
-    async def test_a_thread_already_shut_costs_no_call(self) -> None:
+    async def test_a_thread_another_process_shut_is_given_back(self) -> None:
+        """Issue #215. The cache hears from the gateway, and a worker may have shut the thread a
+        moment ago or while this connection was down. Taken at its word it would leave the thread
+        locked, with nothing ever coming to unlock it."""
+        client = client_with(thread(archived=False, locked=False))
+        as_it_is = thread(archived=True, locked=True)
+        client.fetch_channel.return_value = as_it_is
+
+        await DiscordThreadGateway(client).set_shut(thread_id=500, shut=False)
+
+        as_it_is.edit.assert_awaited_once_with(archived=False, locked=False)
+        client.get_channel.return_value.edit.assert_not_awaited()
+
+    async def test_a_thread_that_was_only_just_fetched_is_not_asked_about_twice(self) -> None:
+        client = client_with(None)
+        client.fetch_channel.return_value = thread(archived=True, locked=True)
+
+        await DiscordThreadGateway(client).set_shut(thread_id=500, shut=True)
+
+        client.fetch_channel.assert_awaited_once_with(500)
+
+    async def test_a_cached_thread_that_has_to_change_is_not_asked_about_first(self) -> None:
+        client = client_with(thread(archived=False, locked=False))
+
+        await DiscordThreadGateway(client).set_shut(thread_id=500, shut=True)
+
+        client.fetch_channel.assert_not_awaited()
+
+    async def test_a_thread_already_shut_is_not_edited(self) -> None:
         existing = thread(archived=True, locked=True)
         gateway = DiscordThreadGateway(client_with(existing))
 
@@ -783,7 +811,7 @@ class TestArchivedThreads:
 
         existing.edit.assert_not_awaited()
 
-    async def test_a_thread_already_open_costs_no_call(self) -> None:
+    async def test_a_thread_already_open_is_not_edited(self) -> None:
         existing = thread(archived=False, locked=False)
         gateway = DiscordThreadGateway(client_with(existing))
 
