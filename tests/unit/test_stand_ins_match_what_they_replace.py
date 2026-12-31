@@ -124,6 +124,7 @@ from shannon.services.delivery.queue import (
     DeliveryQueue,
     WebhookDeliveryQueue,
 )
+from shannon.services.delivery.side_by_side import DeliveryWorkers
 from shannon.services.delivery.worker import DeliveryWorker, Dispatch, SpentLinks
 from shannon.services.installations import InstallationDirectory
 from shannon.services.label_definitions import DefinesLabels, LabelDefinitions
@@ -321,6 +322,8 @@ IMPLEMENTATIONS: list[tuple[type[Any], type[Any]]] = [
     (Gateway, ShannonBot),
     (ProcessParts, Container),
     (RunsDeliveries, DeliveryWorker),
+    # Issue #215. What the process runs now: every worker it has, behind the same two calls.
+    (RunsDeliveries, DeliveryWorkers),
     # Missing until #272: the one role the lifespan declares that had no row.
     (PollsABoard, ProjectPoller),
     # Issue #214. The database side is the lock itself, so both have to answer the poller alike.

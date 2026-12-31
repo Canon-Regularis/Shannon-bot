@@ -108,6 +108,30 @@ class WorkerSettings:
         )
 
 
+async def discord_answered(stop: StopSignal, ready: ReadyCheck, *, within: timedelta) -> bool:
+    """Wait for Discord before the first batch. False once a stop was asked for instead.
+
+    A delivery leased before Discord is connected fails against a client with no session, spending
+    attempts on a problem that fixes itself.
+
+    The wait is bounded because the discord.py client reconnects for ever by design: a gateway
+    outage, blocked egress, or a handshake that never completes leaves `wait_until_ready()`
+    unfired, and the worker then leases and prunes nothing for the life of the process while
+    `/health` still reports it alive.
+    """
+    logger.info("waiting for Discord before working through the queue")
+    readiness = await stop.until_ready(ready, timeout=within.total_seconds())
+    if readiness is Readiness.STOPPED:
+        logger.info("asked to stop before Discord ever connected")
+        return False
+    if readiness is Readiness.TIMED_OUT:
+        logger.error(
+            "Discord has not connected after %ss, working the queue without it",
+            int(within.total_seconds()),
+        )
+    return True
+
+
 class DeliveryWorker:
     """Does the work the webhook endpoint no longer does inline.
 
@@ -121,11 +145,15 @@ class DeliveryWorker:
         dispatch: Dispatch,
         settings: WorkerSettings | None = None,
         links: SpentLinks | None = None,
+        *,
+        sweeps: bool = True,
     ) -> None:
         self._queue = queue
         self._dispatch = dispatch
         self._settings = settings or WorkerSettings()
         self._links = links
+        # Whether the hourly clear-out is this one's to do. One loop of a process is enough.
+        self._sweeps = sweeps
         self._stop = StopSignal()
         # What is still leased here though nobody is working on it, because the database could not
         # take it back at the time.
@@ -170,8 +198,12 @@ class DeliveryWorker:
                 # delivered once, so this await is an ordinary one and the release is waited for to
                 # its end. The shield is for a second cancel, which ends the wait and leaves the
                 # release running; if the process ends before it finishes, those rows wait out the
-                # lease instead (#272).
-                await asyncio.shield(self._hand_back(deliveries[index:]))
+                # lease instead (#272). So do rows a database that is away cannot take back: that
+                # failure is only logged, or it would replace the cancel and the loop would run on.
+                try:
+                    await asyncio.shield(self._hand_back(deliveries[index:]))
+                except Exception:
+                    logger.exception("could not hand back what a cancelled worker still held")
                 raise
         return len(deliveries)
 
@@ -199,27 +231,12 @@ class DeliveryWorker:
     async def run_forever(self, wait_for_ready: ReadyCheck | None = None) -> None:
         """Work the queue until asked to stop.
 
-        `wait_for_ready` holds the first batch back until Discord is connected: a delivery leased
-        before that fails against a client with no session, spending attempts on a problem that
-        fixes itself.
-
-        That wait is bounded because the discord.py client reconnects for ever by design: a
-        gateway outage, blocked egress, or a handshake that never completes leaves
-        `wait_until_ready()` unfired, and the worker then leases and prunes nothing for the life
-        of the process while `/health` still reports it alive.
+        `wait_for_ready` holds the first batch back until Discord is connected.
         """
-        if wait_for_ready is not None:
-            logger.info("waiting for Discord before working through the queue")
-            gateway_wait = self._settings.gateway_wait.total_seconds()
-            readiness = await self._stop.until_ready(wait_for_ready, timeout=gateway_wait)
-            if readiness is Readiness.STOPPED:
-                logger.info("asked to stop before Discord ever connected")
-                return
-            if readiness is Readiness.TIMED_OUT:
-                logger.error(
-                    "Discord has not connected after %ss, working the queue without it",
-                    int(gateway_wait),
-                )
+        if wait_for_ready is not None and not await discord_answered(
+            self._stop, wait_for_ready, within=self._settings.gateway_wait
+        ):
+            return
 
         pruned_after = 0.0
         loop = asyncio.get_running_loop()
@@ -228,7 +245,7 @@ class DeliveryWorker:
             try:
                 handled = await self.run_once()
 
-                if loop.time() >= pruned_after:
+                if self._sweeps and loop.time() >= pruned_after:
                     # Rescheduled whatever happens: moving it only on success would retry a
                     # failing prune on every poll for as long as the failure lasts.
                     pruned_after = loop.time() + self._settings.prune_interval.total_seconds()

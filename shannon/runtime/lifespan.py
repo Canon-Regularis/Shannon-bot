@@ -63,7 +63,7 @@ class ProcessParts(Protocol):
     @property
     def engine(self) -> AsyncEngine: ...
     @property
-    def worker(self) -> RunsDeliveries: ...
+    def workers(self) -> RunsDeliveries: ...
     @property
     def poller(self) -> PollsABoard: ...
     @property
@@ -79,7 +79,7 @@ class ProcessParts(Protocol):
 
 
 class RunsDeliveries(Protocol):
-    """The delivery worker as the lifespan sees it."""
+    """The delivery workers as the lifespan sees them: one thing to start and to stop."""
 
     async def run_forever(self, wait_for_ready: ReadyCheck | None = None) -> None: ...
 
@@ -242,7 +242,7 @@ async def _start(
     else:
         logger.warning("SHANNON_DISCORD_TOKEN is not set, running without the bot")
 
-    worker_task = watch("delivery worker", container.worker.run_forever(ready), shutdown, halt)
+    worker_task = watch("delivery worker", container.workers.run_forever(ready), shutdown, halt)
     flusher_task = watch("transcript flusher", container.flusher.run_forever(), shutdown)
 
     # Starting a task that returns at once would have the done callback report the poller as
@@ -287,7 +287,7 @@ async def _close(
     # for the whole lease. A comment half sent may land with nothing recording that it did, and the
     # batch would then publish twice. A reminder cut off between Discord taking it and its row
     # going is sent a second time once the claim lapses.
-    container.worker.stop()
+    container.workers.stop()
     container.poller.stop()
     container.flusher.stop()
     container.reminders.stop()

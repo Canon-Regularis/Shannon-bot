@@ -15,11 +15,13 @@ from sqlalchemy.pool import NullPool
 # the work inside it opens its own - the delivery worker at three, because a line about a merge
 # stack is said while `StackLock.held` keeps one more, and the transcript flusher, which takes no
 # lock, at one. Stated here as a literal because `db` is below `discord_bot`
-# and may not read it; `test_the_pool_covers_what_holds_it` is what holds the two in step.
+# and may not read it; `test_the_pool_covers_what_holds_it` is what holds the two in step. Each
+# further delivery worked on at once (`SHANNON_WORKER_CONCURRENCY`) adds three.
 #
 # Anyone raising a limit there has to raise this with it. Left unchanged, what runs out is the
 # webhook endpoint, which is the one caller GitHub will not wait for.
-BACKGROUND_CONNECTIONS = 2 + 8 + 2 + 2 + 3 + 1
+DELIVERY_CONNECTIONS = 3
+BACKGROUND_CONNECTIONS = 2 + 8 + 2 + 2 + DELIVERY_CONNECTIONS + 1
 
 # Slash commands and webhook deliveries on top of that, neither bounded by anything here. A
 # command that syncs takes two as well.
@@ -36,8 +38,10 @@ POOL_TIMEOUT_SECONDS = 5.0
 POOL_RECYCLE_SECONDS = 1800
 
 
-def build_engine(database_url: str, *, echo: bool = False) -> AsyncEngine:
+def build_engine(database_url: str, *, echo: bool = False, deliveries: int = 1) -> AsyncEngine:
     """Build the engine, saying which setting is wrong when the URL will not parse.
+
+    `deliveries` is how many are worked on at once, each with its own connections.
 
     SQLAlchemy's own message, "Could not parse SQLAlchemy URL from string ''", names nothing an
     operator can change; blank is usual, from `SHANNON_DATABASE_URL=` empty in a copied `.env`.
@@ -47,7 +51,9 @@ def build_engine(database_url: str, *, echo: bool = False) -> AsyncEngine:
             database_url,
             echo=echo,
             pool_pre_ping=True,
-            pool_size=BACKGROUND_CONNECTIONS + SPARE_CONNECTIONS,
+            pool_size=BACKGROUND_CONNECTIONS
+            + DELIVERY_CONNECTIONS * (deliveries - 1)
+            + SPARE_CONNECTIONS,
             max_overflow=BURST_CONNECTIONS,
             pool_timeout=POOL_TIMEOUT_SECONDS,
             pool_recycle=POOL_RECYCLE_SECONDS,

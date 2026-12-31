@@ -9,10 +9,12 @@ import httpx
 import pytest
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.pool import QueuePool
 
 from shannon.config import Settings
 from shannon.container import Container, build_container
 from shannon.db.poll_lead import PollLead
+from shannon.db.session import BACKGROUND_CONNECTIONS, DELIVERY_CONNECTIONS, SPARE_CONNECTIONS
 from shannon.discord_bot.permissions import MemberTiers
 from shannon.github.transport import GitHubTransport
 from shannon.services.delivery.worker import WorkerSettings
@@ -527,6 +529,35 @@ class TestTheReminderSender:
         )
 
         assert container.reminders._tick == timedelta(seconds=7.5)
+
+
+class TestHowManyDeliveriesAtOnce:
+    """Issue #215. One worker for each, and the process runs them all."""
+
+    @pytest.mark.parametrize("at_once", [1, 4])
+    def test_there_is_a_worker_for_each(self, at_once: int) -> None:
+        settings = Settings(github_webhook_secret=SecretStr("x"), worker_concurrency=at_once)
+
+        container = container_with(DisposableEngine(), FakeGitHubClient(), settings)
+
+        workers = container.workers._workers
+        assert len(workers) == at_once
+        assert workers[0] is container.worker
+        assert {worker._queue for worker in workers} == {container.queue}
+        assert [worker._sweeps for worker in workers] == [True] + [False] * (at_once - 1)
+
+    def test_the_pool_is_sized_for_them(self) -> None:
+        settings = Settings(
+            github_webhook_secret=SecretStr("x"),
+            database_url=SecretStr("postgresql+asyncpg://nobody:nobody@127.0.0.1:1/nothing"),
+            worker_concurrency=3,
+        )
+
+        container = build_container(threads=FakeThreadGateway(), settings=settings)
+
+        pool = container.engine.pool
+        assert isinstance(pool, QueuePool)
+        assert pool.size() == BACKGROUND_CONNECTIONS + SPARE_CONNECTIONS + 2 * DELIVERY_CONNECTIONS
 
 
 class TestTheTranscriptFlusher:

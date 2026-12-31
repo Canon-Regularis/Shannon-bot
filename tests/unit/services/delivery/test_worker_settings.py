@@ -8,6 +8,9 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+import pytest
+from pydantic import ValidationError
+
 from shannon.config import Settings
 from shannon.services.delivery.worker import WorkerSettings
 
@@ -42,3 +45,11 @@ class TestTheRetryBudgetThatShips:
     def test_a_worker_takes_one_delivery_at_a_time(self) -> None:
         """With more, one worker takes a whole burst and the others find an empty queue (#215)."""
         assert Settings().worker_batch_size == 1
+
+    def test_a_process_works_on_one_delivery_at_a_time_and_on_four_at_most(self) -> None:
+        """Each can hold three connections of the hundred a stock Postgres has."""
+        assert Settings().worker_concurrency == 1
+        assert Settings(worker_concurrency=4).worker_concurrency == 4
+        for refused in (0, 5):
+            with pytest.raises(ValidationError, match="worker_concurrency"):
+                Settings(worker_concurrency=refused)

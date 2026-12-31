@@ -179,6 +179,10 @@ class Settings(BaseSettings):
     # One, so that a burst is shared: a worker works through what it took one at a time, and
     # whatever it holds the others cannot start on. Issue #215.
     worker_batch_size: int = Field(default=1, gt=0)
+    # How many deliveries this process works on at once, each about a different item. Issue #215.
+    # At most four, because each can hold three database connections and a stock Postgres allows a
+    # hundred to every process together.
+    worker_concurrency: int = Field(default=1, ge=1, le=4)
     # Sixteen attempts is what the two-hour window above costs.
     worker_max_attempts: int = Field(default=16, gt=0)
     worker_max_backoff_seconds: float = Field(default=900.0, gt=0)

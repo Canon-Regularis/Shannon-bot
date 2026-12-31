@@ -158,10 +158,10 @@ class Stuck:
         self.engine = create_async_engine(NOWHERE)
 
     @property
-    def worker(self) -> Stuck:
+    def workers(self) -> Stuck:
         return self
 
-    poller = flusher = reminders = conversations = worker
+    poller = flusher = reminders = conversations = workers
 
     async def _never(self) -> None:
         while not self.let_go.is_set():

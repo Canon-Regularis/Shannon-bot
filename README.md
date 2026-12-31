@@ -1122,6 +1122,7 @@ for a fixed time, so no other worker takes them.
 | Setting | Default | Controls |
 | --- | --- | --- |
 | `SHANNON_WORKER_POLL_SECONDS` | `2.0` | How often an empty queue is checked |
+| `SHANNON_WORKER_CONCURRENCY` | `1` | How many deliveries this process works on at once, from 1 to 4, each about a different item. Each one above the first adds three database connections. It does not raise the rate limits of GitHub or Discord |
 | `SHANNON_WORKER_BATCH_SIZE` | `1` | How many deliveries one lease claims. A worker works through them one at a time and no other worker can start on them, so with more than one worker leave it at 1 |
 | `SHANNON_WORKER_MAX_ATTEMPTS` | `16` | Roughly two hours of backoff before a delivery is dropped, longer where GitHub's rate limit asks for longer waits. A transcript GitHub cannot take while it is down is held for the same window, and at least 30 minutes |
 | `SHANNON_WORKER_MAX_BACKOFF_SECONDS` | `900.0` | Cap on the doubling delay between attempts. A GitHub rate limit can ask for longer, up to an hour |

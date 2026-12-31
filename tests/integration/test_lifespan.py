@@ -147,7 +147,7 @@ class Swapped:
     """
 
     real: Container
-    worker: RunsDeliveries
+    workers: RunsDeliveries
     poller: PollsABoard
     conversations: ReloadsConversations
     reminders: SendsReminders
@@ -183,7 +183,7 @@ def container_for(engine: AsyncEngine, worker: FakeWorker, github: ClosingGitHub
     )
     return Swapped(
         real=container,
-        worker=worker,
+        workers=worker,
         poller=container.poller,
         conversations=container.conversations,
         reminders=container.reminders,

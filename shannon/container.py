@@ -86,6 +86,7 @@ from shannon.services.changes_requested import ChangesRequested
 from shannon.services.channels import ChannelMappingService
 from shannon.services.checks import CheckSuiteAnnouncer, build_check_suite_handler
 from shannon.services.delivery.queue import WebhookDeliveryQueue
+from shannon.services.delivery.side_by_side import DeliveryWorkers
 from shannon.services.delivery.worker import DeliveryWorker, WorkerSettings
 from shannon.services.dismissals import DismissalLine, build_review_handler
 from shannon.services.installations import (
@@ -187,7 +188,10 @@ class Container:
     sessionmaker: async_sessionmaker[AsyncSession]
     github: GitHubClient
     queue: WebhookDeliveryQueue
+    # The first of the workers below, for whoever takes one delivery through by hand.
     worker: DeliveryWorker
+    # All of them, which is what the process starts and stops. Issue #215.
+    workers: DeliveryWorkers
     poller: ProjectPoller
     event_router: EventRouter
     pr_sync: ItemSyncService
@@ -1035,7 +1039,9 @@ def build_container(
     test handing in a fake client hands in a fake transport beside it.
     """
     settings = settings or get_settings()
-    engine = engine or build_engine(settings.database_url.get_secret_value())
+    engine = engine or build_engine(
+        settings.database_url.get_secret_value(), deliveries=settings.worker_concurrency
+    )
     sessionmaker = build_sessionmaker(engine)
 
     # The App's own HTTP client, separate from the one the API client uses. It signs with a JWT
@@ -1268,6 +1274,10 @@ def build_container(
     # held for as long as a delivery is (#324), so raising SHANNON_WORKER_MAX_ATTEMPTS through an
     # outage stretches the two together.
     worker_settings = WorkerSettings.from_settings(settings)
+    workers = [
+        DeliveryWorker(queue, event_router, worker_settings, verification, sweeps=number == 0)
+        for number in range(settings.worker_concurrency)
+    ]
 
     # Opens nothing until the poller asks for the lead, so a process that may not poll never does.
     poll_lead = PollLead(engine)
@@ -1278,7 +1288,8 @@ def build_container(
         sessionmaker=sessionmaker,
         github=github,
         queue=queue,
-        worker=DeliveryWorker(queue, event_router, worker_settings, verification),
+        worker=workers[0],
+        workers=DeliveryWorkers(workers, gateway_wait=worker_settings.gateway_wait),
         poller=ProjectPoller(
             sessionmaker,
             boards,

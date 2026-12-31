@@ -13,6 +13,7 @@ it: the stated ceiling against the limits it counts, and the wait against GitHub
 
 from __future__ import annotations
 
+import pytest
 from sqlalchemy.pool import QueuePool
 
 from shannon.db.session import (
@@ -59,6 +60,15 @@ def test_the_pool_is_larger_than_the_background_work() -> None:
     """Room left over is the point: everything counted above runs whether or not anyone is
     waiting, and what waits is a slash command or a delivery."""
     assert the_pool().size() > BACKGROUND_CONNECTIONS
+
+
+@pytest.mark.parametrize("deliveries", [1, 2, 4])
+def test_each_further_delivery_at_once_brings_its_own_connections(deliveries: int) -> None:
+    """Issue #215. Taken out of the spare ones instead, a busy queue starves the endpoint."""
+    pool = build_engine(URL, deliveries=deliveries).pool
+    assert isinstance(pool, QueuePool)
+
+    assert pool.size() == the_pool().size() + WORKER * (deliveries - 1)
 
 
 def test_a_burst_is_allowed_beyond_the_pool() -> None:

@@ -149,7 +149,7 @@ class RecordingContainer:
     def __init__(self, events: list[str]) -> None:
         self.events = events
         self.engine = create_async_engine(NOWHERE)
-        self.worker = RecordingWorker("worker", events)
+        self.workers = RecordingWorker("worker", events)
         self.poller = RecordingPoller("poller", events)
         self.flusher = RecordingFlusher("flusher", events)
         self.reminders = RecordingSender("reminders", events)
@@ -177,7 +177,7 @@ class Process:
     @property
     def loops(self) -> dict[str, RecordingLoop]:
         return {
-            "worker": self.container.worker,
+            "worker": self.container.workers,
             "poller": self.container.poller,
             "flusher": self.container.flusher,
             "reminders": self.container.reminders,
@@ -241,7 +241,7 @@ class TestStartingUp:
 
     async def test_without_a_token_no_bot_and_no_sender_start(self, process: Process) -> None:
         async with process.lifespan(token=""):
-            await until(lambda: process.container.worker.running)
+            await until(lambda: process.container.workers.running)
             await until(lambda: process.container.flusher.running)
 
             # Nothing to run is not the same as something that died.
@@ -261,7 +261,7 @@ class TestStartingUp:
         process.container.poller.enabled = False
 
         async with process.lifespan():
-            await until(lambda: process.container.worker.running)
+            await until(lambda: process.container.workers.running)
             await until(lambda: process.container.reminders.running)
 
             assert process.liveness.poller_running() is True
@@ -402,7 +402,7 @@ class TestATaskThatDies:
             async with process.lifespan():
                 await process.all_running()
 
-                process.container.worker.dies(error)
+                process.container.workers.dies(error)
                 await until(lambda: line in caplog.text)
 
                 assert process.halts == 1
