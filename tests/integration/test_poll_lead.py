@@ -281,9 +281,13 @@ async def test_postgres_is_told_to_notice_a_holder_that_vanished(db_engine: Asyn
             name: await connection.scalar(text("SELECT current_setting(:name)"), {"name": name})
             for name in LEAD_KEEPALIVE
         }
+        server = await connection.scalar(text("SELECT version()"))
 
-    assert told == LEAD_KEEPALIVE
+    # A server on a Mac has no such limit to set, and answers 0 whatever it is told. The CI's Nix
+    # job runs one; what Shannon is deployed on is Linux.
+    wanted = LEAD_KEEPALIVE | ({"tcp_user_timeout": "0"} if "darwin" in str(server) else {})
+    assert told == wanted
     probes = int(told["tcp_keepalives_interval"]) * int(told["tcp_keepalives_count"])
     limit = int(told["tcp_keepalives_idle"]) + probes
     assert limit <= 30
-    assert int(told["tcp_user_timeout"]) == limit * 1000
+    assert int(LEAD_KEEPALIVE["tcp_user_timeout"]) == limit * 1000

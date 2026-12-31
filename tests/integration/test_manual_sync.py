@@ -299,6 +299,7 @@ class _Syncs:
         *,
         settles_the_lock: bool = True,
         arrived: int | None = None,
+        read_after: int | None = None,
     ) -> SyncResult:
         return self.result
 

@@ -143,6 +143,7 @@ name = "A package only imports the packages below it"
 type = "layers"
 containers = ["shannon"]
 layers = [
+    "worker",
     "main",
     "container",
     "runtime",
@@ -167,7 +168,7 @@ forbidden_modules = ["shannon.db"]
 # The three below are about what a module imports itself, so a chain through a lower layer is
 # fine: a command imports db/, which imports SQLAlchemy, and that is the point of db/.
 [[tool.importlinter.contracts]]
-name = "FastAPI is only used by api/, runtime/ and main.py"
+name = "FastAPI is only used by api/, runtime/, main.py and worker.py"
 type = "forbidden"
 source_modules = [
     "shannon.config",
@@ -195,6 +196,7 @@ source_modules = [
     "shannon.runtime",
     "shannon.container",
     "shannon.main",
+    "shannon.worker",
 ]
 forbidden_modules = ["discord"]
 allow_indirect_imports = true

@@ -390,6 +390,16 @@ class TestWhenGitHubDoesNotSay:
         assert threads.posts == []
         assert f"dismissed:{ALICES}" not in await claimed(db_sessionmaker)
 
+    async def test_a_rate_limit_holds_one_for_its_own_half_hour_at_most(
+        self, line: DismissalLine, thread_id: int, github: FakeGitHubClient
+    ) -> None:
+        github.dismissal_error = GitHubRateLimitError("slow down", retry_after=3000)
+
+        with pytest.raises(GitHubRateLimitError) as raised:
+            await line.dismissed(alices_review(YOUNG))
+
+        assert raised.value.wait == 60
+
     async def test_one_github_has_not_listed_yet_waits_too(
         self,
         line: DismissalLine,

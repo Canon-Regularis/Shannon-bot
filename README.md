@@ -469,9 +469,10 @@ A delivery is one webhook request from GitHub. Each delivery goes through these 
      with its attempts reset and answers `accepted`. GitHub's Redeliver button reuses the delivery
      id, so this is how a redelivery takes effect. A repeat of a delivery still waiting for a retry
      answers `duplicate`.
-4. The worker leases a batch. A lease holds the rows for a set time, so no other worker takes
-   them. A delivery about an item that another worker holds a delivery about is left for later. The
-   worker handles the batch oldest first, one delivery at a time.
+4. The worker leases the oldest delivery, or a batch of them if `SHANNON_WORKER_BATCH_SIZE` is
+   above 1. A lease holds the rows for a set time, so no other worker takes them. A delivery about
+   an item that another worker holds a delivery about is left for later. The worker handles a batch
+   oldest first, one delivery at a time.
 5. One transaction finds the repository and channel, upserts the item, records who is on it and
    renders the metadata. The bot calls Discord only after the transaction commits, never inside it.
 
@@ -489,6 +490,9 @@ not change them back.
 - A failure that can heal reschedules the whole delivery, until the attempts run out
   (`SHANNON_WORKER_MAX_ATTEMPTS`, 16 by default). So every step is written to be repeatable:
   upserts rather than inserts, compare-and-swap on the thread pointer, claims taken before posting.
+- A GitHub rate limit is waited out for as long as GitHub asks, up to an hour, where that is longer
+  than the backoff. A comment or review that waits for GitHub is still sent after 30 minutes, with
+  less detail.
 - A failure that cannot heal, such as a missing permission or a channel that cannot hold threads,
   is given up at once.
 
@@ -771,8 +775,8 @@ database was migrated at all, not that it reached the revision this code expects
 with `scripts/deploy.sh`. [scripts/README.md](scripts/README.md) has the full deploy
 procedure.
 
-Only one copy may run at a time. Two copies would both hold the Discord gateway, and both would
-lease deliveries from the queue (take them to work on).
+Only one copy may run at a time. Two copies would both hold the Discord gateway. What you can run
+beside it is a [worker process](#worker-processes).
 
 What the deploy script does:
 
@@ -810,6 +814,46 @@ happens. That issue is a reminder, not a failure.
 `curl https://<hostname>/health` returns the commit that is running. Use it to tell a broken change
 from an undeployed one. Once, a merged but undeployed change was taken for a bug in the bot for an
 afternoon.
+
+### Worker processes
+
+A worker process only works through the queue. It is an extra pair of hands for when deliveries
+come in faster than one process handles them. The main process handles deliveries too, so you need
+none.
+
+The command is `python -m shannon.worker`. On a server that runs `compose.prod.yaml`, start one from
+the folder that file is in:
+
+```sh
+docker compose -f compose.prod.yaml run -d --no-deps --name shannon-worker app \
+  python -m shannon.worker
+```
+
+That gives it the image, the `.env` and the database address of the main process. The address in
+`.env` alone does not work inside a container.
+
+- Run as many as you like, and stop them whenever you like. What one holds when it is stopped goes
+  back on the queue. One that is killed outright keeps its delivery, and later ones about the same
+  item, waiting until the lease ends (15 minutes). A comment it was just posting can be lost, as it
+  can when the main process is killed.
+- It needs `SHANNON_DISCORD_TOKEN` and does not start without it. It opens no second connection to
+  Discord and registers no slash commands.
+- Nothing starts it again. It stops itself when Discord refuses its token or when a part of it
+  fails, and it stays stopped after a reboot. The main process handles deliveries meanwhile.
+- It answers `/health` on `SHANNON_API_PORT` and nothing else. In a container of its own that is
+  fine. Two processes on one machine need two ports.
+- Each one opens up to 6 database connections, or 15 with `SHANNON_WORKER_CONCURRENCY` at 4.
+  PostgreSQL allows 100 in all unless you change it.
+- For a few more deliveries at once, raise `SHANNON_WORKER_CONCURRENCY` first. It does the same
+  inside the process you already have.
+
+The compose files and `scripts/deploy.sh` do not know about workers yet. So before each deploy, run
+`docker stop -t 70 shannon-worker` and then `docker rm shannon-worker`. Start it again after the
+deploy, so that it runs the same version as the main process. Do the same after a change to `.env`:
+`up -d` gives the new settings to the main process only.
+
+What more workers do not change is in
+[ARCHITECTURE.md](ARCHITECTURE.md#more-than-one-process).
 
 ### One bot, several servers
 
@@ -1112,15 +1156,17 @@ Shannon also notices a card taken off the board (#198).
 
 ### Delivery worker
 
-The worker is the part that acts on deliveries. It **leases** a batch of deliveries: it claims them
-for a fixed time, so no other worker takes them.
+The worker is the part that acts on deliveries. It **leases** a delivery: it claims it for a fixed
+time, so no other worker takes it. Every process reads these settings, the main one and any
+[worker process](#worker-processes).
 
 | Setting | Default | Controls |
 | --- | --- | --- |
 | `SHANNON_WORKER_POLL_SECONDS` | `2.0` | How often an empty queue is checked |
-| `SHANNON_WORKER_BATCH_SIZE` | `10` | How many deliveries one lease claims |
-| `SHANNON_WORKER_MAX_ATTEMPTS` | `16` | Roughly two hours of backoff before a delivery is dropped. A transcript GitHub cannot take while it is down is held for the same window, and at least 30 minutes |
-| `SHANNON_WORKER_MAX_BACKOFF_SECONDS` | `900.0` | Cap on the doubling delay between attempts |
+| `SHANNON_WORKER_CONCURRENCY` | `1` | How many deliveries this process works on at once, from 1 to 4, each about a different item. Each one above the first adds three database connections. It does not raise the rate limits of GitHub or Discord |
+| `SHANNON_WORKER_BATCH_SIZE` | `1` | How many deliveries one lease claims. A worker works through them one at a time and no other worker can start on them, so with more than one worker leave it at 1 |
+| `SHANNON_WORKER_MAX_ATTEMPTS` | `16` | Roughly two hours of backoff before a delivery is dropped, longer where GitHub's rate limit asks for longer waits. A transcript GitHub cannot take while it is down is held for the same window, and at least 30 minutes |
+| `SHANNON_WORKER_MAX_BACKOFF_SECONDS` | `900.0` | Cap on the doubling delay between attempts. A GitHub rate limit can ask for longer, up to an hour |
 | `SHANNON_WORKER_LEASE_SECONDS` | `900.0` | How long a leased delivery is held. When a worker is killed outright, later deliveries about the same item wait this long too |
 | `SHANNON_WORKER_DELIVERY_TIMEOUT_SECONDS` | `60.0` | Deadline on one delivery |
 | `SHANNON_WORKER_SHUTDOWN_GRACE_SECONDS` | `5.0` | How long shutdown waits for the work in hand, once for each loop it stops. At `0` the loops are cancelled at once. Four loops wait in turn, so if you raise it, raise `stop_grace_period` in the compose file by four times as much |
@@ -1419,9 +1465,9 @@ before anything is captured, not after.
 
 ## Architecture
 
-One process runs the Discord bot, the webhook endpoint and every background loop. The code is in
-layers. The bottom layer is `config.py` and `domain/`, and the top layer is `container.py` and
-`main.py`.
+One process runs the Discord bot, the webhook endpoint and every background loop. Worker processes
+can run beside it, and only work through the queue. The code is in layers. The bottom layer is
+`config.py` and `domain/`, and the top layer is `container.py`, `main.py` and `worker.py`.
 
 [ARCHITECTURE.md](ARCHITECTURE.md) says:
 
@@ -1482,7 +1528,7 @@ The web server answers these routes.
 | Route | Answers |
 | --- | --- |
 | `POST /webhooks/github` | 200 with `accepted`, `duplicate` or `ignored`. 400 for a missing `X-GitHub-Event` or `X-GitHub-Delivery` header, or an unusable body. 401 for a missing or bad signature. 413 past the 25MB cap. 500 if neither webhook secret is set, or if a stop cuts the request off after 10 seconds. 503 when no database connection is free to record the delivery |
-| `GET /health` | `healthy`, `database`, `worker`, `bot`, `poller`, `flusher` and `reminders` as booleans, and `version` as the commit answering. `healthy` is `database`, `worker` and `bot` together. The answer is 503 when `healthy` is false |
+| `GET /health` | `healthy`, `database`, `worker`, `bot`, `poller`, `flusher` and `reminders` as booleans, `role` as the kind of process answering (`main` or `worker`), and `version` as the commit answering. `healthy` is `database`, `worker` and `bot` together. The answer is 503 when `healthy` is false |
 | `GET /oauth/start` | Where a one-time link opens. 303 to Discord. It leaves the `__Host-shannon_round_trip` cookie, which holds the round trip to this browser, and writes nothing. 400 for a link that has expired, been used or never existed |
 | `GET /oauth/discord/callback` | 303 on to GitHub once Discord names the member the link was issued for, in the browser that opened it. 400 for anybody else, another browser, or a cancelled sign-in |
 | `GET /oauth/github/callback` | A plain-text page saying who signed in and what happens next, for that browser alone. 400 otherwise |
@@ -1524,6 +1570,9 @@ What each field means:
   getting anywhere. A task that hangs, or fails the same way on every turn, still reads as true.
 - `bot`: the bot's task has not ended, and Discord is connected now. Also true where there is no
   Discord token.
+- `role`: `main`, or `worker` for a [worker process](#worker-processes). A worker answers `null` for
+  `poller`, `flusher` and `reminders`, because it does not run them. Its `bot` says that it is
+  signed in to Discord, since it keeps no live connection.
 
 The database check opens a connection of its own, never one from the pool the worker runs on. Only
 one check runs at a time, and its answer is kept for 5 seconds. Without that, anyone calling the

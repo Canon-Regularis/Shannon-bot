@@ -10027,3 +10027,33 @@ feature end to end rather than assuming a predecessor the file never recorded.
 - **Tests.** Three workers emptying one backlog; two choosing at the same moment; one frozen while
   it chooses; one that outlived its lease; and a comment that arrives while another worker is still
   opening its pull request's thread.
+
+## A process that only works through the queue
+
+- **One slow delivery held up every other one.** One worker handled them all, one after another. This
+  is the second part of #215, after the queue learned to keep each item's deliveries in order.
+- **Now extra processes can help.** `python -m shannon.worker` takes deliveries from the same queue.
+  It has no slash commands, web pages, boards, transcripts or reminders, and opens no live
+  connection to Discord. Nothing starts one for you yet.
+- **One process can handle several at once too.** `SHANNON_WORKER_CONCURRENCY`, from 1 to 4. The
+  default is 1, as before.
+- **A worker takes one delivery at a time**, not 10. With 10, the first worker took a whole burst and
+  the others found nothing.
+- **A worker that Discord does not let in costs nothing.** It takes no delivery before it is signed
+  in. When its token is reset it hands back what it has, counts no attempt and stops.
+- **A GitHub rate limit is waited out.** When GitHub says to wait 40 minutes, the delivery waits 40
+  minutes, up to an hour. It used to try again after seconds and use up its attempts. Comments and
+  reviews are still sent after 30 minutes, with less detail.
+- **A redraw no longer undoes a newer delivery.** One that came in while `/regenerate`, `/refresh` or
+  `/set_channel` was reading from GitHub could be written over: a merged pull request then showed as
+  open for good.
+- **A reopened thread no longer stays locked.** The bot now asks Discord before it decides that a
+  thread needs no change. Another process may have shut it a moment before.
+- **A cancelled worker ends even when the database is away.** It used to run on until the shutdown
+  gave up on it.
+- **`/health` says which kind of process answers**, in `role`. A worker answers `null` for `poller`,
+  `flusher` and `reminders`.
+- **For whoever deploys it.** No migration. Look at `SHANNON_WORKER_BATCH_SIZE` in the server's
+  `.env`: `.env.example` used to set 10. Change it to 1 or remove the line.
+- **Tests.** A worker process from the queue to a stand-in for Discord's API: a burst, a wrong token,
+  a token reset while it works, Discord down at the start, and the bot taken out of a server.

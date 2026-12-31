@@ -59,6 +59,7 @@ from shannon.discord_bot.invocation import (
     SentReply,
 )
 from shannon.discord_bot.permissions import GrantsTiers, MemberTiers, RoleNames
+from shannon.discord_bot.rest_client import RestThreadGateway, SignedInClient
 from shannon.discord_bot.roles import ConfiguredRoles
 from shannon.discord_bot.threads import (
     ArchivesThreads,
@@ -104,6 +105,7 @@ from shannon.runtime.lifespan import (
     SendsReminders,
 )
 from shannon.runtime.liveness import ProcessLiveness
+from shannon.runtime.worker_lifespan import WorkerParts
 from shannon.services.access import GitHubAccess
 from shannon.services.access import ProvesAccounts as AccessProvesAccounts
 from shannon.services.access import ReadsPermissions as AccessReadsPermissions
@@ -124,6 +126,7 @@ from shannon.services.delivery.queue import (
     DeliveryQueue,
     WebhookDeliveryQueue,
 )
+from shannon.services.delivery.side_by_side import DeliveryWorkers
 from shannon.services.delivery.worker import DeliveryWorker, Dispatch, SpentLinks
 from shannon.services.installations import InstallationDirectory
 from shannon.services.label_definitions import DefinesLabels, LabelDefinitions
@@ -319,8 +322,14 @@ IMPLEMENTATIONS: list[tuple[type[Any], type[Any]]] = [
     (RecordsItems, ItemRecorder),
     (EventIntake, EventRouter),
     (Gateway, ShannonBot),
+    # Issue #215. The worker process's side of Discord, behind the same two roles.
+    (Gateway, SignedInClient),
+    (ThreadGateway, RestThreadGateway),
     (ProcessParts, Container),
+    (WorkerParts, Container),
     (RunsDeliveries, DeliveryWorker),
+    # Issue #215. What the process runs now: every worker it has, behind the same two calls.
+    (RunsDeliveries, DeliveryWorkers),
     # Missing until #272: the one role the lifespan declares that had no row.
     (PollsABoard, ProjectPoller),
     # Issue #214. The database side is the lock itself, so both have to answer the poller alike.

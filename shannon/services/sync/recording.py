@@ -74,7 +74,7 @@ class ItemRecorder:
         self._now = now
 
     async def record(
-        self, snapshot: TrackedSnapshot, arrived: int | None
+        self, snapshot: TrackedSnapshot, arrived: int | None, read_after: int | None = None
     ) -> SyncState | Stale | None:
         """The database half, in one transaction: work out where this goes, then write it.
 
@@ -82,15 +82,19 @@ class ItemRecorder:
         half can answer without writing. Resolving answers for an unregistered repository, an
         unmapped channel or a stale delivery to a row that exists. Writing answers for a stale
         delivery it could only judge once the row existed.
+
+        Both numbers place the snapshot among the deliveries, and only `arrived` is written down:
+        a snapshot read from GitHub is not the delivery it was read after.
         """
+        as_of = arrived if arrived is not None else read_after
         async with self._sessionmaker() as session, session.begin():
-            placement = await self._resolve(session, snapshot, arrived)
+            placement = await self._resolve(session, snapshot, as_of)
             if not isinstance(placement, _Placement):
                 return placement
-            return await self._write(session, snapshot, placement, arrived)
+            return await self._write(session, snapshot, placement, arrived, as_of)
 
     async def _resolve(
-        self, session: AsyncSession, snapshot: TrackedSnapshot, arrived: int | None
+        self, session: AsyncSession, snapshot: TrackedSnapshot, as_of: int | None
     ) -> _Placement | Stale | None:
         """Find the repository, the channel and the item, or answer that there is no work."""
         object_type = self._policy.object_type
@@ -144,7 +148,7 @@ class ItemRecorder:
         superseded = item is not None and is_superseded(
             snapshot.updated_at,
             item.github_updated_at,
-            arrived=arrived,
+            arrived=as_of,
             applied=item.last_delivery_id,
         )
 
@@ -197,6 +201,7 @@ class ItemRecorder:
         snapshot: TrackedSnapshot,
         placement: _Placement,
         arrived: int | None,
+        as_of: int | None,
     ) -> SyncState | Stale:
         """Bring the stored item in line with the snapshot, and render what Discord will show.
 
@@ -240,7 +245,7 @@ class ItemRecorder:
             superseded = is_superseded(
                 snapshot.updated_at,
                 item.github_updated_at,
-                arrived=arrived,
+                arrived=as_of,
                 applied=item.last_delivery_id,
             )
             if superseded and item.discord_thread_id is not None:
@@ -278,7 +283,7 @@ class ItemRecorder:
                 repo_url=snapshot.repository.html_url,
                 private=snapshot.repository.private,
                 owner_id=snapshot.repository.owner_id,
-                arrived=arrived,
+                arrived=as_of,
             )
 
         roles: Mapping[ActorRole, Sequence[Actor]] = self._policy.assignments(snapshot)

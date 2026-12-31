@@ -73,6 +73,17 @@ def build_intents(*, capture_messages: bool = False) -> discord.Intents:
     return intents
 
 
+def who_may_be_rung() -> discord.AllowedMentions:
+    """Whom a message may notify, for every client that posts what GitHub says.
+
+    GitHub bodies are mirrored verbatim, so `everyone` stays off. Roles stay on for team-review
+    mentions, and `defuse_mentions` neutralises every mention GitHub wrote. `everyone=False` also
+    takes @everyone out of the per-message allow-lists `/mentions` writes: theirs leaves it at a
+    truthy sentinel that discord.py merges over this.
+    """
+    return discord.AllowedMentions(everyone=False, roles=True, users=True, replied_user=False)
+
+
 def reopen_the_global_gate_when_cancelled(http: HTTPClient) -> None:
     """Make a cancelled REST call leave Discord reachable for every call after it (#290).
 
@@ -125,15 +136,9 @@ class ShannonBot(discord.Client):
         explain_error: ExplainError,
         capture_messages: bool = False,
     ) -> None:
-        # GitHub bodies are mirrored verbatim, so `everyone` stays off. Roles stay on for
-        # team-review mentions, and `defuse_mentions` neutralises every mention GitHub wrote.
-        # `everyone=False` also takes @everyone out of the per-message allow-lists `/mentions`
-        # writes: theirs leaves it at a truthy sentinel that discord.py merges over this.
         super().__init__(
             intents=build_intents(capture_messages=capture_messages),
-            allowed_mentions=discord.AllowedMentions(
-                everyone=False, roles=True, users=True, replied_user=False
-            ),
+            allowed_mentions=who_may_be_rung(),
         )
         reopen_the_global_gate_when_cancelled(self.http)
         self.tree = app_commands.CommandTree(self)

@@ -65,7 +65,7 @@ from shannon.github.errors import (
 )
 from shannon.services.audience import PEOPLE_RUNG, author_and_committers
 from shannon.services.landed import KnowsWhatLanded, without
-from shannon.services.review_threads import still_worth_waiting_for
+from shannon.services.review_threads import held_back_for
 
 logger = logging.getLogger(__name__)
 
@@ -238,8 +238,8 @@ class ChangesRequested:
                 if commits:
                     landed = await self._landed.commits_of(note.repository, below)
                 asked = await self._asked(note, commits, landed)
-        except (GitHubUnavailableError, GitHubRateLimitError, TimeoutError):
-            if still_worth_waiting_for(note.created_at, self._now()):
+        except (GitHubUnavailableError, GitHubRateLimitError, TimeoutError) as error:
+            if held_back_for(error, note.created_at, self._now()):
                 raise
             logger.warning(
                 "GitHub could not say who made the files review %s on %s#%s asks changes on, and "

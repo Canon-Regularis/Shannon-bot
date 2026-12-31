@@ -256,7 +256,7 @@ class FakeThreadGateway:
         thread.metadata_message_id = message_id
         return ThreadHandle(thread_id=thread_id, message_id=message_id)
 
-    def is_in(self, guild_id: int) -> bool:
+    async def is_in(self, guild_id: int) -> bool:
         """In every server, unless a test says otherwise. Set False to stand for a bot that has
         been removed, which Discord reports as the same refusal as a missing permission."""
         return guild_id not in self.removed_from

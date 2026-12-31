@@ -22,12 +22,14 @@ from shannon.db.stores.webhook_events import WebhookEventStore
 from shannon.domain.enums import DeliveryStatus
 from shannon.github.webhooks.events import WebhookOutcome
 from shannon.services.delivery.queue import Delivery, WebhookDeliveryQueue
+from shannon.services.delivery.side_by_side import DeliveryWorkers
 from shannon.services.delivery.worker import DeliveryWorker, WorkerSettings
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
 from tests.support.db import blocked_on_a_row
 from tests.support.signing import post
 from tests.support.stack import build_http_client, build_stack
+from tests.support.waiting import until
 
 pytestmark = pytest.mark.integration
 
@@ -225,9 +227,14 @@ _LIMITS = ("idle_in_transaction_session_timeout", "tcp_user_timeout")
 
 
 class Recorder:
-    """Stands where the router does, noting when each delivery began and ended."""
+    """Stands where the router does, noting when each delivery began and ended.
 
-    def __init__(self) -> None:
+    With `together`, the first that many wait for each other, so they are in hand at once.
+    """
+
+    def __init__(self, together: int = 0) -> None:
+        self.together = together
+        self.all_here = asyncio.Event()
         self.began: list[tuple[str, int]] = []
         self.busy: set[str] = set()
         self.overlapped: list[str] = []
@@ -243,6 +250,10 @@ class Recorder:
         self.began.append((item, arrived))
         self.busy.add(item)
         self.most_at_once = max(self.most_at_once, len(self.busy))
+        if len(self.began) <= self.together:
+            if len(self.began) == self.together:
+                self.all_here.set()
+            await asyncio.wait_for(self.all_here.wait(), timeout=10)
         # One item is slow, so a worker that was let would reach its next delivery before the last
         # one was done with.
         await asyncio.sleep(0.03 if item == "1#0" else 0.001)
@@ -272,6 +283,40 @@ async def test_several_workers_empty_a_backlog_with_every_item_in_order(
         arrivals = [arrived for item, arrived in seen.began if item == f"1#{number}"]
         assert arrivals == sorted(arrivals), f"item {number} was handled out of order"
     assert seen.most_at_once > 1, "the workers never ran side by side, so nothing was shown"
+
+
+async def test_two_processes_of_two_workers_empty_a_backlog_in_order(
+    queue: WebhookDeliveryQueue,
+) -> None:
+    """Issue #215. The loops of one process are no closer to each other than two processes are:
+    all that keeps an item's deliveries in order between them is the lease."""
+    items = 6
+    for index in range(60):
+        await queue.enqueue(f"delivery-{index}", "issues", about(index % items))
+    seen = Recorder(together=4)
+    settings = WorkerSettings(poll_interval=timedelta(milliseconds=10))
+    processes = [
+        DeliveryWorkers(
+            [DeliveryWorker(queue, seen, settings) for _ in range(2)],
+            gateway_wait=settings.gateway_wait,
+        )
+        for _ in range(2)
+    ]
+
+    running = [asyncio.create_task(process.run_forever()) for process in processes]
+    try:
+        await until(lambda: len(seen.began) == 60, timeout=30)
+    finally:
+        for process in processes:
+            process.stop()
+        await asyncio.gather(*running)
+
+    assert len(set(seen.began)) == 60
+    assert seen.overlapped == []
+    for number in range(items):
+        arrivals = [arrived for item, arrived in seen.began if item == f"1#{number}"]
+        assert arrivals == sorted(arrivals), f"item {number} was handled out of order"
+    assert seen.most_at_once == 4
 
 
 async def test_a_comment_is_mirrored_though_another_worker_has_its_pull_request(

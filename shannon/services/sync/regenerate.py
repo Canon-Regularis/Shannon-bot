@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from shannon.db.stores.repositories import RepositoryStore
 from shannon.domain.enums import ObjectType
 from shannon.services.locating import NotAnItemThreadError, locate
 from shannon.services.sync.items import ItemKind, SyncFailedError, SyncOutcome
@@ -63,10 +64,15 @@ class ItemRegeneration:
                 "back from. The board updates its own threads."
             )
 
+        # Before the read, because another worker may apply a delivery about the item while GitHub
+        # answers. GitHub stamps items to the second, so the older of the two can look as new, and
+        # a pull request merged in between would be written back to open with nothing to mend it.
+        async with self._sessionmaker() as session:
+            newest = await RepositoryStore(session).newest_delivery(found.github_repo_id)
         snapshot = await kind.fetch(found.owner, found.name, found.number)
         found.refuse_a_different_repository(snapshot.repository.github_repo_id)
 
-        result = await kind.sync.sync(snapshot)
+        result = await kind.sync.sync(snapshot, read_after=newest)
         if result.outcome is SyncOutcome.NOT_TRACKED:
             raise SyncFailedError(
                 f"{found.full_name} has no channel mapped for that kind of item. "

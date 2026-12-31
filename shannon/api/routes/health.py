@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Protocol
+from typing import Literal, Protocol
 
 from fastapi import APIRouter, Request, Response, status
 from pydantic import BaseModel
@@ -13,8 +13,20 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["health"])
 
 
+# Which kind of process answers: the one that does everything, or one that only works through the
+# queue (`python -m shannon.worker`). Issue #215.
+Role = Literal["main", "worker"]
+
+
 class Liveness(Protocol):
-    """What the process can say about itself from the outside."""
+    """What the process can say about itself from the outside.
+
+    None from one of the last three means this kind of process does not run it, which is not the
+    same as one that stopped.
+    """
+
+    @property
+    def role(self) -> Role: ...
 
     async def database_reachable(self) -> bool: ...
 
@@ -22,11 +34,11 @@ class Liveness(Protocol):
 
     def bot_connected(self) -> bool: ...
 
-    def poller_running(self) -> bool: ...
+    def poller_running(self) -> bool | None: ...
 
-    def flusher_running(self) -> bool: ...
+    def flusher_running(self) -> bool | None: ...
 
-    def reminders_running(self) -> bool: ...
+    def reminders_running(self) -> bool | None: ...
 
 
 class HealthResponse(BaseModel):
@@ -34,9 +46,11 @@ class HealthResponse(BaseModel):
     database: bool
     worker: bool
     bot: bool
-    poller: bool
-    flusher: bool
-    reminders: bool
+    # Null in a worker process, which runs none of the three.
+    poller: bool | None
+    flusher: bool | None
+    reminders: bool | None
+    role: Role
     # Which commit is answering: a change that was merged and never pulled reads from outside
     # exactly like a change that does not work.
     version: str
@@ -65,6 +79,7 @@ async def health(request: Request, response: Response, settings: SettingsDep) ->
             poller=True,
             flusher=True,
             reminders=True,
+            role="main",
             version=build,
         )
 
@@ -87,14 +102,14 @@ async def health(request: Request, response: Response, settings: SettingsDep) ->
     else:
         # Only while the rest is working: in an unhealthy process these are consequences, not
         # more things to go and look at. Each its own line, so the log says which task went.
-        if not poller:
+        if poller is False:
             logger.warning("the board is no longer being read, though everything else is working")
-        if not flusher:
+        if flusher is False:
             logger.warning(
                 "captured conversations are no longer being published, though everything else "
                 "is working"
             )
-        if not reminders:
+        if reminders is False:
             logger.warning("reminders are no longer being sent, though everything else is working")
 
     return HealthResponse(
@@ -105,5 +120,6 @@ async def health(request: Request, response: Response, settings: SettingsDep) ->
         poller=poller,
         flusher=flusher,
         reminders=reminders,
+        role=liveness.role,
         version=build,
     )

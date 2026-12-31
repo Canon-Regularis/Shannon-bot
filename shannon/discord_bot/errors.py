@@ -19,6 +19,14 @@ class DiscordUnreachableError(DiscordGatewayError):
     """
 
 
+class SignedOutError(DiscordGatewayError):
+    """This process is not signed in to Discord, or is not any more: its token was reset.
+
+    Says nothing about the delivery in hand, which another process can still handle, so the worker
+    hands that back instead of counting an attempt against it. Issue #215.
+    """
+
+
 class ChannelNotFoundError(PermanentError, DiscordGatewayError):
     """The mapped channel is gone or cannot hold threads; only /set_channel mends it."""
 
@@ -53,4 +61,12 @@ class ThreadStartedWithoutPermissionError(DiscordPermissionError, ThreadStartedE
     a second one; and a missing permission, so the worker gives up at once and a command answers
     with the permission row. As a plain empty thread it was retried for nothing, and the refusal
     was readable only off `__cause__`, which nothing reads.
+    """
+
+
+class ThreadStartedSignedOutError(SignedOutError, ThreadStartedEmptyError):
+    """The thread was created, and the token was reset before its first message.
+
+    Both at once, for the same reason: the id is still recorded, and the worker still hands the
+    delivery back without counting an attempt. Issue #215.
     """

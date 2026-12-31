@@ -13,7 +13,11 @@ from shannon.db.stores.muted_members import MutedMemberStore
 from shannon.db.stores.team_links import TeamLinkStore
 from shannon.db.stores.thread_pointers import ThreadPointerStore
 from shannon.db.stores.user_links import UserLinkStore
-from shannon.discord_bot.errors import DiscordGatewayError, ThreadNotFoundError
+from shannon.discord_bot.errors import (
+    DiscordGatewayError,
+    SignedOutError,
+    ThreadNotFoundError,
+)
 from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.rich_text import as_note_text
 from shannon.discord_bot.threads import KnowsItsServers, PostsToThread, RevisesMessages
@@ -257,7 +261,7 @@ class ItemNoteMirror:
             # A permanent failure is dropped on its first attempt and comments are never re-read,
             # so telling the two apart keeps an absence its sixteen attempts over two hours.
             await self._hand_back(target.tracked_item_id, snapshot.note_key)
-            if self._threads.is_in(target.guild_id):
+            if await self._threads.is_in(target.guild_id):
                 raise
             raise DiscordGatewayError(
                 f"this bot is not in server {target.guild_id} at the moment, so the note on "
@@ -381,11 +385,15 @@ class ItemNoteMirror:
         """Ask for the thread to be rebuilt, best effort: the note is retried either way.
 
         Raising would replace a reason naming the thread with whatever went wrong reading GitHub.
+        Being signed out of Discord is raised, because then the note is not tried again here but
+        handed back to be tried elsewhere, at no cost to it (#215).
         """
         if self._rebuild is None:
             return
         try:
             await self._rebuild(snapshot)
+        except SignedOutError:
+            raise
         except Exception:
             logger.warning(
                 "could not rebuild the thread for %s#%s; the note will be tried again",

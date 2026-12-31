@@ -136,13 +136,17 @@ _REFUSALS: dict[MissedTickets, tuple[type[ShannonError], str]] = {
 
 @dataclass(frozen=True, slots=True)
 class _Registered:
-    """One read of the repositories row: the repository, its board, and where tickets go."""
+    """One read of the repositories row: the repository, its board, and where tickets go.
+
+    And the newest delivery applied to it by then, which everything a run lists was read after.
+    """
 
     repository_id: int
     snapshot: RepositorySnapshot
     board_owner: str
     board_number: int | None
     ticket_channel: bool
+    newest_delivery: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,13 +281,18 @@ class RepositoryRefresh:
         # Openings first. An item with no thread is missing from the channel altogether, where one
         # with a stale block is at worst out of date, so a run short of time spends it on those.
         mirrored, failed = await self._mirror(
-            work[: self._cap], repository_id=registered.repository_id
+            work[: self._cap],
+            repository_id=registered.repository_id,
+            read_after=registered.newest_delivery,
         )
         # Least recently written first, so the threads a run stops short of are the ones the next
         # run over the same kinds starts with: every redraw rewrites its row and goes to the back.
         # A thread a delivery has just rewritten goes to the back too, which is right, since it is
         # current already. Another scope sorts other rows in among them, so the reply says which.
-        redraws = await self._redraw([item for _, item in sorted(due, key=lambda pair: pair[0])])
+        redraws = await self._redraw(
+            [item for _, item in sorted(due, key=lambda pair: pair[0])],
+            read_after=registered.newest_delivery,
+        )
         return RefreshOutcome(
             full_name=current.full_name,
             mirrored=mirrored,
@@ -311,7 +320,8 @@ class RepositoryRefresh:
         cost nothing here and remove the question.
         """
         async with self._sessionmaker() as session:
-            stored = await RepositoryStore(session).get_by_guild(guild_id)
+            repositories = RepositoryStore(session)
+            stored = await repositories.get_by_guild(guild_id)
             if stored is None:
                 raise NotRegisteredError("This server has no repository yet. Run /register first.")
             owner, _, name = stored.repo_name.partition("/")
@@ -331,6 +341,7 @@ class RepositoryRefresh:
                 ),
                 board_number=stored.project_number,
                 ticket_channel=mapped is not None,
+                newest_delivery=await repositories.newest_delivery(stored.github_repo_id),
             )
 
     async def _drafts(
@@ -417,7 +428,7 @@ class RepositoryRefresh:
             )
 
     async def _mirror(
-        self, work: Sequence[TrackedSnapshot], *, repository_id: int
+        self, work: Sequence[TrackedSnapshot], *, repository_id: int, read_after: int
     ) -> tuple[int, int]:
         """One item at a time, counting what landed and what did not.
 
@@ -429,7 +440,7 @@ class RepositoryRefresh:
         mirrored = 0
         failed = 0
         for snapshot in work:
-            result = await self._attempt(snapshot, verb="mirror")
+            result = await self._attempt(snapshot, verb="mirror", read_after=read_after)
             if result is None:
                 failed += 1
                 await self._let_it_be_found_again(snapshot, repository_id=repository_id)
@@ -437,7 +448,7 @@ class RepositoryRefresh:
                 mirrored += 1
         return mirrored, failed
 
-    async def _redraw(self, due: Sequence[TrackedSnapshot]) -> _Redraws:
+    async def _redraw(self, due: Sequence[TrackedSnapshot], *, read_after: int) -> _Redraws:
         """Redraw open items' threads in the order given, until the run's redraw time is up.
 
         Issue #185. From the snapshot the listing already holds, through the same sync, so a
@@ -453,7 +464,7 @@ class RepositoryRefresh:
         for taken, snapshot in enumerate(due):
             if self._clock() - began >= self._redraw_seconds:
                 return _Redraws(redrawn, rebuilt, failed, unreached=len(due) - taken)
-            result = await self._attempt(snapshot, verb="redraw")
+            result = await self._attempt(snapshot, verb="redraw", read_after=read_after)
             if result is None:
                 failed += 1
             elif result.created:
@@ -462,16 +473,21 @@ class RepositoryRefresh:
                 redrawn += 1
         return _Redraws(redrawn, rebuilt, failed)
 
-    async def _attempt(self, snapshot: TrackedSnapshot, *, verb: str) -> SyncResult | None:
+    async def _attempt(
+        self, snapshot: TrackedSnapshot, *, verb: str, read_after: int
+    ) -> SyncResult | None:
         """One item through its sync, or None where that failed - which is logged here, once.
 
         Shared by both halves of a run so the two cannot drift apart on what a failure is. A single
         thread Discord refuses must not take every item after it down, so a failure is counted
         rather than raised. Not having a channel is the exception: that is a refusal on the
         repository rather than on this item, and every item after it would be refused the same way.
+
+        `read_after` keeps a listing from writing over a delivery that landed since it was read,
+        which can be minutes ago by the last redraw. Issue #215.
         """
         try:
-            result = await self._syncs[snapshot.object_type].sync(snapshot)
+            result = await self._syncs[snapshot.object_type].sync(snapshot, read_after=read_after)
         except ShannonError as refusal:
             logger.warning("could not %s %s on a refresh: %s", verb, _named(snapshot), refusal)
             return None
