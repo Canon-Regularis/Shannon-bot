@@ -66,8 +66,9 @@ class WorkerSettings:
     lease: timedelta = timedelta(minutes=15)
     # How long the first batch waits on Discord before going ahead without it. Long enough for a
     # slow login, short enough that a gateway which is never coming back does not take the queue
-    # with it. Deliberately not an environment knob.
-    gateway_wait: timedelta = timedelta(minutes=5)
+    # with it. Deliberately not an environment knob. None waits for as long as it takes, for a
+    # process that is of no use without Discord and has another one beside it that works on.
+    gateway_wait: timedelta | None = timedelta(minutes=5)
     delivery_timeout: timedelta = timedelta(seconds=60)
     retention: timedelta = timedelta(days=7)
     # A stringified exception can be enormous and `last_error` is read by a person. The
@@ -109,7 +110,9 @@ class WorkerSettings:
         )
 
 
-async def discord_answered(stop: StopSignal, ready: ReadyCheck, *, within: timedelta) -> bool:
+async def discord_answered(
+    stop: StopSignal, ready: ReadyCheck, *, within: timedelta | None
+) -> bool:
     """Wait for Discord before the first batch. False once a stop was asked for instead.
 
     A delivery leased before Discord is connected fails against a client with no session, spending
@@ -118,18 +121,16 @@ async def discord_answered(stop: StopSignal, ready: ReadyCheck, *, within: timed
     The wait is bounded because the discord.py client reconnects for ever by design: a gateway
     outage, blocked egress, or a handshake that never completes leaves `wait_until_ready()`
     unfired, and the worker then leases and prunes nothing for the life of the process while
-    `/health` still reports it alive.
+    `/health` still reports it alive. With no `within` it waits for as long as it takes.
     """
     logger.info("waiting for Discord before working through the queue")
-    readiness = await stop.until_ready(ready, timeout=within.total_seconds())
+    seconds = within.total_seconds() if within is not None else None
+    readiness = await stop.until_ready(ready, timeout=seconds)
     if readiness is Readiness.STOPPED:
         logger.info("asked to stop before Discord ever connected")
         return False
     if readiness is Readiness.TIMED_OUT:
-        logger.error(
-            "Discord has not connected after %ss, working the queue without it",
-            int(within.total_seconds()),
-        )
+        logger.error("Discord has not connected after %.0fs, working the queue without it", seconds)
     return True
 
 

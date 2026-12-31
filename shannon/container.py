@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Protocol
 
@@ -1028,6 +1028,7 @@ def build_container(
     engine: AsyncEngine | None = None,
     github: GitHubClient | None = None,
     board_transport: BoardTransport | None = None,
+    needs_discord: bool = False,
 ) -> Container:
     """Wire the application.
 
@@ -1037,6 +1038,9 @@ def build_container(
     `board_transport` is for the test stack, issue #271. The board reader used to be built over
     `github`, so a fake client answered its reads too; it is built over the transport now, and a
     test handing in a fake client hands in a fake transport beside it.
+
+    `needs_discord` is for a process that only works through the queue: it takes no delivery until
+    it is signed in, however long that takes. Issue #215.
     """
     settings = settings or get_settings()
     engine = engine or build_engine(
@@ -1274,6 +1278,8 @@ def build_container(
     # held for as long as a delivery is (#324), so raising SHANNON_WORKER_MAX_ATTEMPTS through an
     # outage stretches the two together.
     worker_settings = WorkerSettings.from_settings(settings)
+    if needs_discord:
+        worker_settings = replace(worker_settings, gateway_wait=None)
     workers = [
         DeliveryWorker(queue, event_router, worker_settings, verification, sweeps=number == 0)
         for number in range(settings.worker_concurrency)

@@ -20,7 +20,14 @@ SERVICES = SHANNON / "services"
 
 # The layers above services, and the frameworks only they may use. `httpx` is here so that its
 # one use below is an exception written down, and not a rule nobody holds.
-_ABOVE = ("shannon.api", "shannon.commands", "shannon.runtime", "shannon.container", "shannon.main")
+_ABOVE = (
+    "shannon.api",
+    "shannon.commands",
+    "shannon.runtime",
+    "shannon.container",
+    "shannon.main",
+    "shannon.worker",
+)
 _FRAMEWORKS = ("discord", "fastapi", "starlette", "uvicorn", "httpx")
 
 # Each exception, as (path under shannon/, module). Verification asks GitHub who signed in itself.

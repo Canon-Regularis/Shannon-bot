@@ -12,6 +12,32 @@ from shannon.github.webhooks.router import EventRouter
 from shannon.services.delivery.queue import DeliveryInbox
 
 
+def create_worker_app(
+    *,
+    settings: Settings,
+    lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]],
+) -> FastAPI:
+    """The app of a process that only works through the queue: `/health`, and no other address.
+
+    Issue #215. No webhooks, because the proxy sends those to the main process; no sign-in pages,
+    for the same reason; and no description of itself.
+    """
+    app = FastAPI(
+        title="Shannon Bot worker",
+        version="0.1.0",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        telemetry={"tracing": False, "metrics": False, "logs": False},
+    )
+    app.state.settings = settings
+    # Set by the lifespan once the worker exists, as in `create_app`.
+    app.state.liveness = None
+    app.include_router(health.router)
+    return app
+
+
 def create_app(
     *,
     settings: Settings | None = None,

@@ -51,7 +51,13 @@ CANCEL_GRACE_SECONDS = 12.0
 CLOSE_SECONDS = 5.0
 
 
-class ProcessParts(Protocol):
+class ClosesDown(Protocol):
+    """The wiring once every loop is over: one thing left to close."""
+
+    async def aclose(self) -> None: ...
+
+
+class ProcessParts(ClosesDown, Protocol):
     """What owning the process needs of the wiring, and nothing else.
 
     Container satisfies this by shape, so starting and stopping does not depend on the
@@ -74,8 +80,6 @@ class ProcessParts(Protocol):
     def reminders(self) -> SendsReminders: ...
     @property
     def verification(self) -> GitHubIdentityVerification | None: ...
-
-    async def aclose(self) -> None: ...
 
 
 class RunsDeliveries(Protocol):
@@ -166,6 +170,19 @@ async def require_database(engine: AsyncEngine) -> None:
         # Proves migrations have been applied at least once, not that they are at head: checking
         # head would mean loading the Alembic environment into the running app.
         await connection.execute(text("SELECT 1 FROM alembic_version LIMIT 1"))
+
+
+async def prove_the_database(engine: AsyncEngine) -> None:
+    """`require_database`, saying what to look at when it does not."""
+    try:
+        await require_database(engine)
+    except Exception as error:
+        logger.error(
+            "cannot reach the database, or it has never been migrated: %s. "
+            "Check SHANNON_DATABASE_URL and run `alembic upgrade head`.",
+            why(error),
+        )
+        raise
 
 
 def gateway_ready(bot: Gateway, bot_task: asyncio.Task[None]) -> ReadyCheck:
@@ -291,6 +308,13 @@ async def _close(
     container.poller.stop()
     container.flusher.stop()
     container.reminders.stop()
+    await wind_down(bot, container, settings, tasks)
+
+
+async def wind_down(
+    bot: Gateway, container: ClosesDown, settings: Settings, tasks: ProcessTasks
+) -> None:
+    """Wait for the loops, which have been asked to stop, then close what they were using."""
     # Before the gateway closes, since what they are finishing may still have to reach it.
     await stop(
         tasks.loops(),
@@ -311,15 +335,7 @@ def build_lifespan(
 ) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
-        try:
-            await require_database(container.engine)
-        except Exception as error:
-            logger.error(
-                "cannot reach the database, or it has never been migrated: %s. "
-                "Check SHANNON_DATABASE_URL and run `alembic upgrade head`.",
-                why(error),
-            )
-            raise
+        await prove_the_database(container.engine)
 
         probes = build_probe_engine(container.engine)
         # The OAuth routes read this off app state: they are entered from outside the process

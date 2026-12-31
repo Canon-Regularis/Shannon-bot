@@ -14,13 +14,18 @@ it: the stated ceiling against the limits it counts, and the wait against GitHub
 from __future__ import annotations
 
 import pytest
+from annotated_types import Le
+from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.pool import QueuePool
 
+from shannon.config import Settings
 from shannon.db.session import (
     BACKGROUND_CONNECTIONS,
     POOL_RECYCLE_SECONDS,
     POOL_TIMEOUT_SECONDS,
+    WORKER_SPARE_CONNECTIONS,
     build_engine,
+    build_worker_engine,
 )
 from shannon.discord_bot.client import LETTING_GO_AT_ONCE, TRANSCRIBING_AT_ONCE
 
@@ -69,6 +74,35 @@ def test_each_further_delivery_at_once_brings_its_own_connections(deliveries: in
     assert isinstance(pool, QueuePool)
 
     assert pool.size() == the_pool().size() + WORKER * (deliveries - 1)
+
+
+@pytest.mark.parametrize("deliveries", [1, 4])
+def test_a_worker_process_has_a_small_pool_that_covers_its_deliveries(deliveries: int) -> None:
+    """Issue #215. Short of what its deliveries hold, they would wait for each other's
+    connections, each holding some of its own."""
+    pool = build_worker_engine(URL, deliveries=deliveries).pool
+    assert isinstance(pool, QueuePool)
+
+    assert pool.size() == WORKER * deliveries
+    assert pool._max_overflow == WORKER_SPARE_CONNECTIONS > 0
+
+
+def test_a_main_process_and_two_workers_fit_in_a_stock_postgres() -> None:
+    """All of them as busy as the settings allow. Postgres gives out a hundred connections and
+    keeps three of those for its administrator; each process also has the health check's one, and
+    the main one the lead over the boards."""
+    limits = Settings.model_fields["worker_concurrency"].metadata
+    [most] = [limit.le for limit in limits if isinstance(limit, Le)]
+    assert isinstance(most, int)
+
+    def at_most(engine: AsyncEngine) -> int:
+        assert isinstance(engine.pool, QueuePool)
+        return engine.pool.size() + engine.pool._max_overflow
+
+    main = at_most(build_engine(URL, deliveries=most)) + 2
+    worker = at_most(build_worker_engine(URL, deliveries=most)) + 1
+
+    assert main + 2 * worker <= 100 - 3
 
 
 def test_a_burst_is_allowed_beyond_the_pool() -> None:

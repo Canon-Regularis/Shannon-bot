@@ -28,6 +28,10 @@ BACKGROUND_CONNECTIONS = 2 + 8 + 2 + 2 + DELIVERY_CONNECTIONS + 1
 SPARE_CONNECTIONS = 10
 BURST_CONNECTIONS = 10
 
+# A process that only works through the queue has nothing else to hold one. Two on top of what its
+# deliveries hold, for the hourly clear-out and a hand-back that has to be tried again. Issue #215.
+WORKER_SPARE_CONNECTIONS = 2
+
 # Under the ten seconds GitHub allows the endpoint, so a saturated pool answers 503 inside the
 # budget rather than timing out. GitHub retries neither on its own, so the delivery waits for
 # someone to press Redeliver on it. SQLAlchemy's own default is thirty.
@@ -46,15 +50,36 @@ def build_engine(database_url: str, *, echo: bool = False, deliveries: int = 1) 
     SQLAlchemy's own message, "Could not parse SQLAlchemy URL from string ''", names nothing an
     operator can change; blank is usual, from `SHANNON_DATABASE_URL=` empty in a copied `.env`.
     """
+    further = DELIVERY_CONNECTIONS * (deliveries - 1)
+    return _pooled(
+        database_url,
+        echo=echo,
+        size=BACKGROUND_CONNECTIONS + further + SPARE_CONNECTIONS,
+        overflow=BURST_CONNECTIONS,
+    )
+
+
+def build_worker_engine(database_url: str, *, deliveries: int) -> AsyncEngine:
+    """The engine of a process that only works through the queue. Issue #215.
+
+    Small, because there can be several of these and one Postgres gives out a hundred connections
+    in all.
+    """
+    return _pooled(
+        database_url,
+        size=DELIVERY_CONNECTIONS * deliveries,
+        overflow=WORKER_SPARE_CONNECTIONS,
+    )
+
+
+def _pooled(database_url: str, *, size: int, overflow: int, echo: bool = False) -> AsyncEngine:
     try:
         return create_async_engine(
             database_url,
             echo=echo,
             pool_pre_ping=True,
-            pool_size=BACKGROUND_CONNECTIONS
-            + DELIVERY_CONNECTIONS * (deliveries - 1)
-            + SPARE_CONNECTIONS,
-            max_overflow=BURST_CONNECTIONS,
+            pool_size=size,
+            max_overflow=overflow,
             pool_timeout=POOL_TIMEOUT_SECONDS,
             pool_recycle=POOL_RECYCLE_SECONDS,
         )

@@ -88,8 +88,10 @@ class Handler:
         return WebhookOutcome.PROCESSED
 
 
-def workers_over(queue: Queue, handler: Handler, *, count: int = 2) -> DeliveryWorkers:
-    settings = WorkerSettings(poll_interval=NEVER)
+def workers_over(
+    queue: Queue, handler: Handler, *, count: int = 2, gateway_wait: timedelta = NEVER
+) -> DeliveryWorkers:
+    settings = WorkerSettings(poll_interval=NEVER, gateway_wait=gateway_wait)
     return DeliveryWorkers(
         [DeliveryWorker(queue, handler, settings, sweeps=n == 0) for n in range(count)],
         gateway_wait=settings.gateway_wait,
@@ -255,6 +257,24 @@ class TestWaitingForDiscord:
         await asyncio.wait_for(running, timeout=PROMPTLY)
 
         assert handler.in_hand == {}
+
+    async def test_they_go_ahead_without_it_once_the_wait_is_over(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The main process: a Discord that never answers must not take the queue with it."""
+        queue, handler = Queue(a_delivery(1)), Handler()
+        workers = workers_over(queue, handler, gateway_wait=timedelta(milliseconds=20))
+
+        async def never() -> None:
+            await asyncio.Event().wait()
+
+        running = asyncio.create_task(workers.run_forever(never))
+        await until(lambda: 1 in handler.in_hand)
+        workers.stop()
+        handler.in_hand[1].set_result(None)
+        await asyncio.wait_for(running, timeout=PROMPTLY)
+
+        assert caplog.text.count("working the queue without it") == 1
 
     async def test_a_bot_that_stopped_trying_is_reported(self) -> None:
         async def never_connects() -> None:

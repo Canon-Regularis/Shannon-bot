@@ -21,7 +21,9 @@ class DeliveryWorkers:
     takes to wait for one.
     """
 
-    def __init__(self, workers: Sequence[DeliveryWorker], *, gateway_wait: timedelta) -> None:
+    def __init__(
+        self, workers: Sequence[DeliveryWorker], *, gateway_wait: timedelta | None
+    ) -> None:
         self._workers = tuple(workers)
         self._gateway_wait = gateway_wait
         self._stop = StopSignal()

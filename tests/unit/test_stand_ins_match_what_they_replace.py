@@ -105,6 +105,7 @@ from shannon.runtime.lifespan import (
     SendsReminders,
 )
 from shannon.runtime.liveness import ProcessLiveness
+from shannon.runtime.worker_lifespan import WorkerParts
 from shannon.services.access import GitHubAccess
 from shannon.services.access import ProvesAccounts as AccessProvesAccounts
 from shannon.services.access import ReadsPermissions as AccessReadsPermissions
@@ -325,6 +326,7 @@ IMPLEMENTATIONS: list[tuple[type[Any], type[Any]]] = [
     (Gateway, SignedInClient),
     (ThreadGateway, RestThreadGateway),
     (ProcessParts, Container),
+    (WorkerParts, Container),
     (RunsDeliveries, DeliveryWorker),
     # Issue #215. What the process runs now: every worker it has, behind the same two calls.
     (RunsDeliveries, DeliveryWorkers),
