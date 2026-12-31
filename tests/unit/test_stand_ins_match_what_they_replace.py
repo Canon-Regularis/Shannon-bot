@@ -59,6 +59,7 @@ from shannon.discord_bot.invocation import (
     SentReply,
 )
 from shannon.discord_bot.permissions import GrantsTiers, MemberTiers, RoleNames
+from shannon.discord_bot.rest_client import RestThreadGateway, SignedInClient
 from shannon.discord_bot.roles import ConfiguredRoles
 from shannon.discord_bot.threads import (
     ArchivesThreads,
@@ -320,6 +321,9 @@ IMPLEMENTATIONS: list[tuple[type[Any], type[Any]]] = [
     (RecordsItems, ItemRecorder),
     (EventIntake, EventRouter),
     (Gateway, ShannonBot),
+    # Issue #215. The worker process's side of Discord, behind the same two roles.
+    (Gateway, SignedInClient),
+    (ThreadGateway, RestThreadGateway),
     (ProcessParts, Container),
     (RunsDeliveries, DeliveryWorker),
     # Issue #215. What the process runs now: every worker it has, behind the same two calls.

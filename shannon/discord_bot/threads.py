@@ -16,8 +16,10 @@ from shannon.discord_bot.errors import (
     DiscordGatewayError,
     DiscordPermissionError,
     DiscordUnreachableError,
+    SignedOutError,
     ThreadNotFoundError,
     ThreadStartedEmptyError,
+    ThreadStartedSignedOutError,
     ThreadStartedWithoutPermissionError,
 )
 from shannon.discord_bot.layout import as_message
@@ -374,6 +376,8 @@ class DiscordThreadGateway:
                 raise ThreadStartedWithoutPermissionError(
                     str(error), thread_id=thread.id
                 ) from error
+            except SignedOutError as error:
+                raise ThreadStartedSignedOutError(str(error), thread_id=thread.id) from error
             except DiscordGatewayError as error:
                 raise ThreadStartedEmptyError(str(error), thread_id=thread.id) from error
             return ThreadHandle(thread_id=thread.id, message_id=message.id)
@@ -513,8 +517,8 @@ class DiscordThreadGateway:
         """Whether Discord has archived a thread, answering no for one that is not there.
 
         Gone is not archived: the write that follows rebuilds it, and a new thread starts awake. A
-        refusal or an outage still raises, the way `channel_of` does. An active thread is in the
-        cache, so asking about one costs no call.
+        refusal or an outage still raises, the way `channel_of` does. With a gateway connection an
+        active thread is in the cache, so asking about one costs no call.
         """
         try:
             thread = await self._thread(thread_id)

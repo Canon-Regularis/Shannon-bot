@@ -8,6 +8,7 @@ from datetime import timedelta
 from typing import Protocol
 
 from shannon.config import Settings
+from shannon.discord_bot.errors import SignedOutError
 from shannon.domain.enums import DeliveryStatus
 from shannon.domain.errors import PermanentError, ShannonError
 from shannon.domain.json import JsonObject
@@ -256,6 +257,11 @@ class DeliveryWorker:
                     await self._wait()
             except asyncio.CancelledError:
                 raise
+            except SignedOutError as error:
+                # The process is about to be stopped for it. Until then this takes the next
+                # delivery and hands it back, once a poll.
+                logger.warning("handed a delivery back: %s", error)
+                await self._wait()
             except Exception:
                 # A bad batch must not kill the loop, or every later delivery waits for a restart.
                 logger.exception("the delivery worker hit an error, carrying on")
@@ -295,6 +301,10 @@ class DeliveryWorker:
                 timeout=self._settings.delivery_timeout.total_seconds(),
             )
         except asyncio.CancelledError:
+            raise
+        except SignedOutError:
+            # Nothing was wrong with the delivery, so no attempt is counted: `run_once` hands it
+            # back for a process that is signed in.
             raise
         except PermanentError as error:
             # A missing permission or a channel that cannot hold threads does not heal on its own.

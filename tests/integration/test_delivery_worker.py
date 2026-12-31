@@ -12,7 +12,11 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from shannon.db.models import WebhookEvent
-from shannon.discord_bot.errors import DiscordPermissionError, DiscordUnreachableError
+from shannon.discord_bot.errors import (
+    DiscordPermissionError,
+    DiscordUnreachableError,
+    SignedOutError,
+)
 from shannon.domain.enums import DeliveryStatus
 from shannon.domain.json import JsonObject
 from shannon.github.errors import GitHubRateLimitError
@@ -352,6 +356,47 @@ class TestErrorsRetryingCannotFix:
 
         assert await worker.run_once() == 1
         assert await worker.run_once() == 0
+
+
+class TestBeingSignedOutOfDiscord:
+    """Issue #215. A worker whose token was reset says nothing about the deliveries it holds: the
+    main process may be signed in and well, and can handle every one of them."""
+
+    @staticmethod
+    async def signed_out(
+        action: str, payload: Mapping[str, Any], arrived: int | None = None
+    ) -> WebhookOutcome:
+        raise SignedOutError("Discord no longer accepts this process's token")
+
+    async def test_the_delivery_goes_back_without_costing_an_attempt(
+        self, queue: WebhookDeliveryQueue, db_session: AsyncSession
+    ) -> None:
+        await enqueue(queue, "delivery-a")
+
+        with pytest.raises(SignedOutError):
+            await build_worker(queue, self.signed_out).run_once()
+
+        event = await stored(db_session, "delivery-a")
+        assert (event.status, event.attempts) == (DeliveryStatus.PENDING, 0)
+        assert event.next_attempt_at is None, "the process that can handle it has to wait"
+        assert await build_worker(queue, Exploding(failures=0)).run_once() == 1
+
+    async def test_the_loop_says_so_in_one_line_and_does_not_spin(
+        self, queue: WebhookDeliveryQueue, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        await enqueue(queue, "delivery-a")
+        worker = build_worker(queue, self.signed_out, poll_interval=timedelta(hours=1))
+
+        with caplog.at_level(logging.WARNING, logger="shannon.services.delivery.worker"):
+            running = asyncio.create_task(worker.run_forever())
+            await until(lambda: "handed a delivery back" in caplog.text)
+            await asyncio.sleep(0.2)
+            worker.stop()
+            await asyncio.wait_for(running, timeout=5)
+
+        said = [r for r in caplog.records if r.name == "shannon.services.delivery.worker"]
+        assert len(said) == 1
+        assert said[0].exc_info is None
 
 
 class TestANoteThatArrivesTooEarly:
