@@ -129,6 +129,7 @@ from shannon.services.card_fates import (
     say_and_shut_again,
     shut_before_saying,
 )
+from shannon.services.leading import BoardLead, HoldsTheLead, LeadLostError
 from shannon.services.stopping import StopSignal
 from shannon.services.sync.draft_cards import (
     ReadsBoards,
@@ -137,6 +138,7 @@ from shannon.services.sync.draft_cards import (
     snapshot_of,
 )
 from shannon.services.sync.items import SyncOutcome, SyncsItems
+from shannon.services.sync.one_at_a_time import ItemBusyError, ItemLock
 from shannon.services.workflow import WorkflowOutcome, WorkflowRefusedError
 
 logger = logging.getLogger(__name__)
@@ -205,6 +207,7 @@ class ProjectPoller:
         sync: SyncsItems,
         workflow: MovesStatus,
         threads: SaysAndShuts,
+        lead: HoldsTheLead,
         *,
         polling: bool = True,
         interval: float = 2.0,
@@ -224,7 +227,9 @@ class ProjectPoller:
         # because a wall clock stepped back by an NTP correction would hold a board back for as
         # long as it moved.
         self._clock = clock
-        self._fates = CardFates(sessionmaker, projects, threads, clock)
+        self._lead = BoardLead(lead)
+        self._one_item = ItemLock(sessionmaker)
+        self._fates = CardFates(sessionmaker, projects, threads, self._lead, clock)
         # Boards already said to be unreadable, so the line is loud once and then DEBUG. This
         # runs every couple of seconds since issue #189, and a board nobody's authorisation
         # stands behind - every board linked before issue #170, until somebody links it again -
@@ -251,17 +256,16 @@ class ProjectPoller:
 
     @property
     def enabled(self) -> bool:
-        """Whether this process reads boards at all.
+        """Whether this process may read boards at all.
 
         It used to mean "a board is configured", read once from a number at boot - which made a
         board linked afterwards invisible until a restart, because the task itself was only
         created when this was true. It now means what the operator actually decides: whether
-        THIS process is the one that polls. Which boards exist is a question for the database,
+        THIS process may be the one that polls. Which boards exist is a question for the database,
         asked afresh every pass.
 
-        That moves where the multi-replica off switch lives. Setting the number to zero on every
-        replica used to be what stopped two pollers racing on one card and undoing each other's
-        moves; `SHANNON_POLL_BOARDS` is now that switch, and the number no longer is.
+        Which of several copies does poll is not decided here. They elect one, see `BoardLead`,
+        and a copy with this off never stands. Issue #214.
         """
         return self._polling
 
@@ -285,6 +289,9 @@ class ProjectPoller:
         """
         if not self.enabled:
             return 0
+        if not await self._lead.take():
+            self._fates.forget_doubts()
+            return 0
 
         moved = 0
         for board in await self._boards():
@@ -294,6 +301,11 @@ class ProjectPoller:
                 continue
             try:
                 moved += await self._poll(board)
+            except LeadLostError:
+                # Everything this pass read may be out of date by now, for the boards after this
+                # one as well. The next pass stands for the lead again and reads afresh.
+                logger.info("ending this pass over the project boards part way")
+                break
             except GitHubRateLimitError:
                 # The App installation's limit, from moving a card: every board's, not this
                 # one's, so only the loop can wait it out.
@@ -453,6 +465,7 @@ class ProjectPoller:
             stored, thread_id = seen.get(item.item_id, (None, None))
             if not _has_moved(item, stored, thread_id):
                 continue
+            await self._lead.must_hold()
             try:
                 result = await self._sync.sync(self._snapshot(board, item))
             except ShannonError as error:
@@ -546,9 +559,10 @@ class ProjectPoller:
         for item in wrapped:
             try:
                 moved += await self._move_one(board, item, state, readable)
-            except GitHubRateLimitError:
-                # The one failure that is about the pass rather than about the card. Waiting is
-                # the only thing that helps and `run_forever` is where the waiting is done.
+            except (GitHubRateLimitError, LeadLostError):
+                # The two failures that are about the pass rather than about the card. A limit can
+                # only be waited out, and `run_forever` is where the waiting is done. A lead that
+                # is lost means another copy may be moving these cards now.
                 raise
             except Exception:
                 # The same bargain the draft half makes, for the same reason. Everything below
@@ -605,7 +619,7 @@ class ProjectPoller:
             # out, and it has to be written down or the same card is looked at again on every
             # poll for ever. A first look at a column this bot has no status for goes on to the
             # first-look rule below, the same as any other column.
-            await self._remember_column(tracked, column, readable)
+            await self._note_a_first_look(item.content_id, tracked, column)
             return 0
 
         if tracked.column is None and tracked.status is not Status.NOT_REVIEWED:
@@ -618,7 +632,7 @@ class ProjectPoller:
                 tracked.status.value,
                 column,
             )
-            await self._remember_column(tracked, column, readable)
+            await self._note_a_first_look(item.content_id, tracked, column)
             return 0
 
         # A card that has moved before goes through even where the status already matches.
@@ -646,6 +660,7 @@ class ProjectPoller:
             await self._remember_column(tracked, column, readable)
             return 0
 
+        await self._lead.must_hold()
         try:
             # Nobody is acting, which is both the mechanism and the truth. This runs BECAUSE
             # the card moved, so writing to the board would put back the column it has just
@@ -747,6 +762,39 @@ class ProjectPoller:
         await self._remember_column(tracked, column, readable)
         return 1
 
+    async def _note_a_first_look(
+        self, github_object_id: int, tracked: BoardRow, column: str
+    ) -> None:
+        """Write off the first look at a card, if its item still says what the look went by.
+
+        Issue #214. The look goes by the status in `tracked`, read when the pass began, and that
+        may belong to a move still being made: by the copy that led until a moment ago, or by
+        somebody running `/status`. A move writes the status first and takes it back if Discord
+        then fails, see `ItemWorkflow._give_the_status_back`. Writing the column down on the
+        strength of it would leave a move nobody made and nothing would try again.
+
+        So this waits for whoever holds the item and reads the row again. A status that has changed
+        since, or a column that move has recorded, is left for the next pass, which looks at the
+        card afresh. The row is locked from the read to the write, because a move records its column
+        after it has let go of the item.
+        """
+        try:
+            async with (
+                self._one_item.held(github_object_id),
+                self._sessionmaker() as session,
+                session.begin(),
+            ):
+                store = TrackedItemStore(session)
+                row = await store.get_by_id(tracked.tracked_item_id, lock=True)
+                if row is None or row.status is not tracked.status:
+                    return
+                if row.project_column is not None:
+                    return
+                await store.remember_column(tracked.tracked_item_id, column)
+        except ItemBusyError:
+            # Said by the lock itself. The card is still unseen, so the next pass comes back to it.
+            return
+
     async def _remember_column(self, tracked: BoardRow, column: str, readable: bool) -> bool:
         """Record where the card was, storing the empty string for a card with no column at all.
 
@@ -781,6 +829,10 @@ class ProjectPoller:
                 tracked.column,
             )
             return False
+        # Without asking whether this copy still leads. A move that went through is written down
+        # even where the lead went meanwhile, or a card seen for the first time would stay unseen
+        # and its next move would be taken for a first look. A column written late, over a newer
+        # one, costs little: it differs from the board, so the next pass makes the newer move again.
         async with self._sessionmaker() as session, session.begin():
             await TrackedItemStore(session).remember_column(tracked.tracked_item_id, column)
         return True
@@ -830,6 +882,7 @@ class ProjectPoller:
             if ghost is None or ghost.thread_id is None:
                 continue
 
+            await self._lead.must_hold()
             async with self._sessionmaker() as session, session.begin():
                 let_go = await ThreadPointerStore(session).forget_thread(
                     ghost.tracked_item_id, dead_thread_id=ghost.thread_id
@@ -977,6 +1030,7 @@ class ProjectPoller:
         if not pairs:
             return
 
+        await self._lead.must_hold()
         async with self._sessionmaker() as session, session.begin():
             await TrackedItemStore(session).remember_cards(pairs)
 
@@ -990,7 +1044,16 @@ class ProjectPoller:
         A failure is logged and waited out rather than ending the loop, for the reason the
         delivery worker does the same: a board that cannot be read this minute is usually
         readable the next, and a poller that dies takes the feature with it until a restart.
+
+        The lead is given back on the way out however this ends, so another copy takes over at its
+        next pass rather than when this process has finished closing.
         """
+        try:
+            await self._read_until_stopped()
+        finally:
+            await self._lead.give_back()
+
+    async def _read_until_stopped(self) -> None:
         while not self._stop.requested:
             wait = self._interval
             try:

@@ -44,6 +44,7 @@ from shannon.commands.track import ChoosesWhatAThreadIsTold
 from shannon.commands.unregister import UnregistersRepositories, VerifiesIdentity
 from shannon.commands.workflow import MovesItems, OffersColumns
 from shannon.container import BoardTransport, Container
+from shannon.db.poll_lead import PollLead
 from shannon.db.stores.muted_members import MutedMemberStore
 from shannon.db.stores.team_links import TeamLinkStore
 from shannon.db.stores.user_links import UserLinkStore
@@ -128,6 +129,7 @@ from shannon.services.installations import InstallationDirectory
 from shannon.services.label_definitions import DefinesLabels, LabelDefinitions
 from shannon.services.labels import ListsLabels
 from shannon.services.landed import KnowsWhatLanded, LandedBelow
+from shannon.services.leading import HoldsTheLead
 from shannon.services.linking import KnowsAccountKinds, TeamLinkingService, UserLinkingService
 from shannon.services.mentions import MentionPreferences
 from shannon.services.notes import ItemNoteMirror, MirrorsNotes
@@ -220,6 +222,7 @@ from tests.fakes.github import FakeGitHubClient, FakeGitHubTransport
 from tests.fakes.grants import FakeGrants
 from tests.fakes.handlers import RecordingHandler
 from tests.fakes.landed import FakeLanded
+from tests.fakes.lead import FakeLead
 from tests.fakes.liveness import FakeLiveness
 from tests.fakes.queues import InMemoryDeliveryQueue
 from tests.fakes.threads import FakeThreadGateway
@@ -320,6 +323,9 @@ IMPLEMENTATIONS: list[tuple[type[Any], type[Any]]] = [
     (RunsDeliveries, DeliveryWorker),
     # Missing until #272: the one role the lifespan declares that had no row.
     (PollsABoard, ProjectPoller),
+    # Issue #214. The database side is the lock itself, so both have to answer the poller alike.
+    (HoldsTheLead, PollLead),
+    (HoldsTheLead, FakeLead),
     # Issue #103. One object behind four protocols, which is the point of splitting them: the
     # gateway listener can capture a message and cannot start or stop logging, and the process
     # can fill the set and cannot do either.

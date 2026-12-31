@@ -9968,3 +9968,31 @@ feature end to end rather than assuming a predecessor the file never recorded.
   deploy are still worth one look in a real thread: the token tried here was the one GitHub gives a
   workflow, and not this App's.
 - **Tests.** The real bodies, cut down, with the tests' own repository and numbers put in.
+
+## Several copies agree on the one that reads the boards
+
+- **Two copies that both read boards could undo each other's card moves for good** (#214). Only a
+  setting prevented it, `SHANNON_POLL_BOARDS=false` on every copy but one, and nothing noticed when
+  somebody forgot it.
+- **Now the copies elect one, through a lock in PostgreSQL.** It reads the boards. The others stand
+  by, and one of them takes over at its next pass when the reader stops or dies. For a machine that
+  disappears, that takes about half a minute more.
+- **The lead is checked before each card is changed**, not only at the start of a pass. A copy that
+  loses it part way finishes the card in hand and starts no other.
+- **A move under way while the lead changes is not lost.** It does not write over a status set
+  meanwhile. One that Discord fails takes its status back, and is made again: a card seen for the
+  first time is now noted only after waiting for whoever is changing its item, and only if that
+  left the item as it was.
+- **The same goes for `/status` on one copy.** Where somebody's `/status` sets the item while the
+  poller is still writing a card move to GitHub, the move no longer writes over it.
+- **`SHANNON_POLL_BOARDS` now says that a copy may read boards.** Leave it on everywhere, or set it
+  to `false` on a copy that must never do it.
+- **Not covered.** This does not make it safe to run two whole copies: both would still connect to
+  Discord. That is #215.
+- **For whoever deploys it.** Nothing. There is no migration and no new setting. The copy that reads
+  boards keeps one more database connection open, and so does each copy that stands by. After the
+  start the log says `this copy reads the project boards now`. The lock needs a direct connection
+  to PostgreSQL, not a pooler in transaction mode.
+- **Tests.** Two copies started together; the reader stopped, killed, and cut off part way through
+  drafts, archived, deleted, converted and moved cards; a database that stops answering; and a move
+  undone while the lead changes.

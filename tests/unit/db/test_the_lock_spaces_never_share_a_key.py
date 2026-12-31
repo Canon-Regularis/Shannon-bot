@@ -41,6 +41,7 @@ def test_the_spaces_in_use_are_the_ones_the_locks_have_always_taken() -> None:
         "ONE_ACCOUNT_AT_A_TIME": 8_532,
         "ONE_BOARD_AT_A_TIME": 8_533,
         "ONE_STACK_AT_A_TIME": 8_534,
+        "ONE_BOARD_POLLER": 8_535,
     }
 
 

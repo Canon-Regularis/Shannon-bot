@@ -33,6 +33,7 @@ from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from shannon.config import Settings
+from shannon.db.poll_lead import GOODBYE_SECONDS
 from shannon.main import HTTP_GRACE_SECONDS
 from shannon.runtime import lifespan as lifespan_module
 from shannon.runtime.lifespan import CANCEL_GRACE_SECONDS, CLOSE_SECONDS, build_lifespan
@@ -137,8 +138,10 @@ def test_the_app_is_not_the_containers_first_process(compose: Path) -> None:
 
 def test_a_cancelled_loop_outlasts_the_claim_it_may_be_waiting_for() -> None:
     """A thread being opened gets `CLAIM_GRACE_SECONDS` to be attached to its item. Shutdown giving
-    up first would abandon it with the thread in the channel and nothing pointing at it."""
-    assert CANCEL_GRACE_SECONDS > CLAIM_GRACE_SECONDS
+    up first would abandon it with the thread in the channel and nothing pointing at it.
+
+    The poller then gives back its lead over the boards, which is a goodbye on top (#214)."""
+    assert CANCEL_GRACE_SECONDS > CLAIM_GRACE_SECONDS + GOODBYE_SECONDS
 
 
 Ready = Callable[[], Awaitable[None]]

@@ -12,6 +12,8 @@ Why the spaces in use cannot collide:
 - The two-integer form, `pg_advisory_xact_lock(first, second)`, leads with one of the constants
   below. Postgres records the two forms apart (`objsubid` 1 and 2 in `pg_locks`), so no guild id
   can ever equal a two-integer key, whatever its value.
+- `pg_try_advisory_lock(first, second)` is held by a session and not by a transaction, and shares
+  its keys with the two-integer form. So it leads with a constant of its own like any other.
 - Two-integer spaces stay apart from each other because each has its own first key, and
   `test_the_lock_spaces_never_share_a_key` holds them distinct.
 
@@ -25,7 +27,7 @@ import math
 from typing import Final
 
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 # One writer at a time per tracked item, around a whole sync (`services.sync.one_at_a_time`).
 ONE_ITEM_AT_A_TIME: Final = 8_531
@@ -39,6 +41,9 @@ ONE_BOARD_AT_A_TIME: Final = 8_533
 # One reconcile at a time per merge stack, and one at a time per repository for the chains made by
 # hand (`services.sync.stacks`, through `hold_stack`). Issue #289.
 ONE_STACK_AT_A_TIME: Final = 8_534
+
+# One copy of the process reading the project boards (`db.poll_lead`). Issue #214.
+ONE_BOARD_POLLER: Final = 8_535
 
 
 async def hold_guild(session: AsyncSession, guild_id: int) -> None:
@@ -95,3 +100,14 @@ async def hold_stack(
             func.pg_advisory_xact_lock(ONE_STACK_AT_A_TIME, func.hashtext(f"{repository_id}#{key}"))
         )
     )
+
+
+async def try_to_lead_the_poll(connection: AsyncConnection) -> bool:
+    """Take the lead over the project boards for this session, or answer False at once. Issue #214.
+
+    The one lock here that outlives its transaction, so it goes only with the session: the caller
+    owns the connection and closes it to let go. `PollLead` is that caller, and the only one. There
+    is one poller per database, so the second key says nothing and is always 0.
+    """
+    held = await connection.scalar(select(func.pg_try_advisory_lock(ONE_BOARD_POLLER, 0)))
+    return bool(held)

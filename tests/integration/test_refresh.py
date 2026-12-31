@@ -58,6 +58,7 @@ from shannon.services.workflow import build_item_workflow
 from tests.fakes.board_credentials import FakeBoardCredentials
 from tests.fakes.boards import PROJECT, FakeBoard, card, wraps
 from tests.fakes.github import FakeGitHubClient
+from tests.fakes.lead import FakeLead
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
 from tests.support.db import link_board, map_channel
@@ -858,6 +859,7 @@ class TestACardWhoseMirrorFailed:
                 authorisations=FakeBoardCredentials(),
             ),
             threads,
+            FakeLead(),
             polling=True,
         )
         mirrored = await poller.run_once()

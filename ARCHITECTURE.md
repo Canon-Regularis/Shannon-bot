@@ -384,7 +384,7 @@ is no gateway and no reminder sender, and with `SHANNON_POLL_BOARDS` off there i
 | --- | --- | --- | --- |
 | Discord gateway | The bot's connection to Discord. discord.py reconnects a dropped one by itself | Always | The process stops itself, and Docker restarts it |
 | Delivery worker | Works the webhook queue. Once an hour it also prunes (deletes) old deliveries and spent sign-in links | Every 2 s when idle | The process stops itself, and Docker restarts it |
-| Board poller ([services/projects.py](shannon/services/projects.py), [services/card_fates.py](shannon/services/card_fates.py)) | Reads every linked project board and syncs card moves. Follows a mirrored draft card that is archived, restored or deleted. A board whose GitHub or Discord call fails is logged, and the boards after it are still read | Every 2 s. A board too big for one page is read every 60 s. A board whose own read hits GitHub's rate limit is held until the limit is over. The others keep 2 s. A rate limit on moving a card is the App's, so it holds every board | Logged, shown in `/health`, not restarted |
+| Board poller ([services/projects.py](shannon/services/projects.py), [services/card_fates.py](shannon/services/card_fates.py)) | Reads every linked project board and syncs card moves, on the one copy that holds the lead (#214). Follows a mirrored draft card that is archived, restored or deleted. A board whose GitHub or Discord call fails is logged, and the boards after it are still read | Every 2 s. A board too big for one page is read every 60 s. A board whose own read hits GitHub's rate limit is held until the limit is over. The others keep 2 s. A rate limit on moving a card is the App's, so it holds every board | Logged, shown in `/health`, not restarted |
 | Transcript flusher ([services/transcripts/flush.py](shannon/services/transcripts/flush.py)) | Publishes logged Discord conversations to GitHub as one comment per batch | Checks every 5 s | Logged, shown in `/health`, not restarted |
 | Reminder sender ([services/reminders/send.py](shannon/services/reminders/send.py)) | Sends `/remind` reminders when they fall due | Checks every 5 s | Logged, shown in `/health`, not restarted |
 
@@ -557,7 +557,9 @@ GitHub shows the right person, and one leaked token does not expose every board.
 from a separate OAuth App, because GitHub has no App permission for a personal board
 ([requirements.md](requirements.md#what-polling-costs-and-why-it-costs-that),
 [who a board is read as](requirements.md#who-a-board-is-read-as)). The cost: requests every
-2 seconds, and only one poller may run, because two pollers can undo each other's moves.
+2 seconds, and only one poller may run, because two pollers can undo each other's moves. Several
+copies elect one through a lock in PostgreSQL
+([db/poll_lead.py](shannon/db/poll_lead.py), #214).
 
 **Sign-in goes through Discord before GitHub.** A link that went straight to GitHub was finished by
 whoever clicked it. Every one-time link now asks Discord who holds the browser first, and a cookie
@@ -660,8 +662,7 @@ Issues #211 to #226 carry the `awaiting re-write` label. The label means: ignore
 were written with an LLM and nobody has agreed them yet. They are listed so you know what may come
 later. Do not start one until it has been rewritten and agreed.
 
-- **Running it:** off-site backups (#211) and restore checks (#212); a leader for board polling
-  (#214); more than one worker (#215).
+- **Running it:** off-site backups (#211) and restore checks (#212); more than one worker (#215).
 - **Seeing what it does:** structured logs with a correlation id (#216); metrics (#217, #218);
   service levels and alerts (#219). Today logging is plain `logging`, set up in
   [main.py](shannon/main.py).

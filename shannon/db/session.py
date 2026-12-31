@@ -67,6 +67,35 @@ def build_probe_engine(engine: AsyncEngine) -> AsyncEngine:
     return create_async_engine(engine.url, poolclass=NullPool, pool_pre_ping=False)
 
 
+# When Postgres decides that a holder of the lead which has gone quiet is gone: ten seconds, then
+# three probes five seconds apart. Only for a machine or a network that vanished, because a process
+# that dies closes its socket. The server's own default is two hours, with no board read meanwhile.
+# The last one, in milliseconds, is the same limit for an answer the holder never acknowledged:
+# Linux sends no probes while one is outstanding, and would go on resending it for a quarter hour.
+LEAD_KEEPALIVE = {
+    "tcp_keepalives_idle": "10",
+    "tcp_keepalives_interval": "5",
+    "tcp_keepalives_count": "3",
+    "tcp_user_timeout": "25000",
+}
+
+
+def build_lead_engine(engine: AsyncEngine) -> AsyncEngine:
+    """An engine for the one connection that holds the lead over the project boards. Issue #214.
+
+    Outside the pool, so the pool stays the size it is and no other caller can be handed the
+    connection with the lock on it. Autocommit, because the lead is kept for as long as the process
+    runs, and a transaction left open for that long would hold back vacuum.
+    """
+    return create_async_engine(
+        engine.url,
+        poolclass=NullPool,
+        pool_pre_ping=False,
+        isolation_level="AUTOCOMMIT",
+        connect_args={"server_settings": LEAD_KEEPALIVE},
+    )
+
+
 def build_sessionmaker(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
     """Build the sessions every service and every integration test runs on (#268).
 

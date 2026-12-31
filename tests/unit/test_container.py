@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from shannon.config import Settings
 from shannon.container import Container, build_container
+from shannon.db.poll_lead import PollLead
 from shannon.discord_bot.permissions import MemberTiers
 from shannon.github.transport import GitHubTransport
 from shannon.services.delivery.worker import WorkerSettings
@@ -104,15 +105,17 @@ class TestClosingTheContainer:
 
     async def test_both_clients_it_owns_are_held_so_they_can_be(self) -> None:
         """Two, in every deployment. The App's own JWT client, and the transport the API client and
-        the board reader share.
+        the board reader share. The lead over the boards is the third thing held to be closed, and
+        opens nothing until a poller asks for it (#214).
 
         The board's writer is that transport's token-less view (#271), over the same connection, so
         it opens nothing of its own and there is nothing more here to close.
         """
         container = container_with(DisposableEngine(), FakeGitHubClient())
-        app_http, transport = container.also_opened
+        app_http, transport, poll_lead = container.also_opened
         assert isinstance(app_http, httpx.AsyncClient)
         assert isinstance(transport, GitHubTransport)
+        assert isinstance(poll_lead, PollLead)
 
         await container.aclose()
 

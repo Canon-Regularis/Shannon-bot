@@ -53,6 +53,7 @@ from shannon.services.workflow import (
 from tests.fakes.board_credentials import FakeBoardCredentials
 from tests.fakes.boards import PROJECT, FakeBoard, card, filled, wraps
 from tests.fakes.github import FakeGitHubClient
+from tests.fakes.lead import FakeLead
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
 from tests.support.db import link_board, map_channel, register_repository, track
@@ -137,6 +138,7 @@ def poller_for(
             build_item_sync(db_sessionmaker, threads, TicketPolicy()),
             workflow,
             threads,
+            FakeLead(),
             polling=polling,
             interval=0.01,
             may_set_status=may_set_status,
@@ -492,11 +494,8 @@ class TestWhenThereIsNothingToDo:
     async def test_a_replica_told_not_to_poll_reads_nothing(
         self, board_channel: None, poller_for, db_session: AsyncSession, registered: Repository
     ) -> None:
-        """The multi-replica off switch, which used to be the project number set to zero
-        everywhere but one process. That stopped being enough once a board could be linked by a
-        command: a second replica would start polling the moment somebody ran it, with no
-        environment change anywhere to notice. Two pollers racing on one card can each put its
-        row back and undo the other's finished move, permanently.
+        """Still a way to keep one copy out of it, though no longer what keeps two apart: since
+        issue #214 the copies elect one poller, and `test_one_copy_reads_the_boards` has that.
         """
         registered.project_number = PROJECT
         await db_session.commit()
@@ -1931,7 +1930,9 @@ class TestOneCardTakingTheWholeBoardWithIt:
         """
         sync = ExplodingSync()
         board = FakeBoard(card(item_id=901), card(item_id=902))
-        poller = ProjectPoller(db_sessionmaker, board, sync, workflow, threads, interval=0.01)
+        poller = ProjectPoller(
+            db_sessionmaker, board, sync, workflow, threads, FakeLead(), interval=0.01
+        )
 
         with caplog.at_level("ERROR", logger="shannon.services.projects"):
             assert await poller.run_once() == 0
@@ -1958,6 +1959,7 @@ class TestOneCardTakingTheWholeBoardWithIt:
             build_item_sync(db_sessionmaker, threads, TicketPolicy()),
             moves,
             threads,
+            FakeLead(),
             interval=0.01,
             may_set_status=True,
         )
@@ -1989,6 +1991,7 @@ class TestOneCardTakingTheWholeBoardWithIt:
             build_item_sync(db_sessionmaker, threads, TicketPolicy()),
             moves,
             threads,
+            FakeLead(),
             interval=0.01,
             may_set_status=True,
         )
