@@ -260,7 +260,10 @@ class FindsThreads(Protocol):
 
 
 class KnowsItsServers(Protocol):
-    def is_in(self, guild_id: int) -> bool: ...
+    """Whether the bot is in a server now. Async because a process with no gateway connection has no
+    list of its servers and has to ask Discord."""
+
+    async def is_in(self, guild_id: int) -> bool: ...
 
 
 class FindsMembers(Protocol):
@@ -526,7 +529,7 @@ class DiscordThreadGateway:
             )
             await thread.edit(archived=True)
 
-    def is_in(self, guild_id: int) -> bool:
+    async def is_in(self, guild_id: int) -> bool:
         """Asked when Discord has refused something as though a permission were missing.
 
         discord.py empties the guild from its cache the moment the bot is removed, and a channel it

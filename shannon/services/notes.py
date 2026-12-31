@@ -257,7 +257,7 @@ class ItemNoteMirror:
             # A permanent failure is dropped on its first attempt and comments are never re-read,
             # so telling the two apart keeps an absence its sixteen attempts over two hours.
             await self._hand_back(target.tracked_item_id, snapshot.note_key)
-            if self._threads.is_in(target.guild_id):
+            if await self._threads.is_in(target.guild_id):
                 raise
             raise DiscordGatewayError(
                 f"this bot is not in server {target.guild_id} at the moment, so the note on "

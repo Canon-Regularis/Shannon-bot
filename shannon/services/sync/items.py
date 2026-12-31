@@ -353,7 +353,7 @@ class ItemSyncService:
             # two hours exist for exactly that. Dropped as permanent, every delivery in the
             # window was lost, and the row had already been committed, so the item was left
             # saying one thing while its thread said another with nothing coming to correct it.
-            if self._threads.is_in(state.guild_id):
+            if await self._threads.is_in(state.guild_id):
                 raise
             raise DiscordGatewayError(
                 f"this bot is not in server {state.guild_id} at the moment, so nothing about "
@@ -644,7 +644,7 @@ class ItemSyncService:
             # thread stays open above a block reading DONE and nothing is ever coming back for
             # it. The refusal that is really an absence fails the delivery instead, which is
             # what gets it another go once the bot is back.
-            if not self._threads.is_in(guild_id):
+            if not await self._threads.is_in(guild_id):
                 raise DiscordGatewayError(
                     f"this bot is not in server {guild_id} at the moment, so the thread for "
                     f"tracked item {tracked_item_id} could not be shut"

@@ -205,7 +205,7 @@ class CardFates:
         reopen would never be tried again over a card that is plainly back.
         """
         rows = await self._ticket_threads(board.repository_id)
-        if not self._still_in(board.guild_id):
+        if not await self._still_in(board.guild_id):
             # Out of the server, or not connected to it yet. Discord refuses the bot then exactly
             # as it refuses a missing permission, and that refusal would be written off for good
             # - so nothing is tried until it is back, and a card coming back is held out of its
@@ -254,10 +254,10 @@ class CardFates:
             return await self._archive(row)
         return await self._restore(row)
 
-    def _still_in(self, guild_id: int) -> bool:
+    async def _still_in(self, guild_id: int) -> bool:
         """Whether the bot is in a server now. Not connected counts as no: waiting suits both."""
         try:
-            return self._threads.is_in(guild_id)
+            return await self._threads.is_in(guild_id)
         except DiscordGatewayError:
             return False
 

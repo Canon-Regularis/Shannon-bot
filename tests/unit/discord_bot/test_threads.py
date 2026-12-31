@@ -985,26 +985,26 @@ class TestWhetherThisBotIsStillInTheServer:
     separates the two cases is whether the guild is there to be asked about.
     """
 
-    def test_a_server_it_is_in_is_answered_yes(self) -> None:
+    async def test_a_server_it_is_in_is_answered_yes(self) -> None:
         client = client_with(None)
         client.get_guild.return_value = stub_for(discord.Guild)
 
-        assert DiscordThreadGateway(client).is_in(guild_id=1) is True
+        assert await DiscordThreadGateway(client).is_in(guild_id=1) is True
 
-    def test_a_server_it_has_been_removed_from_is_answered_no(self) -> None:
+    async def test_a_server_it_has_been_removed_from_is_answered_no(self) -> None:
         client = client_with(None)
         client.get_guild.return_value = None
 
-        assert DiscordThreadGateway(client).is_in(guild_id=1) is False
+        assert await DiscordThreadGateway(client).is_in(guild_id=1) is False
 
-    def test_a_client_that_has_never_connected_is_not_asked(self) -> None:
+    async def test_a_client_that_has_never_connected_is_not_asked(self) -> None:
         """The same refusal every other call here makes. A client with nothing behind it answers
         the cache lookup with an attribute error several frames down, and a guild that cannot be
         looked up must not read as a guild the bot has been removed from."""
         client = client_with(None, ready=False)
 
         with pytest.raises(DiscordGatewayError):
-            DiscordThreadGateway(client).is_in(guild_id=1)
+            await DiscordThreadGateway(client).is_in(guild_id=1)
 
 
 class TestDeletingAThread:
