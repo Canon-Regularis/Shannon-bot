@@ -53,7 +53,8 @@ class WorkerSettings:
     """
 
     poll_interval: timedelta = timedelta(seconds=2)
-    batch_size: int = 10
+    # One, so that several workers share a burst instead of the first one taking it whole.
+    batch_size: int = 1
     # Sixteen attempts is what those two hours cost; growth stops at the cap after the ninth.
     max_attempts: int = 16
     first_backoff: timedelta = timedelta(seconds=5)

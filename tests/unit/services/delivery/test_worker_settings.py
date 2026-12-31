@@ -37,3 +37,8 @@ class TestTheRetryBudgetThatShips:
 
     def test_the_dataclass_default_agrees_with_it(self) -> None:
         assert WorkerSettings().max_attempts == Settings().worker_max_attempts
+        assert WorkerSettings().batch_size == Settings().worker_batch_size
+
+    def test_a_worker_takes_one_delivery_at_a_time(self) -> None:
+        """With more, one worker takes a whole burst and the others find an empty queue (#215)."""
+        assert Settings().worker_batch_size == 1

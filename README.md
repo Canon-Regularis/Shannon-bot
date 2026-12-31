@@ -469,9 +469,10 @@ A delivery is one webhook request from GitHub. Each delivery goes through these 
      with its attempts reset and answers `accepted`. GitHub's Redeliver button reuses the delivery
      id, so this is how a redelivery takes effect. A repeat of a delivery still waiting for a retry
      answers `duplicate`.
-4. The worker leases a batch. A lease holds the rows for a set time, so no other worker takes
-   them. A delivery about an item that another worker holds a delivery about is left for later. The
-   worker handles the batch oldest first, one delivery at a time.
+4. The worker leases the oldest delivery, or a batch of them if `SHANNON_WORKER_BATCH_SIZE` is
+   above 1. A lease holds the rows for a set time, so no other worker takes them. A delivery about
+   an item that another worker holds a delivery about is left for later. The worker handles a batch
+   oldest first, one delivery at a time.
 5. One transaction finds the repository and channel, upserts the item, records who is on it and
    renders the metadata. The bot calls Discord only after the transaction commits, never inside it.
 
@@ -1121,7 +1122,7 @@ for a fixed time, so no other worker takes them.
 | Setting | Default | Controls |
 | --- | --- | --- |
 | `SHANNON_WORKER_POLL_SECONDS` | `2.0` | How often an empty queue is checked |
-| `SHANNON_WORKER_BATCH_SIZE` | `10` | How many deliveries one lease claims |
+| `SHANNON_WORKER_BATCH_SIZE` | `1` | How many deliveries one lease claims. A worker works through them one at a time and no other worker can start on them, so with more than one worker leave it at 1 |
 | `SHANNON_WORKER_MAX_ATTEMPTS` | `16` | Roughly two hours of backoff before a delivery is dropped, longer where GitHub's rate limit asks for longer waits. A transcript GitHub cannot take while it is down is held for the same window, and at least 30 minutes |
 | `SHANNON_WORKER_MAX_BACKOFF_SECONDS` | `900.0` | Cap on the doubling delay between attempts. A GitHub rate limit can ask for longer, up to an hour |
 | `SHANNON_WORKER_LEASE_SECONDS` | `900.0` | How long a leased delivery is held. When a worker is killed outright, later deliveries about the same item wait this long too |

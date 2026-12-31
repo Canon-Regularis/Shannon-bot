@@ -76,8 +76,8 @@ services:
     # its state "running". The development file has the whole of it (#272).
     init: true
     # Above the sum of everything shutdown waits for, which the development file adds up: 57
-    # seconds at worst. A worker killed before it finishes leaves up to nine leased deliveries
-    # stuck until their fifteen minute lease lapses, and later ones about the same items with them.
+    # seconds at worst. A worker killed before it finishes leaves the delivery it holds stuck until
+    # its fifteen minute lease lapses, and later ones about the same item with it.
     stop_grace_period: 70s
 
   caddy:

@@ -190,8 +190,8 @@ where each step lives in the code.
    answers `duplicate`. The exception is a delivery that had failed: the queue takes it again, so
    GitHub's Redeliver button works. A full connection pool answers 503, not 500.
 4. **Lease it.** To lease a delivery is to claim it for a while, so no other worker takes it. The
-   worker ([services/delivery/worker.py](shannon/services/delivery/worker.py)) leases up to 10
-   deliveries. It handles them one at a time, oldest first, 60 seconds each at most. It leaves
+   worker ([services/delivery/worker.py](shannon/services/delivery/worker.py)) leases one
+   delivery at a time by default, oldest first, and gives each 60 seconds at most. It leaves
    alone a delivery about an item that another worker holds a delivery about, so one item's
    deliveries keep their order however many workers there are. What a delivery is about is its
    `subject`, stored with it ([subjects.py](shannon/github/webhooks/subjects.py)). One worker

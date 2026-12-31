@@ -238,7 +238,7 @@ async def test_one_bad_delivery_does_not_hold_up_the_rest(
     queue: WebhookDeliveryQueue, db_session: AsyncSession
 ) -> None:
     handler = Exploding(failures=1)
-    worker = build_worker(queue, handler)
+    worker = build_worker(queue, handler, batch_size=2)
     await enqueue(queue, "bad")
     await enqueue(queue, "good")
 
@@ -287,6 +287,30 @@ async def test_deliveries_for_one_item_are_handled_in_order(
     assert [locked for _, locked in threads.shuts] == [True, False]
 
 
+async def test_two_workers_share_a_burst(
+    queue: WebhookDeliveryQueue, db_session: AsyncSession
+) -> None:
+    """Why the default is one at a time: a worker that takes the whole burst leaves the one beside
+    it nothing to do. Issue #215."""
+    both_busy = asyncio.Barrier(2)
+
+    async def once_the_other_is_busy(
+        action: str, payload: Mapping[str, Any], arrived: int | None = None
+    ) -> WebhookOutcome:
+        await asyncio.wait_for(both_busy.wait(), timeout=10)
+        return WebhookOutcome.PROCESSED
+
+    for number in (1, 2):
+        event = payloads.issue_event("opened", id=number, number=number)
+        await queue.enqueue(f"delivery-{number}", "issues", event)
+
+    workers = [build_worker(queue, once_the_other_is_busy) for _ in range(2)]
+
+    assert await asyncio.gather(*(worker.run_once() for worker in workers)) == [1, 1]
+    for number in (1, 2):
+        assert (await stored(db_session, f"delivery-{number}")).attempts == 0
+
+
 async def test_the_worker_takes_a_whole_batch_at_once(queue: WebhookDeliveryQueue) -> None:
     worker = build_worker(queue, Exploding(failures=0), batch_size=3)
     for index in range(5):
@@ -331,7 +355,7 @@ class TestErrorsRetryingCannotFix:
 
 
 class TestANoteThatArrivesTooEarly:
-    """A comment can be leased in the same batch as the event that opens the item's thread."""
+    """A comment can be handled right behind an event that failed to open the item's thread."""
 
     async def test_the_comment_is_retried_rather_than_dropped(
         self, client: DeliveryClient, threads: FakeThreadGateway, db_session: AsyncSession
@@ -341,10 +365,14 @@ class TestANoteThatArrivesTooEarly:
         await post(client, "issue_comment", payloads.issue_comment_event(), delivery="note")
 
         await client.worker.run_once()
+        await client.worker.run_once()
 
-        # The item's own sync failed, so the comment had nowhere to go yet. Both wait.
-        assert (await stored(db_session, "item")).status == DeliveryStatus.PENDING
-        assert (await stored(db_session, "note")).status == DeliveryStatus.PENDING
+        # The item's own sync failed, so the comment had nowhere to go yet. Both were tried, and
+        # both wait.
+        for delivery in ("item", "note"):
+            event = await stored(db_session, delivery)
+            assert event.status == DeliveryStatus.PENDING
+            assert event.attempts == 1
 
     async def test_the_comment_lands_once_the_thread_exists(
         self, client: DeliveryClient, threads: FakeThreadGateway, db_session: AsyncSession
@@ -393,7 +421,9 @@ class TestWhenTheQueueItselfFails:
             async def finish(self, delivery, status) -> None:
                 raise RuntimeError("the database went away")
 
-        worker = build_worker(RefusesToRecord(queue._sessionmaker), Exploding(failures=0))
+        worker = build_worker(
+            RefusesToRecord(queue._sessionmaker), Exploding(failures=0), batch_size=3
+        )
 
         # Still raised. Deciding whether to carry on belongs to `run_forever`, and a caller
         # running one batch at a time has to be able to see that the write did not land.
@@ -424,7 +454,7 @@ class TestStoppingCleanly:
             worker.stop()
             return WebhookOutcome.PROCESSED
 
-        worker = build_worker(queue, stop_after_one)
+        worker = build_worker(queue, stop_after_one, batch_size=4)
         for index in range(4):
             await enqueue(queue, f"delivery-{index}")
 
@@ -448,7 +478,7 @@ class TestStoppingCleanly:
             worker.stop()
             return WebhookOutcome.PROCESSED
 
-        worker = build_worker(queue, stop_at_once)
+        worker = build_worker(queue, stop_at_once, batch_size=2)
         await enqueue(queue, "first")
         await enqueue(queue, "second")
 
@@ -465,7 +495,7 @@ class TestStoppingCleanly:
             stopping.stop()
             return WebhookOutcome.PROCESSED
 
-        stopping = build_worker(queue, stop_at_once)
+        stopping = build_worker(queue, stop_at_once, batch_size=2)
         await enqueue(queue, "first")
         await enqueue(queue, "second")
         await stopping.run_once()
@@ -895,7 +925,7 @@ class TestBeingCancelledOutright:
             await asyncio.sleep(60)
             return WebhookOutcome.PROCESSED
 
-        worker = build_worker(queue, hang)
+        worker = build_worker(queue, hang, batch_size=4)
         for index in range(4):
             await enqueue(queue, f"delivery-{index}")
 
