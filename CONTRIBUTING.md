@@ -227,7 +227,8 @@ they do. The rest follow the convention the code already uses.
 - **A loop that runs beside the API.** Add its task to `ProcessTasks` in
   `shannon/runtime/supervision.py`, under a name that ends in `_task`, and to `loops()` there.
   `tests/unit/test_the_shutdown_budget_fits_the_container.py` counts it, and fails when
-  `stop_grace_period` in the compose files no longer covers the shutdown.
+  `stop_grace_period` in the compose files no longer covers the shutdown. A loop belongs to the main
+  process only, unless you add it to `shannon/runtime/worker_lifespan.py` too.
 - **A webhook event.**
   - Add it to `SUPPORTED_EVENTS` in `shannon/github/webhooks/events.py`.
   - Add its name to `WEBHOOK_NAMES` in `tests/unit/test_the_readme_describes_this_repository.py`.

@@ -107,6 +107,9 @@ the two states that stay red.
 
 ## Deploying
 
+If you started a [worker process](../README.md#worker-processes) by hand, stop and remove it first,
+and start it again after. The script does not know about it.
+
 Run it from your laptop. It is one command, and ssh asks for one password:
 
 ```bash
