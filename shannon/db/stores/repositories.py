@@ -207,8 +207,9 @@ class RepositoryStore:
         `arrived` is the queue's number for the delivery that says so. Each payload carries what was
         true when GitHub sent it, and two items' deliveries are handled in any order, so one that
         reached this bot before another already applied to any item here changes nothing: it would
-        put back the name from before a rename. Issue #215. A command's snapshot has no number and
-        is taken, as it always was.
+        put back the name from before a rename. Issue #215. A redraw gives the newest one applied
+        when it began to read, so it is turned away by one that landed since. Any other command's
+        snapshot has no number and is taken, as it always was.
         """
         if (
             repository.repo_name != repo_name
@@ -232,7 +233,9 @@ class RepositoryStore:
             # deadlock. This still waits out a /board link, whose UPDATE takes the same lock.
             await self._session.refresh(repository, with_for_update={"key_share": True})
 
-            if arrived is not None and arrived < await self._last_heard_of(repository.id):
+            if arrived is not None and arrived < await self.newest_delivery(
+                repository.github_repo_id
+            ):
                 logger.info(
                     "a delivery about %s, under the name %s, is older than one already applied, "
                     "so the repository is left as it is",
@@ -279,15 +282,15 @@ class RepositoryStore:
         await self._session.flush()
         return True
 
-    async def _last_heard_of(self, repository_id: int) -> int:
-        """The newest delivery applied to any item here, or 0 where none has been.
+    async def newest_delivery(self, github_repo_id: int) -> int:
+        """The newest delivery applied to any item of a repository, or 0 where none has been.
 
         Every one of them said what the repository is called, and each item keeps its number.
         """
         newest = await self._session.scalar(
-            select(func.max(TrackedItem.last_delivery_id)).where(
-                TrackedItem.repository_id == repository_id
-            )
+            select(func.max(TrackedItem.last_delivery_id))
+            .join(Repository, Repository.id == TrackedItem.repository_id)
+            .where(Repository.github_repo_id == github_repo_id)
         )
         return newest or 0
 

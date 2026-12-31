@@ -230,10 +230,13 @@ class ThreadRelocation:
             await self._release_for_the_poller(candidate, channel_id)
             return
 
+        # Before the read, so that a delivery that lands during it is not written over (#215).
+        async with self._sessionmaker() as session:
+            newest = await RepositoryStore(session).newest_delivery(registered.github_repo_id)
         snapshot = await kind.fetch(registered.owner, registered.name, candidate.number)
         registered.refuse_a_different_repository(snapshot.repository.github_repo_id)
 
-        result = await kind.sync.sync(snapshot)
+        result = await kind.sync.sync(snapshot, read_after=newest)
         if not result.synced:
             # A stale or untracked answer wrote nothing, so the thread is where it was. As a
             # failure the item stays in `left`, and the next run tries it again.

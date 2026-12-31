@@ -2382,6 +2382,7 @@ class ExplodingSync:
         *,
         settles_the_lock: bool = True,
         arrived: int | None = None,
+        read_after: int | None = None,
     ) -> SyncResult:
         self.calls += 1
         raise RuntimeError("something nobody wrote a branch for")

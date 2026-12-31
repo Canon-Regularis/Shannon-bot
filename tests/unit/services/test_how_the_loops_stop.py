@@ -206,6 +206,7 @@ class Unsynced:
         *,
         settles_the_lock: bool = True,
         arrived: int | None = None,
+        read_after: int | None = None,
     ) -> SyncResult:
         raise AssertionError("every pass is stood in for, so nothing is synced")
 
