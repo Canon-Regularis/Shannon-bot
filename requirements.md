@@ -669,8 +669,8 @@ processed_at
 status
 ```
 
-The queue also needs the payload, an attempt count, a backoff, a lease and the last error, so the
-table carries those columns as well.
+The queue also needs the payload, what the delivery is about, an attempt count, a backoff, a lease
+and the last error, so the table carries those columns as well.
 
 ---
 

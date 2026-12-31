@@ -427,6 +427,10 @@ class WebhookEvent(Base):
     github_delivery_id: Mapped[str] = mapped_column(String(128), nullable=False)
     event_type: Mapped[str] = mapped_column(String(64), nullable=False)
     payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    # What the delivery is about, from `github.webhooks.subjects`: while one worker holds a
+    # delivery, no other takes one with the same subject. Null is leased in any order: a row from
+    # before the column, or a body that names nothing. Issue #215.
+    subject: Mapped[str | None] = mapped_column(Text, nullable=True)
     processed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

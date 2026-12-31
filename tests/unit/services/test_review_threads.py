@@ -30,6 +30,7 @@ from shannon.services import review_threads
 from shannon.services.review_threads import (
     ReviewThreads,
     everyone_it_answers,
+    held_back_for,
     still_worth_waiting_for,
 )
 from tests.fakes.github import FakeGitHubClient
@@ -245,6 +246,54 @@ class TestReadingTheThread:
         assert answered is DONE
 
 
+class TestHoldingANoteBack:
+    """A note waits no longer than its half hour, whatever a rate limit asks for. The worker waits
+    for as long as the error says, so the error is what has to be cut."""
+
+    WRITTEN = NOW - timedelta(minutes=20)
+
+    @pytest.mark.parametrize(
+        ("asked", "waits"),
+        [
+            pytest.param(3000, 600, id="longer than what is left"),
+            pytest.param(60, 60, id="shorter than what is left"),
+            pytest.param(None, 0, id="GitHub did not say"),
+        ],
+    )
+    def test_a_rate_limit_is_cut_to_what_is_left_of_the_half_hour(
+        self, asked: int | None, waits: int
+    ) -> None:
+        error = GitHubRateLimitError("slow down", retry_after=asked)
+
+        assert held_back_for(error, self.WRITTEN, NOW)
+
+        assert error.wait == waits
+
+    def test_the_wait_ends_when_the_note_is_too_old_and_not_just_before(self) -> None:
+        """Rounded down, it would come back with a moment left, be held again and wait again."""
+        error = GitHubRateLimitError("slow down", retry_after=3000)
+        now = NOW + timedelta(milliseconds=300)
+
+        assert held_back_for(error, self.WRITTEN, now)
+
+        assert not still_worth_waiting_for(self.WRITTEN, now + timedelta(seconds=error.wait))
+
+    @pytest.mark.parametrize(
+        "written", [None, NOW - review_threads.REPLY_WAITS_FOR_GITHUB], ids=["no time", "too old"]
+    )
+    def test_one_that_is_not_held_back_leaves_the_error_as_it_was(
+        self, written: datetime | None
+    ) -> None:
+        error = GitHubRateLimitError("slow down", retry_after=3000)
+
+        assert not held_back_for(error, written, NOW)
+
+        assert error.retry_after == 3000
+
+    def test_an_outage_has_no_wait_to_cut(self) -> None:
+        assert held_back_for(GitHubUnavailableError("GitHub is down"), self.WRITTEN, NOW)
+
+
 class TestWhenGitHubWillNotSay:
     """An outage is waited out while the reply is young; a refusal never is."""
 
@@ -286,6 +335,15 @@ class TestWhenGitHubWillNotSay:
 
         assert answered is DONE
         assert "too old to wait" in caplog.text
+
+    async def test_a_rate_limit_holds_a_reply_for_its_own_half_hour_at_most(self) -> None:
+        github = threads_reading([OPENED, DONE])
+        github.review_comment_error = GitHubRateLimitError("slow down", retry_after=3000)
+
+        with pytest.raises(GitHubRateLimitError) as raised:
+            await ReviewThreads(github, read_within=READ_WITHIN, now=lambda: NOW).answering(DONE)
+
+        assert raised.value.wait == review_threads.REPLY_WAITS_FOR_GITHUB.total_seconds()
 
     async def test_a_reply_just_inside_the_wait_still_waits(self) -> None:
         github = threads_reading([OPENED, DONE])

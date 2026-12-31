@@ -25,6 +25,7 @@ import contextlib
 import dataclasses
 import re
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 
 import pytest
@@ -36,8 +37,10 @@ from shannon.config import Settings
 from shannon.db.poll_lead import GOODBYE_SECONDS
 from shannon.main import HTTP_GRACE_SECONDS
 from shannon.runtime import lifespan as lifespan_module
+from shannon.runtime import worker_lifespan as worker_lifespan_module
 from shannon.runtime.lifespan import CANCEL_GRACE_SECONDS, CLOSE_SECONDS, build_lifespan
 from shannon.runtime.supervision import ProcessTasks
+from shannon.runtime.worker_lifespan import build_worker_lifespan
 from shannon.services.sync.threads import CLAIM_GRACE_SECONDS
 from shannon.services.verification import GitHubIdentityVerification
 from tests.support.loops import SkippingLoop
@@ -158,10 +161,10 @@ class Stuck:
         self.engine = create_async_engine(NOWHERE)
 
     @property
-    def worker(self) -> Stuck:
+    def workers(self) -> Stuck:
         return self
 
-    poller = flusher = reminders = conversations = worker
+    poller = flusher = reminders = conversations = workers
 
     async def _never(self) -> None:
         while not self.let_go.is_set():
@@ -193,11 +196,17 @@ class Stuck:
         return None
 
 
-async def shut_down_with_everything_stuck() -> float:
+Builds = Callable[
+    [Stuck, Stuck, Settings, Callable[[], None]],
+    Callable[[FastAPI], AbstractAsyncContextManager[None]],
+]
+
+
+async def shut_down_with_everything_stuck(build: Builds = build_lifespan) -> float:
     """How long the lifespan's own shutdown takes, on the loop's clock."""
     clock = asyncio.get_running_loop().time
     process = Stuck()
-    lifespan = build_lifespan(process, process, the_settings(), lambda: None)(FastAPI())
+    lifespan = build(process, process, the_settings(), lambda: None)(FastAPI())
 
     await lifespan.__aenter__()
     # Every task into its own wait first, so that a cancel reaches the inside of it.
@@ -236,3 +245,22 @@ def test_a_shutdown_with_everything_stuck_takes_the_budget_and_no_longer(
         took = runner.run(shut_down_with_everything_stuck())
 
     assert took == pytest.approx(worst_case() - HTTP_GRACE_SECONDS, abs=0.5)
+
+
+def test_a_worker_process_needs_no_longer_than_that(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Issue #215. It stops one loop where the main process stops four, however many deliveries it
+    has in hand, so the same `stop_grace_period` covers it."""
+
+    async def answers(engine: AsyncEngine) -> None:
+        return None
+
+    monkeypatch.setattr(worker_lifespan_module, "prove_the_database", answers)
+
+    with asyncio.Runner(loop_factory=SkippingLoop) as runner:
+        took = runner.run(shut_down_with_everything_stuck(build_worker_lifespan))
+
+    grace = the_settings().worker_shutdown_grace_seconds
+    assert took == pytest.approx(
+        grace + CANCEL_GRACE_SECONDS + CLOSE_SECONDS * CLOSING_STEPS, abs=0.5
+    )
+    assert took < worst_case()

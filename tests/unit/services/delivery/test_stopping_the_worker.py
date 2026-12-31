@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -35,6 +35,7 @@ def a_delivery(number: int) -> Delivery:
         event_type="issues",
         payload={"action": "opened"},
         attempts=0,
+        held_until=datetime(2026, 12, 30, 12, 0, tzinfo=UTC),
     )
 
 
@@ -76,17 +77,18 @@ class Queue:
 
 
 class Hangs:
-    """A handler that never answers."""
+    """A handler that never answers, or not until it is let."""
 
     def __init__(self) -> None:
         self.started = asyncio.Event()
+        self.may_answer = asyncio.Event()
 
     async def dispatch(
         self, event: str, action: str | None, payload: JsonObject, arrived: int | None = None
     ) -> WebhookOutcome:
         self.started.set()
-        await asyncio.Event().wait()
-        raise AssertionError("nothing sets that event")
+        await self.may_answer.wait()
+        return WebhookOutcome.PROCESSED
 
 
 def build(queue: Queue, dispatch: Hangs | None = None) -> DeliveryWorker:
@@ -163,11 +165,33 @@ class TestAStopWhileWaitingForTheNextBatch:
 
 
 class TestHandingBackOnCancellation:
+    async def test_a_cancel_during_the_hand_back_of_a_stop_does_not_undo_it(self) -> None:
+        """Issue #215. The delivery in hand ends just as the grace does. Undone, the rest of the
+        batch and everything behind it about the same items would wait out the lease."""
+        in_hand, *untouched = (a_delivery(number) for number in (1, 2, 3))
+        queue = Queue(in_hand, *untouched)
+        handler = Hangs()
+        worker = build(queue, handler)
+
+        async with running(worker) as task:
+            await asyncio.wait_for(handler.started.wait(), timeout=PROMPTLY)
+            worker.stop()
+            handler.may_answer.set()
+            await asyncio.wait_for(queue.releasing.wait(), timeout=PROMPTLY)
+            task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=0.1)
+            assert not done, "the worker ended before its hand-back did"
+
+            queue.may_release.set()
+            await asyncio.wait({task}, timeout=PROMPTLY)
+            assert task.cancelled()
+            assert queue.released == untouched
+
     async def test_the_hand_back_is_waited_for_and_a_second_cancel_does_not_undo_it(self) -> None:
         """A cancelled task is cancelled once, so what it awaits afterwards runs as usual. The
         shield is for a second cancel: that one ends the worker, and not the hand-back."""
-        left_in_hand, *untouched = (a_delivery(number) for number in (1, 2, 3))
-        queue = Queue(left_in_hand, *untouched)
+        batch = [a_delivery(number) for number in (1, 2, 3)]
+        queue = Queue(*batch)
         handler = Hangs()
 
         async with running(build(queue, handler)) as task:
@@ -183,4 +207,4 @@ class TestHandingBackOnCancellation:
             assert queue.released == []
 
             queue.may_release.set()
-            await until(lambda: queue.released == untouched)
+            await until(lambda: queue.released == batch)

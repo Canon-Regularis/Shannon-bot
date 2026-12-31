@@ -213,7 +213,7 @@ async def test_a_row_written_before_this_was_a_queue_is_never_leased(
 async def test_two_workers_never_lease_the_same_delivery(
     queue: WebhookDeliveryQueue, prepared_database: str
 ) -> None:
-    """SKIP LOCKED is what makes a second replica safe rather than a source of duplicates."""
+    """A second replica is safe rather than a source of duplicates."""
     for index in range(6):
         await queue.enqueue(f"delivery-{index}", "issues", PAYLOAD)
 

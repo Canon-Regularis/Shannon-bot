@@ -181,7 +181,7 @@ API documentation pages.
    The stack runs the database migrations to completion before the bot starts.
 5. Check it: `curl https://<your domain>/health` should answer with `"healthy": true`.
 
-Run one copy only. Two copies would both connect to Discord and both work the same queue.
+Run one copy only. Two copies would both connect to Discord and both answer it.
 
 ### 5b. Try it on your laptop
 
@@ -299,6 +299,9 @@ ssh root@<host> /opt/shannon/scripts/deploy.sh              # the head of main
 ssh root@<host> /opt/shannon/scripts/deploy.sh <commit>     # a named commit
 ssh root@<host> /opt/shannon/scripts/deploy.sh --rollback   # the previous build
 ```
+
+If you started a [worker process](README.md#worker-processes) by hand, stop and remove it before
+that, and start it again after.
 
 It refuses a commit CI never built an image for, and puts the previous image back if the new one
 never reports healthy, unless the new one applied a migration the previous build does not have. Then

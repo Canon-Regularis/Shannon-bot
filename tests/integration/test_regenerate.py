@@ -14,6 +14,9 @@ links somebody afterwards, and asserts the redraw puts the mention in without ri
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import replace
+
 import pytest
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -24,9 +27,15 @@ from shannon.db.stores.user_links import UserLinkStore
 from shannon.discord_bot.threads import Notify
 from shannon.domain.enums import ObjectType
 from shannon.domain.errors import RepositoryMismatchError
+from shannon.domain.models import IssueSnapshot, TrackedSnapshot
 from shannon.github.errors import GitHubNotFoundError
 from shannon.services.locating import NotAnItemThreadError
-from shannon.services.sync.items import ItemKind, SyncFailedError, build_item_sync
+from shannon.services.sync.items import (
+    ItemKind,
+    ItemSyncService,
+    SyncFailedError,
+    build_item_sync,
+)
 from shannon.services.sync.policies import IssuePolicy, PullRequestPolicy
 from shannon.services.sync.regenerate import ItemRegeneration
 from tests.fakes.github import FakeGitHubClient
@@ -240,8 +249,6 @@ class TestWhatItAsksGitHubFor:
         """A rename keeps the id, so it passes the mismatch check and is the ordinary case rather
         than a refusal. The sync follows it, which makes the stored name the command started from
         the stale one, so the reply has to come off the snapshot."""
-        from dataclasses import replace
-
         threads = FakeThreadGateway()
         opened = pr_event("opened")
         await build_item_sync(db_sessionmaker, threads, PullRequestPolicy()).sync(opened)
@@ -471,3 +478,105 @@ class TestWhatItRefuses:
             await redrawing(db_sessionmaker, threads, pull_request=answering(stale)).regenerate(
                 thread_id=thread_id
             )
+
+
+class TestADeliveryThatLandsWhileGitHubIsAnswering:
+    """Issue #215. With more than one worker, a redraw and a delivery about the same item run side
+    by side. GitHub stamps an item to the second, so what the redraw read can be older than the
+    row and carry the same time."""
+
+    async def mirrored(self, sync: ItemSyncService, snapshot: TrackedSnapshot, arrived: int) -> int:
+        result = await sync.sync(snapshot, arrived=arrived)
+        assert result.thread_id is not None
+        return result.thread_id
+
+    async def test_a_merge_is_not_undone(
+        self,
+        registered: Repository,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        db_session: AsyncSession,
+        pr_event: Callable[..., TrackedSnapshot],
+    ) -> None:
+        """Nothing would ever put it right: a merged pull request sends no further event."""
+        threads = FakeThreadGateway()
+        sync = build_item_sync(db_sessionmaker, threads, PullRequestPolicy())
+        opened = pr_event("opened")
+        thread_id = await self.mirrored(sync, opened, 10)
+
+        async def merged_meanwhile(owner: str, name: str, number: int) -> TrackedSnapshot:
+            closed = pr_event("closed", state="closed", merged=True)
+            assert closed.updated_at == opened.updated_at, "arranged wrong"
+            await self.mirrored(sync, closed, 11)
+            return opened
+
+        with pytest.raises(SyncFailedError, match="could not be redrawn"):
+            await redrawing(db_sessionmaker, threads, pull_request=merged_meanwhile).regenerate(
+                thread_id=thread_id
+            )
+
+        row = await db_session.scalar(select(TrackedItem))
+        assert row is not None
+        assert (row.github_state, row.last_delivery_id) == ("merged", 11)
+        assert threads.threads[thread_id].locked is True
+
+    async def test_a_rename_is_not_undone(
+        self,
+        registered: Repository,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        db_session: AsyncSession,
+        pr_event: Callable[..., TrackedSnapshot],
+        issue_event: Callable[..., TrackedSnapshot],
+    ) -> None:
+        """The rename came with another item's delivery, so the redraw's own item says nothing."""
+        threads = FakeThreadGateway()
+        opened = pr_event("opened")
+        thread_id = await self.mirrored(
+            build_item_sync(db_sessionmaker, threads, PullRequestPolicy()), opened, 10
+        )
+
+        async def renamed_meanwhile(owner: str, name: str, number: int) -> TrackedSnapshot:
+            issue = issue_event("opened")
+            assert isinstance(issue, IssueSnapshot)
+            moved = replace(issue.repository, name="renamed")
+            await self.mirrored(
+                build_item_sync(db_sessionmaker, threads, IssuePolicy()),
+                replace(issue, repository=moved),
+                11,
+            )
+            return opened
+
+        await redrawing(db_sessionmaker, threads, pull_request=renamed_meanwhile).regenerate(
+            thread_id=thread_id
+        )
+
+        name = await db_session.scalar(select(Repository.repo_name))
+        assert name is not None
+        assert name.endswith("/renamed")
+
+    async def test_an_item_nothing_happened_to_is_redrawn_and_keeps_its_number(
+        self,
+        registered: Repository,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        db_session: AsyncSession,
+        pr_event: Callable[..., TrackedSnapshot],
+        issue_event: Callable[..., TrackedSnapshot],
+    ) -> None:
+        """The read was made after delivery 12, about another item. It is not that delivery."""
+        threads = FakeThreadGateway()
+        opened = pr_event("opened")
+        thread_id = await self.mirrored(
+            build_item_sync(db_sessionmaker, threads, PullRequestPolicy()), opened, 10
+        )
+        await self.mirrored(
+            build_item_sync(db_sessionmaker, threads, IssuePolicy()), issue_event("opened"), 12
+        )
+
+        redrawn = await redrawing(
+            db_sessionmaker, threads, pull_request=answering(opened)
+        ).regenerate(thread_id=thread_id)
+
+        assert redrawn.thread_id == thread_id
+        kept = await db_session.scalar(
+            select(TrackedItem.last_delivery_id).where(TrackedItem.discord_thread_id == thread_id)
+        )
+        assert kept == 10

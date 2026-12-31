@@ -12,6 +12,7 @@ from typing import Protocol
 
 from sqlalchemy import TextClause, text
 
+from shannon.api.routes.health import Role
 from shannon.runtime.supervision import ProcessTasks, why
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,9 @@ class ProcessLiveness:
     tasks: ProcessTasks
     # Whether Discord can be reached now, which the bot's task being alive does not say.
     gateway_is_up: Callable[[], bool]
+    # A worker process runs none of the loops beside the queue, and says so rather than that they
+    # are all well. Issue #215.
+    role: Role = "main"
     # How long a probe is reused. The route is public and each probe opens a connection of its
     # own, so without this a flood would open one after another, with every real check queued
     # behind it.
@@ -90,31 +94,37 @@ class ProcessLiveness:
         """
         return not self.tasks.worker_task.done()
 
-    def poller_running(self) -> bool:
+    def _still_running(self, loop: asyncio.Task[None] | None) -> bool | None:
+        """For a loop this process may not have: True where it is off, None in a worker process."""
+        if loop is None:
+            return None if self.role == "worker" else True
+        return not loop.done()
+
+    def poller_running(self) -> bool | None:
         """Whether boards are still being read.
 
         Reported without counting towards the verdict: the poller has no halt wired to it, like the
         flusher and the reminder sender, so it dies quietly, but the process works on. True where
         this process does not poll.
         """
-        return self.tasks.poller_task is None or not self.tasks.poller_task.done()
+        return self._still_running(self.tasks.poller_task)
 
-    def flusher_running(self) -> bool:
+    def flusher_running(self) -> bool | None:
         """Whether captured conversations are still being published.
 
         Reported without counting towards the verdict, like the poller: nothing halts the process
         when this dies, so captured words pile up in the table until a working flusher runs.
         """
-        return not self.tasks.flusher_task.done()
+        return self._still_running(self.tasks.flusher_task)
 
-    def reminders_running(self) -> bool:
+    def reminders_running(self) -> bool | None:
         """Whether reminders are still being sent. Issue #229.
 
         Reported without counting towards the verdict, like the flusher: nothing halts the process
         when this dies, and a reminder not sent waits in the table until a working sender runs.
         True where there is no gateway to send one to.
         """
-        return self.tasks.reminders_task is None or not self.tasks.reminders_task.done()
+        return self._still_running(self.tasks.reminders_task)
 
     def bot_connected(self) -> bool:
         """Whether the gateway is still there, if this deployment has one at all.

@@ -128,7 +128,7 @@ class ClaimedLine:
             # permanent failure is dropped on its first attempt, and nothing sends these lines
             # again, so telling the two apart keeps an absence its retries.
             await self._hand_back(tracked_item_id, note_key)
-            if self._threads.is_in(guild_id):
+            if await self._threads.is_in(guild_id):
                 raise
             raise DiscordGatewayError(
                 f"this bot is not in server {guild_id} at the moment, so {note_key} could not "

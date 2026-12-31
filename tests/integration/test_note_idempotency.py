@@ -20,6 +20,7 @@ from shannon.db.stores.mirrored_notes import MirroredNoteStore
 from shannon.discord_bot.errors import (
     DiscordGatewayError,
     DiscordPermissionError,
+    SignedOutError,
     ThreadNotFoundError,
 )
 from shannon.domain.enums import DeliveryStatus
@@ -273,6 +274,39 @@ async def test_a_comment_on_a_deleted_issue_thread_is_rebuilt_the_same_way(
         await container.worker.run_once()
 
     assert len(comment_posts(threads)) == 1, "the comment was lost with the thread"
+
+
+async def test_a_rebuild_cut_off_by_a_reset_token_costs_the_comment_no_attempt(
+    registered: Repository,
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    pr_event,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #215. Another process may be signed in and well, and can rebuild the thread."""
+    threads = FakeThreadGateway()
+    github = FakeGitHubClient(pull_requests={(REPO_FULL, 7): pr_event("opened")})
+    container = build_stack(db_engine, threads=threads, github=github)
+    client = build_http_client(container)
+
+    async def signed_out(**_: object) -> None:
+        raise SignedOutError("Discord no longer accepts this process's token")
+
+    async with client:
+        await with_a_thread(client, container)
+        first_thread = threads.created[0].thread_id
+        monkeypatch.setattr(threads, "post", post_failing_for(first_thread, threads.post))
+        monkeypatch.setattr(threads, "create", signed_out)
+        await post(client, "issue_comment", a_comment(), delivery="comment-1")
+
+        with pytest.raises(SignedOutError):
+            await container.worker.run_once()
+
+    event = await db_session.scalar(
+        select(WebhookEvent).where(WebhookEvent.github_delivery_id == "comment-1")
+    )
+    assert event is not None
+    assert (event.status, event.attempts) == (DeliveryStatus.PENDING, 0)
 
 
 async def test_three_notes_sharing_a_number_are_told_apart(

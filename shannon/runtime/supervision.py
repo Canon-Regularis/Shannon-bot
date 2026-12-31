@@ -37,7 +37,8 @@ class ProcessTasks:
     # None means SHANNON_POLL_BOARDS is off, so this process does not poll; on is the default.
     # A finished task means boards are no longer read.
     poller_task: asyncio.Task[None] | None
-    flusher_task: asyncio.Task[None]
+    # None in a worker process, which runs none of these last three. Issue #215.
+    flusher_task: asyncio.Task[None] | None
     # None means no token was configured, so there is nowhere to send a reminder. Issue #229.
     reminders_task: asyncio.Task[None] | None
 

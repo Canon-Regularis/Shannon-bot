@@ -176,6 +176,7 @@ class RepositoryStore:
         repo_url: str,
         private: bool | None = None,
         owner_id: int | None = None,
+        arrived: int | None = None,
     ) -> bool:
         """Take the name, URL, visibility and owner GitHub is using now, reporting whether the
         NAME moved.
@@ -202,11 +203,19 @@ class RepositoryStore:
         The id follows the name it describes. A payload with no id never erases one, unless it moves
         the name to another owner: the id it would leave describes the owner being left, and kept,
         the next move would read that pairing as proof of the same account.
+
+        `arrived` is the queue's number for the delivery that says so. Each payload carries what was
+        true when GitHub sent it, and two items' deliveries are handled in any order, so one that
+        reached this bot before another already applied to any item here changes nothing: it would
+        put back the name from before a rename. Issue #215. A redraw gives the newest one applied
+        when it began to read, so it is turned away by one that landed since. Any other command's
+        snapshot has no number and is taken, as it always was.
         """
         if (
             repository.repo_name != repo_name
             or repository.repo_url != repo_url
             or (owner_id is not None and repository.github_owner_id != owner_id)
+            or (private is not None and repository.private != private)
         ):
             # The row was read without a lock, and somebody may have committed since. A /board link
             # naming an owner the pin would overwrite, or linking a board the read never saw, which
@@ -215,15 +224,25 @@ class RepositoryStore:
             # one's, pairing one account's login with another's id, which is the very proof a later
             # move is judged by. So wherever this writes the name or the id, the row is read again
             # first, held until this commits, and every question below is asked of the row as it
-            # is now. Rare: a rename, or the first id a row learns. First, before anything is set,
-            # because a refresh puts back what is unflushed. Visibility alone goes without: nothing
-            # is decided from it.
+            # is now. Rare: a rename, a change of visibility, or the first id a row learns. First,
+            # before anything is set, because a refresh puts back what is unflushed.
             #
             # NO KEY UPDATE, the lock the UPDATE below takes anyway. FOR UPDATE would also wait on
             # the KEY SHARE that inserting a new item takes on this row through its foreign key,
             # and two syncs of two new items, each holding one and waiting on the other's, are a
             # deadlock. This still waits out a /board link, whose UPDATE takes the same lock.
             await self._session.refresh(repository, with_for_update={"key_share": True})
+
+            if arrived is not None and arrived < await self.newest_delivery(
+                repository.github_repo_id
+            ):
+                logger.info(
+                    "a delivery about %s, under the name %s, is older than one already applied, "
+                    "so the repository is left as it is",
+                    repository.repo_name,
+                    repo_name,
+                )
+                return False
 
         moved = repository.repo_name != repo_name or repository.repo_url != repo_url
         revealed = private is not None and repository.private != private
@@ -262,6 +281,18 @@ class RepositoryStore:
         repository.repo_url = repo_url
         await self._session.flush()
         return True
+
+    async def newest_delivery(self, github_repo_id: int) -> int:
+        """The newest delivery applied to any item of a repository, or 0 where none has been.
+
+        Every one of them said what the repository is called, and each item keeps its number.
+        """
+        newest = await self._session.scalar(
+            select(func.max(TrackedItem.last_delivery_id))
+            .join(Repository, Repository.id == TrackedItem.repository_id)
+            .where(Repository.github_repo_id == github_repo_id)
+        )
+        return newest or 0
 
 
 def _owner_of(repo_name: str) -> str:

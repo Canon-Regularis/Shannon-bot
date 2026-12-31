@@ -2382,6 +2382,7 @@ class ExplodingSync:
         *,
         settles_the_lock: bool = True,
         arrived: int | None = None,
+        read_after: int | None = None,
     ) -> SyncResult:
         self.calls += 1
         raise RuntimeError("something nobody wrote a branch for")
@@ -4622,7 +4623,7 @@ class TestABotOutOfItsServer:
     ) -> None:
         """Not connected yet, during a start or a reconnect: waiting suits that too."""
 
-        def not_connected(guild_id: int) -> bool:
+        async def not_connected(guild_id: int) -> bool:
             raise DiscordGatewayError("not connected")
 
         monkeypatch.setattr(threads, "is_in", not_connected)

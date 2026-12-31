@@ -20,7 +20,7 @@ flowchart LR
     caddy[Caddy]
     db[(PostgreSQL)]
 
-    subgraph process [One Python process]
+    subgraph process [The main process]
         api["api/<br/>webhook, health and sign-in routes"]
         worker[delivery worker]
         loops["board poller, transcript flusher,<br/>reminder sender"]
@@ -31,7 +31,7 @@ flowchart LR
 
     github -- webhook --> caddy --> api
     api -- "write it down, answer" --> db
-    db -- "lease a batch" --> worker --> services
+    db -- "lease a delivery" --> worker --> services
     discord -- "slash command" --> bot --> commands --> services
     loops --> services
     services <--> db
@@ -39,16 +39,17 @@ flowchart LR
     services --> bot -- "threads and messages" --> discord
 ```
 
-Everything runs in one process: the Discord bot, the FastAPI app and every background loop. On a
-server, Caddy sits in front of it. Caddy is the only part that faces the internet, and it gets the
-HTTPS certificate. PostgreSQL holds both the data and the queue of deliveries. A delivery is one
-webhook that GitHub sent, stored as a row.
+Everything can run in one process: the Discord bot, the FastAPI app and every background loop. That
+is the main process, and there is exactly one. Beside it there may be worker processes, which only
+work through the queue ([More than one process](#more-than-one-process)). On a server, Caddy sits in
+front of the main process. Caddy is the only part that faces the internet, and it gets the HTTPS
+certificate. PostgreSQL holds both the data and the queue of deliveries. A delivery is one webhook
+that GitHub sent, stored as a row.
 
 There are two ways in:
 
 - **GitHub sends a webhook.** The route writes it down and answers straight away. Later the worker
-  leases a batch of deliveries (claims them for a set time, so nothing else takes them) and does
-  the slow part.
+  leases a delivery (claims it for a set time, so nothing else takes it) and does the slow part.
 - **A person runs a slash command.** The command calls the same services the worker does.
 
 ## Layers
@@ -66,11 +67,12 @@ shannon/
   github/       the HTTP transport, the REST client and the project boards over it, App sign-in and
                 installation tokens, link parsing. Never imports db/
     webhooks/   signature check, a parser per event, and the router that picks a handler
-  discord_bot/  the bot client, the thread gateway, the permission gate, turning a message into
-                Discord components, and capturing messages for a logged conversation
+  discord_bot/  the bot client, the client with no live connection, the thread gateway, the
+                permission gate, turning a message into Discord components, and capturing messages
+                for a logged conversation
   services/     what the bot does, one module per job:
     sync/       one item into its thread: policies, staleness, notifications, announcement lines
-    delivery/   the queue and the worker that drains it
+    delivery/   the queue and the workers that drain it
     reminders/  writing a reminder down, and sending it when it falls due
     transcripts/  logging a Discord conversation and publishing it to GitHub
     locating.py   which thread an item is in, and which item a thread is
@@ -81,6 +83,7 @@ shannon/
   runtime/      starting and stopping the process, and what /health reports
   container.py  the wiring: builds every long-lived object and hands each its parts
   main.py       builds the bot and the app, and hands them to uvicorn
+  worker.py     the same for a process that only works through the queue
 ```
 
 `api/` and `commands/` sit side by side and never import each other. `commands/` is not inside
@@ -103,16 +106,16 @@ layers. Four tests hold what a contract cannot say. These things hold it:
   database. It reads what GitHub says, and a service writes it down: the account-to-installation
   map is kept by [services/installations.py](shannon/services/installations.py). A test checks it
   ([test_github_imports_no_database.py](tests/unit/github/test_github_imports_no_database.py)).
-- `services/` imports nothing above it: not `api/`, `commands/`, `runtime/`, `container.py` or
-  `main.py`, and not discord.py, FastAPI, Starlette or uvicorn. Its one `httpx` import is the
-  sign-in flow's. From SQLAlchemy it takes only the session and its errors, so the queries stay in
-  the stores; the one exception is the advisory lock in
+- `services/` imports nothing above it: not `api/`, `commands/`, `runtime/`, `container.py`,
+  `main.py` or `worker.py`, and not discord.py, FastAPI, Starlette or uvicorn. Its one `httpx`
+  import is the sign-in flow's. From SQLAlchemy it takes only the session and its errors, so the
+  queries stay in the stores; the one exception is the advisory lock in
   [one_at_a_time.py](shannon/services/sync/one_at_a_time.py), which has no table behind it.
   `db/` and `discord_bot/` never import services. Inside services, `sync/` never imports the
   workflow, which drives it. A test checks all four
   ([test_services_import_nothing_above_them.py](tests/unit/services/test_services_import_nothing_above_them.py)).
 - Libraries stay in their layer:
-  - FastAPI is only used by `api/`, `runtime/` and `main.py`.
+  - FastAPI is only used by `api/`, `runtime/`, `main.py` and `worker.py`.
   - discord.py is only imported by `discord_bot/` and `commands/`.
   - Inside `commands/`, only the functions discord.py calls name it: a command's callback and an
     autocomplete. The callback wraps its interaction once in a `DiscordInvocation`
@@ -133,6 +136,7 @@ things are built elsewhere:
 
 - [main.py](shannon/main.py) builds the Discord bot and its thread gateway first, and hands the
   gateway to the container. The container needs a live Discord client.
+  [worker.py](shannon/worker.py) does the same with a client that never connects.
 - At startup, the lifespan builds its own health probe.
 
 Services, stores and commands never build their own collaborators. They are handed them. When two
@@ -190,11 +194,15 @@ where each step lives in the code.
    answers `duplicate`. The exception is a delivery that had failed: the queue takes it again, so
    GitHub's Redeliver button works. A full connection pool answers 503, not 500.
 4. **Lease it.** To lease a delivery is to claim it for a while, so no other worker takes it. The
-   worker ([services/delivery/worker.py](shannon/services/delivery/worker.py)) leases up to 10
-   deliveries with `FOR UPDATE SKIP LOCKED`. It handles them one at a time, oldest first, 60
-   seconds each at most. After a failure it waits and tries again. The wait grows from 5 seconds
-   up to 15 minutes, for 16 attempts in all: about two hours. The worker drops a `PermanentError`
-   at once.
+   worker ([services/delivery/worker.py](shannon/services/delivery/worker.py)) leases one
+   delivery at a time by default, oldest first, and gives each 60 seconds at most. It leaves
+   alone a delivery about an item that another worker holds a delivery about, so one item's
+   deliveries keep their order however many workers there are. What a delivery is about is its
+   `subject`, stored with it ([subjects.py](shannon/github/webhooks/subjects.py)). One worker
+   chooses at a time, under an advisory lock that lasts as long as the choosing. After a failure
+   the worker waits and tries again. The wait grows from 5 seconds up to 15 minutes, for 16
+   attempts in all: about two hours. Where GitHub's rate limit asks for a longer wait, the worker
+   waits that long, up to an hour. The worker drops a `PermanentError` at once.
 5. **Parse it.** A parser in [github/webhooks/](shannon/github/webhooks/) turns the payload into a
    frozen snapshot from [domain/models.py](shannon/domain/models.py). The REST client makes the
    same snapshots, so a webhook and a command can share one sync service.
@@ -377,13 +385,13 @@ Take `/pr <link>` ([commands/sync_link.py](shannon/commands/sync_link.py)):
 
 ## What else runs in the process
 
-Beside the HTTP API, the process runs up to five long-lived tasks. Without a Discord token there
-is no gateway and no reminder sender, and with `SHANNON_POLL_BOARDS` off there is no poller.
+Beside the HTTP API, the main process runs up to five long-lived tasks. Without a Discord token
+there is no gateway and no reminder sender, and with `SHANNON_POLL_BOARDS` off there is no poller.
 
 | Task | What it does | How often | If it dies |
 | --- | --- | --- | --- |
 | Discord gateway | The bot's connection to Discord. discord.py reconnects a dropped one by itself | Always | The process stops itself, and Docker restarts it |
-| Delivery worker | Works the webhook queue. Once an hour it also prunes (deletes) old deliveries and spent sign-in links | Every 2 s when idle | The process stops itself, and Docker restarts it |
+| Delivery worker | Works the webhook queue, one delivery at a time, or up to four with `SHANNON_WORKER_CONCURRENCY` ([side_by_side.py](shannon/services/delivery/side_by_side.py)). Once an hour it also prunes (deletes) old deliveries and spent sign-in links | Every 2 s when idle | The process stops itself, and Docker restarts it |
 | Board poller ([services/projects.py](shannon/services/projects.py), [services/card_fates.py](shannon/services/card_fates.py)) | Reads every linked project board and syncs card moves, on the one copy that holds the lead (#214). Follows a mirrored draft card that is archived, restored or deleted. A board whose GitHub or Discord call fails is logged, and the boards after it are still read | Every 2 s. A board too big for one page is read every 60 s. A board whose own read hits GitHub's rate limit is held until the limit is over. The others keep 2 s. A rate limit on moving a card is the App's, so it holds every board | Logged, shown in `/health`, not restarted |
 | Transcript flusher ([services/transcripts/flush.py](shannon/services/transcripts/flush.py)) | Publishes logged Discord conversations to GitHub as one comment per batch | Checks every 5 s | Logged, shown in `/health`, not restarted |
 | Reminder sender ([services/reminders/send.py](shannon/services/reminders/send.py)) | Sends `/remind` reminders when they fall due | Checks every 5 s | Logged, shown in `/health`, not restarted |
@@ -406,6 +414,42 @@ them, webhooks still arrive and threads are still written. Nothing they hold is 
 - What the sender has not sent waits in its table.
 - A card move the poller missed is found the next time a poller reads the board.
 
+### More than one process
+
+A worker process (`python -m shannon.worker`, [worker.py](shannon/worker.py)) is an extra pair of
+hands for the queue (#215). It shares the main process's database and image.
+
+| | Main process | Worker process |
+| --- | --- | --- |
+| How many | Exactly one | Any number, or none |
+| Works the queue | Yes | Yes |
+| Discord | Keeps the live connection | Signs in and sends requests, and never connects |
+| Slash commands, webhooks, sign-in pages | Yes | No. It answers `/health` and nothing else |
+| Boards, transcripts, reminders | Yes | No |
+| Starts without a Discord token | Yes | No |
+
+How it is made safe:
+
+- **The queue keeps an item's deliveries in order** between all of them, in one process or in many.
+- **A worker never tells Discord its slash commands**
+  ([rest_client.py](shannon/discord_bot/rest_client.py)). It has none, and saying so would delete
+  the ones the main process registered.
+- **It has no list of the bot's servers**, because Discord sends that over the live connection. So
+  it asks Discord whether the bot is in a server when that decides if a refusal is final.
+- **It takes no delivery until it is signed in**, however long that takes. When its token is reset
+  it hands back the delivery it has, without counting an attempt, and stops itself. The main
+  process works on meanwhile.
+- **It is a command and not a setting.** An image from before #215 would ignore a setting it does
+  not know, and start as a second main process.
+
+What it does not do:
+
+- Order is kept for each item, not between items. When two pull requests of one stack merge at
+  almost the same moment, a line that names the other one can be missing.
+- Pull requests of one repository take turns while the lines about their stack are written. A
+  repository that is busy on its own gains less from more workers.
+- GitHub's and Discord's rate limits stay what they are.
+
 ### Starting and stopping
 
 Startup, in [runtime/lifespan.py](shannon/runtime/lifespan.py):
@@ -419,11 +463,15 @@ Steps 1 and 2 are each cancelled after 15 seconds. That is not a strict limit: c
 connection after the cancel can take longer. Until startup is over the process serves nothing and
 acts on no stop signal.
 
-The worker waits for the gateway before its first batch, because a delivery tried before Discord
+The worker waits for the gateway before its first delivery, because a delivery tried before Discord
 connects only burns an attempt. It waits 5 minutes at most, then works the queue anyway. The
 reminder sender waits for the gateway too, with no limit. The four loops share one stop signal,
 `StopSignal` in [services/stopping.py](shannon/services/stopping.py), so a stop ends a wait for the
 gateway, or a wait between passes, at once.
+
+A worker process ([runtime/worker_lifespan.py](shannon/runtime/worker_lifespan.py)) checks the
+database, signs in to Discord and starts its worker, which waits for the sign-in with no limit. It
+shuts down through the same steps with one loop instead of four, so it needs less time.
 
 Shutdown starts with a SIGTERM, from Docker or from the process itself. The steps run one after
 another:
@@ -431,8 +479,8 @@ another:
 | Step | Longest wait |
 | --- | --- |
 | 1. uvicorn closes the port and waits for the requests still open. It cancels the rest | 10 s (`HTTP_GRACE_SECONDS`) |
-| 2. Ask all four loops (worker, poller, flusher, reminder sender) to stop, then wait for each in turn. The worker finishes the delivery in hand and hands back the ones it has not started. The flusher finishes the conversation in hand and starts no other | 5 s for each loop (`SHANNON_WORKER_SHUTDOWN_GRACE_SECONDS`), so 20 s |
-| 3. Cancel the loops still running, all together. A worker cut off here still hands back the rest of its batch | 12 s in all (`CANCEL_GRACE_SECONDS`) |
+| 2. Ask all four loops (worker, poller, flusher, reminder sender) to stop, then wait for each in turn. The worker finishes the delivery in hand and hands back any it has not started. With several at once, each finishes its own in the same 5 seconds. The flusher finishes the conversation in hand and starts no other | 5 s for each loop (`SHANNON_WORKER_SHUTDOWN_GRACE_SECONDS`), so 20 s |
+| 3. Cancel the loops still running, all together. A worker cut off here still hands back its batch, the delivery in hand included | 12 s in all (`CANCEL_GRACE_SECONDS`) |
 | 4. Close the Discord client, then end the bot's task, then close the HTTP clients and the database pool | 5 s for each of the three (`CLOSE_SECONDS`) |
 
 That is 57 seconds at worst. The compose files allow 70 (`stop_grace_period`), and a test keeps
@@ -515,16 +563,16 @@ so.
 **One process for the bot, the API and the loops.** The bot keeps a websocket open to Discord for
 its whole life, and the worker is a loop that outlives every request. Both need a long-running
 container anyway, so serverless was considered and rejected
-([CHANGELOG](CHANGELOG.md#somewhere-for-it-to-run)). The cost: only one copy of the process may
-run at a time ([README](README.md#running-it-on-a-server)).
+([CHANGELOG](CHANGELOG.md#somewhere-for-it-to-run)). The cost: only one copy of the main process may
+run at a time ([README](README.md#running-it-on-a-server)). Worker processes can run beside it.
 
 **PostgreSQL as the queue.** GitHub gives a webhook 10 seconds and never sends a failed one again.
 One `issues.opened` can take eight Discord calls. When the handler made them inside the request,
 GitHub timed out and the event was lost. So the route only writes the delivery down, body
 included, and the worker does the rest ([api/routes/webhooks.py](shannon/api/routes/webhooks.py),
-CHANGELOG). With `SKIP LOCKED`, a second worker would take different rows, not the same ones. Only
-one worker runs today (#215). No source says why PostgreSQL was chosen over a separate broker; it
-is the database the bot already has.
+CHANGELOG). Workers choose one at a time, so a second one takes different rows, and none about an
+item the first one has. No source says why PostgreSQL was chosen
+over a separate broker; it is the database the bot already has.
 
 **Every step safe to repeat.** The queue delivers each event at least once, and GitHub does not
 promise any order. So:
@@ -662,7 +710,8 @@ Issues #211 to #226 carry the `awaiting re-write` label. The label means: ignore
 were written with an LLM and nobody has agreed them yet. They are listed so you know what may come
 later. Do not start one until it has been rewritten and agreed.
 
-- **Running it:** off-site backups (#211) and restore checks (#212); more than one worker (#215).
+- **Running it:** off-site backups (#211) and restore checks (#212); running worker processes from
+  the deploy (#215).
 - **Seeing what it does:** structured logs with a correlation id (#216); metrics (#217, #218);
   service levels and alerts (#219). Today logging is plain `logging`, set up in
   [main.py](shannon/main.py).

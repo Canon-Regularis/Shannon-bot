@@ -26,6 +26,7 @@ from shannon.domain.models import TrackedSnapshot
 from shannon.github.errors import GitHubRateLimitError
 from shannon.github.webhooks.events import WebhookOutcome
 from shannon.services.delivery.queue import Delivery
+from shannon.services.delivery.side_by_side import DeliveryWorkers
 from shannon.services.delivery.worker import DeliveryWorker, WorkerSettings
 from shannon.services.projects import ProjectPoller
 from shannon.services.reminders.send import ReminderSender
@@ -194,6 +195,32 @@ class TestTheWorker:
         ]
         await until(lambda: gateway.cancelled)
 
+    @pytest.mark.parametrize("several", [False, True], ids=["one", "as a process runs them"])
+    def test_with_no_deadline_it_waits_for_as_long_as_the_gateway_takes(
+        self, several: bool
+    ) -> None:
+        """Issue #215. A worker process has the main one beside it, which goes on handling what
+        this one would only fail."""
+
+        async def scenario() -> None:
+            queue = Queue()
+            settings = WorkerSettings(poll_interval=NEVER, gateway_wait=None)
+            worker: DeliveryWorker | DeliveryWorkers
+            worker = DeliveryWorker(queue, Unrouted(), settings)
+            if several:
+                worker = DeliveryWorkers([worker], gateway_wait=settings.gateway_wait)
+            gateway = Gateway()
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            loop.call_later(86_400, worker.stop)
+
+            await worker.run_forever(gateway)
+
+            assert loop.time() - started == pytest.approx(86_400)
+            assert queue.leases == 0, "it went ahead without Discord"
+
+        on_a_skipping_clock(scenario)
+
 
 # The poller
 # --------------------------------------------------------------------------------------------------
@@ -206,6 +233,7 @@ class Unsynced:
         *,
         settles_the_lock: bool = True,
         arrived: int | None = None,
+        read_after: int | None = None,
     ) -> SyncResult:
         raise AssertionError("every pass is stood in for, so nothing is synced")
 
@@ -436,7 +464,9 @@ class TestTheSender:
     ) -> None:
         """No deadline, unlike the worker's: nothing can be posted while the gateway is down, so
         going ahead without it would only spend every overdue reminder's attempts on refusals."""
-        deadline = WorkerSettings().gateway_wait.total_seconds()
+        gateway_wait = WorkerSettings().gateway_wait
+        assert gateway_wait is not None
+        deadline = gateway_wait.total_seconds()
 
         async def scenario() -> None:
             passes = Passes()

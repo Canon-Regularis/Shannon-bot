@@ -45,6 +45,15 @@ ONE_STACK_AT_A_TIME: Final = 8_534
 # One copy of the process reading the project boards (`db.poll_lead`). Issue #214.
 ONE_BOARD_POLLER: Final = 8_535
 
+# One worker at a time choosing deliveries to lease (`stores.webhook_events`). Issue #215.
+ONE_LEASE_AT_A_TIME: Final = 8_536
+
+# How long whoever is choosing may say nothing to Postgres, or leave an answer unread, before its
+# transaction is ended and the queue is free again. Choosing is two statements and a commit, so only
+# a process that froze or a machine that vanished part way comes near it, and without this it would
+# hold up every worker until the server gave up on the connection: two hours, by default.
+CHOOSING_GOES_QUIET_AFTER: Final = "5s"
+
 
 async def hold_guild(session: AsyncSession, guild_id: int) -> None:
     """Hold the guild's link lock until this transaction ends.
@@ -98,6 +107,26 @@ async def hold_stack(
     await session.execute(
         select(
             func.pg_advisory_xact_lock(ONE_STACK_AT_A_TIME, func.hashtext(f"{repository_id}#{key}"))
+        )
+    )
+
+
+async def hold_the_queue(session: AsyncSession) -> None:
+    """Be the only one choosing deliveries to lease until this transaction ends. Issue #215.
+
+    Which deliveries may be leased depends on which ones other workers hold, and two workers
+    choosing at once cannot see what the other is taking: each could lease one of two deliveries
+    about the same item. Taken in a statement of its own, before the lease, because a statement
+    sees the table as it was when it began: one that waited here itself would then choose from
+    what was there before the wait.
+    """
+    await session.execute(
+        select(
+            func.set_config("idle_in_transaction_session_timeout", CHOOSING_GOES_QUIET_AFTER, True),
+            # The first is silence between two statements. This one is an answer nobody reads: a
+            # batch of large bodies does not fit the socket, and sending it is not being idle.
+            func.set_config("tcp_user_timeout", CHOOSING_GOES_QUIET_AFTER, True),
+            func.pg_advisory_xact_lock(ONE_LEASE_AT_A_TIME, 0),
         )
     )
 

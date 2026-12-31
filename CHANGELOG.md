@@ -9996,3 +9996,64 @@ feature end to end rather than assuming a predecessor the file never recorded.
 - **Tests.** Two copies started together; the reader stopped, killed, and cut off part way through
   drafts, archived, deleted, converted and moved cards; a database that stops answering; and a move
   undone while the lead changes.
+
+## The queue keeps each item's deliveries in order
+
+- **Two workers could handle the deliveries of one pull request the wrong way round.** The queue
+  never gave one delivery to two workers, and promised nothing more. A comment handled before the
+  pull request it is on was there is ignored for good, and lines could land in the wrong order. One
+  worker runs today, so nobody has seen this. It is the first part of #215, which adds more.
+- **Now a worker leaves alone what another one has.** Each delivery is stored with what it is about:
+  the repository and number, or the account for an installation. While a worker holds a delivery
+  about an item, no other worker takes one about the same item.
+- **A failed delivery still holds nothing up.** It waits for its next attempt, and the ones behind
+  it go ahead, as before.
+- **A worker that lost a delivery can no longer finish it.** Where its lease ran out and another
+  worker took over, its late answer changes nothing, and the log says so.
+- **A delivery that was overtaken no longer puts back a repository's old name**, its visibility or
+  its owner. Its number is compared with the newest delivery applied to any item of the repository.
+- **A thread is no longer shut just after somebody reopened its item.** A line posted in a closed
+  item's thread shuts it again afterwards, and now waits up to 2 seconds for whoever is changing the
+  item, and looks again before it shuts.
+- **A stop hands back the delivery it cuts off too.** That one used to stay leased for up to 15
+  minutes, and now the item's later deliveries would have waited with it. A worker that could not
+  hand its deliveries back, because the database was away, does so before it takes any more.
+- **What gets slower with one worker.** Only this: when the process is killed outright, later
+  deliveries about the items it was on wait until its lease ends, up to 15 minutes. They used to go
+  ahead.
+- **For whoever deploys it.** Migration `0043` adds one empty column and fills nothing. The deploy
+  script does not roll back past a migration by itself. Two more database connections are allowed
+  for in the pool.
+- **Tests.** Three workers emptying one backlog; two choosing at the same moment; one frozen while
+  it chooses; one that outlived its lease; and a comment that arrives while another worker is still
+  opening its pull request's thread.
+
+## A process that only works through the queue
+
+- **One slow delivery held up every other one.** One worker handled them all, one after another. This
+  is the second part of #215, after the queue learned to keep each item's deliveries in order.
+- **Now extra processes can help.** `python -m shannon.worker` takes deliveries from the same queue.
+  It has no slash commands, web pages, boards, transcripts or reminders, and opens no live
+  connection to Discord. Nothing starts one for you yet.
+- **One process can handle several at once too.** `SHANNON_WORKER_CONCURRENCY`, from 1 to 4. The
+  default is 1, as before.
+- **A worker takes one delivery at a time**, not 10. With 10, the first worker took a whole burst and
+  the others found nothing.
+- **A worker that Discord does not let in costs nothing.** It takes no delivery before it is signed
+  in. When its token is reset it hands back what it has, counts no attempt and stops.
+- **A GitHub rate limit is waited out.** When GitHub says to wait 40 minutes, the delivery waits 40
+  minutes, up to an hour. It used to try again after seconds and use up its attempts. Comments and
+  reviews are still sent after 30 minutes, with less detail.
+- **A redraw no longer undoes a newer delivery.** One that came in while `/regenerate`, `/refresh` or
+  `/set_channel` was reading from GitHub could be written over: a merged pull request then showed as
+  open for good.
+- **A reopened thread no longer stays locked.** The bot now asks Discord before it decides that a
+  thread needs no change. Another process may have shut it a moment before.
+- **A cancelled worker ends even when the database is away.** It used to run on until the shutdown
+  gave up on it.
+- **`/health` says which kind of process answers**, in `role`. A worker answers `null` for `poller`,
+  `flusher` and `reminders`.
+- **For whoever deploys it.** No migration. Look at `SHANNON_WORKER_BATCH_SIZE` in the server's
+  `.env`: `.env.example` used to set 10. Change it to 1 or remove the line.
+- **Tests.** A worker process from the queue to a stand-in for Discord's API: a burst, a wrong token,
+  a token reset while it works, Discord down at the start, and the bot taken out of a server.

@@ -38,7 +38,7 @@
 # came up is the commit that was asked for and is answering healthy.
 #
 # It is deliberately NOT triggered by a push. A green push restarting a live bot with nobody
-# watching costs up to nine stalled deliveries and up to fifteen minutes of mirroring that
+# watching costs whatever delivery is in hand and up to fifteen minutes of mirroring its item that
 # silently does not happen, and the person who merged is the only one who knows whether now is a
 # good moment to spend that. What is automated here is the procedure, not the decision.
 #
@@ -1160,11 +1160,11 @@ leased_now() {
 
 # Wait for the queue to go quiet.
 #
-# A worker killed mid-batch leaves every delivery it has leased and not yet finished sitting in
-# PROCESSING until worker_lease_seconds (900) lapses: up to nine rows and up to fifteen minutes of
-# mirroring that silently does not happen. Waiting up to two minutes for the batch in hand to drain
-# is how that bill is avoided, and there is no other way to avoid it. Fails, with the count in
-# STILL_LEASED, if it does not drain and --force was not given.
+# A worker killed in the middle of a delivery leaves whatever it has leased sitting in PROCESSING
+# until worker_lease_seconds (900) lapses: that delivery, every later one about the same item, and
+# up to fifteen minutes of mirroring that silently does not happen. Waiting up to two minutes for
+# the work in hand to drain is how that bill is avoided, and there is no other way to avoid it. Fails, with the count in STILL_LEASED, if it does not drain and --force was not
+# given.
 STILL_LEASED=""
 wait_for_quiet() {
   local n deadline

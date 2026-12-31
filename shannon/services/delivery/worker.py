@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Protocol
 
 from shannon.config import Settings
+from shannon.discord_bot.errors import SignedOutError
 from shannon.domain.enums import DeliveryStatus
 from shannon.domain.errors import PermanentError, ShannonError
 from shannon.domain.json import JsonObject
+from shannon.github.errors import GitHubRateLimitError
 from shannon.github.webhooks.events import WebhookOutcome
 from shannon.services.delivery.queue import Delivery, DeliveryQueue
 from shannon.services.stopping import Readiness, ReadyCheck, StopSignal
@@ -51,18 +54,21 @@ class WorkerSettings:
     """
 
     poll_interval: timedelta = timedelta(seconds=2)
-    batch_size: int = 10
+    # One, so that several workers share a burst instead of the first one taking it whole.
+    batch_size: int = 1
     # Sixteen attempts is what those two hours cost; growth stops at the cap after the ninth.
     max_attempts: int = 16
     first_backoff: timedelta = timedelta(seconds=5)
     max_backoff: timedelta = timedelta(minutes=15)
     # Long enough for a whole batch of deliveries each running to the timeout: a lease that
-    # expires mid-batch lets a second replica take deliveries this one is still working.
+    # expires mid-batch lets a second replica take deliveries this one is still working. Also how
+    # long the later deliveries for an item wait when the worker holding one is killed outright.
     lease: timedelta = timedelta(minutes=15)
     # How long the first batch waits on Discord before going ahead without it. Long enough for a
     # slow login, short enough that a gateway which is never coming back does not take the queue
-    # with it. Deliberately not an environment knob.
-    gateway_wait: timedelta = timedelta(minutes=5)
+    # with it. Deliberately not an environment knob. None waits for as long as it takes, for a
+    # process that is of no use without Discord and has another one beside it that works on.
+    gateway_wait: timedelta | None = timedelta(minutes=5)
     delivery_timeout: timedelta = timedelta(seconds=60)
     retention: timedelta = timedelta(days=7)
     # A stringified exception can be enormous and `last_error` is read by a person. The
@@ -94,11 +100,38 @@ class WorkerSettings:
         return min(grown, self.max_backoff)
 
     def total_backoff(self) -> timedelta:
-        """How long a delivery is held before it is given up on."""
+        """How long a delivery is held before it is given up on, at least.
+
+        Longer where GitHub's rate limit asks for waits longer than the backoff's.
+        """
         return sum(
             (self.backoff_for(attempt) for attempt in range(self.max_attempts - 1)),
             timedelta(),
         )
+
+
+async def discord_answered(
+    stop: StopSignal, ready: ReadyCheck, *, within: timedelta | None
+) -> bool:
+    """Wait for Discord before the first batch. False once a stop was asked for instead.
+
+    A delivery leased before Discord is connected fails against a client with no session, spending
+    attempts on a problem that fixes itself.
+
+    The wait is bounded because the discord.py client reconnects for ever by design: a gateway
+    outage, blocked egress, or a handshake that never completes leaves `wait_until_ready()`
+    unfired, and the worker then leases and prunes nothing for the life of the process while
+    `/health` still reports it alive. With no `within` it waits for as long as it takes.
+    """
+    logger.info("waiting for Discord before working through the queue")
+    seconds = within.total_seconds() if within is not None else None
+    readiness = await stop.until_ready(ready, timeout=seconds)
+    if readiness is Readiness.STOPPED:
+        logger.info("asked to stop before Discord ever connected")
+        return False
+    if readiness is Readiness.TIMED_OUT:
+        logger.error("Discord has not connected after %.0fs, working the queue without it", seconds)
+    return True
 
 
 class DeliveryWorker:
@@ -114,12 +147,19 @@ class DeliveryWorker:
         dispatch: Dispatch,
         settings: WorkerSettings | None = None,
         links: SpentLinks | None = None,
+        *,
+        sweeps: bool = True,
     ) -> None:
         self._queue = queue
         self._dispatch = dispatch
         self._settings = settings or WorkerSettings()
         self._links = links
+        # Whether the hourly clear-out is this one's to do. One loop of a process is enough.
+        self._sweeps = sweeps
         self._stop = StopSignal()
+        # What is still leased here though nobody is working on it, because the database could not
+        # take it back at the time.
+        self._not_handed_back: Sequence[Delivery] = ()
 
     def stop(self) -> None:
         """Ask the worker to finish the delivery it is on and come back."""
@@ -129,8 +169,10 @@ class DeliveryWorker:
         """Work through one batch, returning how many deliveries were handled.
 
         Deliveries are handled one at a time in arrival order, so two events for the same item
-        keep their order.
+        keep their order. Two in two workers do as well: the lease gives a worker nothing about an
+        item another one holds a delivery for.
         """
+        await self._hand_back(self._not_handed_back)
         deliveries = await self._queue.lease(
             limit=self._settings.batch_size, lease_for=self._settings.lease
         )
@@ -139,7 +181,7 @@ class DeliveryWorker:
             if self._stop.requested:
                 # Anything not started is handed straight back, or it sits locked for the whole
                 # lease while the replacement process polls a queue that looks empty.
-                await self._queue.release(deliveries[index:])
+                await self._hand_back(deliveries[index:])
                 return index
             try:
                 await self._handle(delivery)
@@ -147,43 +189,56 @@ class DeliveryWorker:
                 # Only the queue write recording the outcome reaches here; a database that cannot
                 # take it leaves this delivery and every one behind it leased and PROCESSING
                 # until the lease runs out. Released from this one inclusive: `release` moves
-                # only rows still marked PROCESSING, so an outcome that did commit is left alone.
-                await self._queue.release(deliveries[index:])
+                # only rows still held under this lease, so an outcome that did commit is left
+                # alone.
+                await self._hand_back(deliveries[index:])
                 raise
             except asyncio.CancelledError:
-                # Cancelled mid-delivery: hand back the rest of the batch rather than let it sit
-                # out the lease. One cancel is delivered once, so this await is an ordinary one
-                # and the release is waited for to its end. The shield is for a second cancel,
-                # which ends the wait and leaves the release running; if the process ends before
-                # it finishes, those rows wait out the lease instead (#272).
-                await asyncio.shield(self._queue.release(deliveries[index + 1 :]))
+                # Cancelled mid-delivery: hand back the batch rather than let it sit out the lease,
+                # from this one inclusive. Its handler has already unwound, and while its row stays
+                # held every later delivery about the same item waits for it (#215). One cancel is
+                # delivered once, so this await is an ordinary one and the release is waited for to
+                # its end. The shield is for a second cancel, which ends the wait and leaves the
+                # release running; if the process ends before it finishes, those rows wait out the
+                # lease instead (#272). So do rows a database that is away cannot take back: that
+                # failure is only logged, or it would replace the cancel and the loop would run on.
+                try:
+                    await asyncio.shield(self._hand_back(deliveries[index:]))
+                except Exception:
+                    logger.exception("could not hand back what a cancelled worker still held")
                 raise
         return len(deliveries)
+
+    async def _hand_back(self, deliveries: Sequence[Delivery]) -> None:
+        """Give up the lease on these, or remember to before the next batch is taken.
+
+        A database that is away for a moment would otherwise leave them held for the whole lease by
+        a worker with nothing in hand, and everything behind them about the same items with them.
+        Trying again is harmless however late: `release` moves only what this lease still holds.
+
+        A cancel that lands here would undo the release part way, so the release is a task of its
+        own and is waited for to its end before the cancel goes on.
+        """
+        if not deliveries:
+            return
+        self._not_handed_back = deliveries
+        release = asyncio.ensure_future(self._queue.release(deliveries))
+        try:
+            await asyncio.shield(release)
+        except asyncio.CancelledError:
+            await asyncio.wait({release})
+            raise
+        self._not_handed_back = ()
 
     async def run_forever(self, wait_for_ready: ReadyCheck | None = None) -> None:
         """Work the queue until asked to stop.
 
-        `wait_for_ready` holds the first batch back until Discord is connected: a delivery leased
-        before that fails against a client with no session, spending attempts on a problem that
-        fixes itself.
-
-        That wait is bounded because the discord.py client reconnects for ever by design: a
-        gateway outage, blocked egress, or a handshake that never completes leaves
-        `wait_until_ready()` unfired, and the worker then leases and prunes nothing for the life
-        of the process while `/health` still reports it alive.
+        `wait_for_ready` holds the first batch back until Discord is connected.
         """
-        if wait_for_ready is not None:
-            logger.info("waiting for Discord before working through the queue")
-            gateway_wait = self._settings.gateway_wait.total_seconds()
-            readiness = await self._stop.until_ready(wait_for_ready, timeout=gateway_wait)
-            if readiness is Readiness.STOPPED:
-                logger.info("asked to stop before Discord ever connected")
-                return
-            if readiness is Readiness.TIMED_OUT:
-                logger.error(
-                    "Discord has not connected after %ss, working the queue without it",
-                    int(gateway_wait),
-                )
+        if wait_for_ready is not None and not await discord_answered(
+            self._stop, wait_for_ready, within=self._settings.gateway_wait
+        ):
+            return
 
         pruned_after = 0.0
         loop = asyncio.get_running_loop()
@@ -192,7 +247,7 @@ class DeliveryWorker:
             try:
                 handled = await self.run_once()
 
-                if loop.time() >= pruned_after:
+                if self._sweeps and loop.time() >= pruned_after:
                     # Rescheduled whatever happens: moving it only on success would retry a
                     # failing prune on every poll for as long as the failure lasts.
                     pruned_after = loop.time() + self._settings.prune_interval.total_seconds()
@@ -203,6 +258,11 @@ class DeliveryWorker:
                     await self._wait()
             except asyncio.CancelledError:
                 raise
+            except SignedOutError as error:
+                # The process is about to be stopped for it. Until then this takes the next
+                # delivery and hands it back, once a poll.
+                logger.warning("handed a delivery back: %s", error)
+                await self._wait()
             except Exception:
                 # A bad batch must not kill the loop, or every later delivery waits for a restart.
                 logger.exception("the delivery worker hit an error, carrying on")
@@ -243,12 +303,16 @@ class DeliveryWorker:
             )
         except asyncio.CancelledError:
             raise
+        except SignedOutError:
+            # Nothing was wrong with the delivery, so no attempt is counted: `run_once` hands it
+            # back for a process that is signed in.
+            raise
         except PermanentError as error:
             # A missing permission or a channel that cannot hold threads does not heal on its own.
             logger.error(
                 "delivery %s (%s) cannot be handled: %s",
                 delivery.delivery_id,
-                delivery.subject,
+                delivery.described,
                 error.message,
             )
             await self._queue.give_up(delivery, error=self._reason(error))
@@ -286,7 +350,7 @@ class DeliveryWorker:
             logger.error(
                 "giving up on delivery %s (%s) after %s attempts: %s",
                 delivery.delivery_id,
-                delivery.subject,
+                delivery.described,
                 attempts,
                 reason,
                 exc_info=trace,
@@ -295,10 +359,15 @@ class DeliveryWorker:
             return
 
         delay = self._settings.backoff_for(delivery.attempts)
+        if isinstance(error, GitHubRateLimitError):
+            # Asking again before then cannot succeed. It spends an attempt, and GitHub lengthens
+            # a secondary limit for requests made during one. Past the cap on the backoff where
+            # GitHub says so, since a primary limit can have most of an hour left to run.
+            delay = max(delay, timedelta(seconds=error.wait))
         logger.warning(
             "delivery %s (%s) failed (attempt %s), retrying in %ss: %s",
             delivery.delivery_id,
-            delivery.subject,
+            delivery.described,
             attempts,
             int(delay.total_seconds()),
             reason,

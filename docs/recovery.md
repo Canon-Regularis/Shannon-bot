@@ -87,9 +87,9 @@ Also worth knowing before a rebuild:
   Encrypt for a new one on its first start. Let's Encrypt limits how many identical certificates
   it issues per week ([rate limits](https://letsencrypt.org/docs/rate-limits/)), so do not
   delete the `caddy-data` or `caddy-config` volumes again and again while rebuilding.
-- **Run one copy only.** Two running copies both connect to Discord and both take work from the
-  same queue, and comments then post twice. Stop the old stack before starting a new one, even if
-  the old server is only partly alive.
+- **Run one copy only.** Two running copies both connect to Discord and both answer it. On two
+  servers each also has a database of its own, and comments then post twice. Stop the old stack
+  before starting a new one, even if the old server is only partly alive.
 
 ## 3. How to reach things
 
@@ -127,7 +127,8 @@ echo "SELECT status, count(*) FROM webhook_events GROUP BY status;" | docker com
 curl -s https://<host>/health
 ```
 
-It answers `healthy`, `database`, `worker`, `bot`, `poller`, `flusher`, `reminders` and `version`.
+It answers `healthy`, `database`, `worker`, `bot`, `poller`, `flusher`, `reminders`, `role` and
+`version`. `role` is `main` here: the proxy only reaches the main process.
 `healthy` is `database AND worker AND bot`, and it answers 503 when that is false. `version` is
 the commit running. `/health` proves that the database answers a query and that the tasks are
 running. It does **not** prove that the data is right or that the queue is moving
@@ -173,6 +174,11 @@ not connected to Discord unless given `--without-discord`
 
 **Settings:** a change to `.env` reaches the bot only when its container is recreated:
 `docker compose -f compose.prod.yaml up -d`. `docker compose restart` keeps the old values.
+
+**A worker process you started by hand** ([README](../README.md#worker-processes)) is touched by
+neither `up -d` nor `deploy.sh`. It keeps its old settings and its old build until you stop it,
+remove it and start it again. Do that wherever a step below runs `up -d` for a new setting or image.
+Around a deploy, stop and remove it before, and start it again after.
 
 ## 4. What each table holds and how to get it back
 
@@ -256,8 +262,9 @@ Signs:
 - Postgres itself logs errors about pages, checksums or files.
 
 1. **[manual]** Stop every writer, so nothing makes it worse:
-   `docker compose -f compose.prod.yaml stop app`. Webhooks now get 502 and are lost until
-   replayed ([section 8](#8-replaying-missed-deliveries)), so note the time.
+   `docker compose -f compose.prod.yaml stop app`, and any worker process you started by hand
+   (`docker stop -t 70 shannon-worker`). Webhooks now get 502 and are lost until replayed
+   ([section 8](#8-replaying-missed-deliveries)), so note the time.
 2. **[manual]** Take a copy of what is there before touching it, even if it is damaged:
 
    ```sh
@@ -541,8 +548,9 @@ To stay on the running build, do nothing more, and fix forward. To go back anywa
    `running` line; the `target` line is the build that failed. The running one is the
    one `.env` names, or the `version` from `/health` if `.env` names no commit.
 2. **[manual]** Stop the bot, so the newer code is not running while its schema is taken away:
-   `docker compose -f compose.prod.yaml stop app`. Note the time; webhooks get 502 from here
-   until step 7, and need replaying ([section 8](#8-replaying-missed-deliveries)).
+   `docker compose -f compose.prod.yaml stop app`, and any worker process you started by hand
+   (`docker stop -t 70 shannon-worker`). Note the time; webhooks get 502 from here until step 7, and
+   need replaying ([section 8](#8-replaying-missed-deliveries)).
 3. **[manual]** Take the copy in [scenario B](#b-the-database-is-corrupt-or-a-table-cannot-be-read)
    step 2.
 4. **[manual]** Find the newest revision the target has: the four digits after
@@ -698,8 +706,9 @@ name the new build.
 ### E. A credential leaked
 
 General rule for each: issue the new value, put it in `.env`, recreate the container with
-`docker compose -f compose.prod.yaml up -d`, then delete or revoke the old value. Expect a few
-seconds with no bot while the container restarts: webhooks in that window are lost until replayed
+`docker compose -f compose.prod.yaml up -d`, and any worker process you started by hand
+([section 3](#3-how-to-reach-things)), then delete or revoke the old value. Expect a few seconds
+with no bot while the container restarts: webhooks in that window are lost until replayed
 ([section 8](#8-replaying-missed-deliveries)).
 
 | Credential | What a holder can do | Rotate | What rotating breaks |
@@ -740,8 +749,9 @@ unhealthy (`bot: false`) for the whole outage, and the hourly check opens an iss
    either build, and exits 2 ([scenario D](#exit-2-could-not-roll-back)).
 2. **[manual]** If the outage will run past 2 hours, give deliveries longer before you lose them.
    Raise `SHANNON_WORKER_MAX_ATTEMPTS` (default 16; each extra attempt adds 15 minutes) in `.env`,
-   then `docker compose -f compose.prod.yaml up -d`. Do this **only while Discord's API still
-   answers** (the outage is the gateway only). A restarted bot logs in and registers its commands
+   then `docker compose -f compose.prod.yaml up -d`, and recreate any worker process you started by
+   hand ([section 3](#3-how-to-reach-things)), or it still gives up at the old number. Do this
+   **only while Discord's API still answers** (the outage is the gateway only). A restarted bot logs in and registers its commands
    through the API first. If the API is down, that fails, the process stops, and it restarts in a
    loop until the API is back. Then leave it running and replay failed deliveries afterwards.
 3. **[manual]** Afterwards: deliveries that failed anyway can be replayed for 3 days
@@ -752,8 +762,9 @@ unhealthy (`bot: false`) for the whole outage, and the hourly check opens an iss
 
 **GitHub is down.** Webhooks stop arriving, because GitHub sends them.
 
-- Deliveries already queued that need to read GitHub retry for up to 2 hours **[auto]**. Slash
-  commands that write to GitHub fail. The access check falls back to the Discord role alone.
+- Deliveries already queued that need to read GitHub retry for about 2 hours **[auto]**, longer
+  where a rate limit asks for longer waits. Slash commands that write to GitHub fail. The access
+  check falls back to the Discord role alone.
 - The board poller logs that it cannot read the board and carries on **[auto]**.
 - Captured conversations wait **[auto]**. A transcript GitHub cannot take while it is down or rate
   limiting is retried every 5 minutes, for as long as a delivery is (at least 30 minutes): about
@@ -784,7 +795,9 @@ dump loads: with the whole stack up, the bot would take deliveries and send ping
 against the old data. Load into an **empty** database: `pg_restore --clean` drops only what is in
 the dump, so a table a newer migration created would stay behind and stop the next upgrade.
 
-1. **[manual]** Stop the bot if it is running: `docker compose -f compose.prod.yaml stop app`.
+1. **[manual]** Stop the bot if it is running: `docker compose -f compose.prod.yaml stop app`, and
+   any worker process you started by hand (`docker stop -t 70 shannon-worker`). A worker left running
+   blocks step 4, and would work through the old data.
 2. **[manual]** Start only the database, and wait for it:
 
    ```sh

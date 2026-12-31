@@ -143,11 +143,6 @@ from shannon.services.workflow import WorkflowOutcome, WorkflowRefusedError
 
 logger = logging.getLogger(__name__)
 
-# The longest GitHub's own primary rate limit window runs, which resets hourly. A `retry-after`
-# past that is a header nobody meant, and sitting one out would take the feature off for the rest
-# of the day on the strength of a number nothing here can check.
-RATE_LIMIT_CEILING = 3600
-
 # How long to wait before reading a board that cannot be checked cheaply. Issue #189.
 #
 # The short interval is affordable because of one thing only: GitHub honours `If-None-Match` on
@@ -1071,7 +1066,7 @@ class ProjectPoller:
                 # for requests made during one.
                 # The longer of the two, so a header asking for no wait cannot talk the poller
                 # out of its own interval.
-                wait = max(wait, min(limit.retry_after or 0, RATE_LIMIT_CEILING))
+                wait = max(wait, limit.wait)
                 logger.warning(
                     "GitHub's rate limit is spent, waiting %ss before reading any board again",
                     int(wait),
@@ -1099,7 +1094,7 @@ class ProjectPoller:
         key = board_key(board)
         # The longer of the two, so a header asking for no wait cannot talk the poller out of its
         # interval, and a short limit cannot cut a big board's slow wait short.
-        wait = max(self._interval, min(limit.retry_after or 0, RATE_LIMIT_CEILING))
+        wait = max(self._interval, limit.wait)
         self._read_again_at[key] = max(self._read_again_at.get(key, 0.0), self._clock() + wait)
         logger.warning(
             "GitHub's rate limit is spent for board %s belonging to %r for %s, read with its "

@@ -44,7 +44,7 @@ from shannon.github.errors import (
 )
 from shannon.github.webhooks.events import REVIEW_DISMISSED, EventHandler, WebhookOutcome
 from shannon.services.locating import in_its_thread
-from shannon.services.review_threads import still_worth_waiting_for
+from shannon.services.review_threads import held_back_for
 from shannon.services.sync.announcements import ClaimedLine
 
 logger = logging.getLogger(__name__)
@@ -144,8 +144,8 @@ class DismissalLine:
         try:
             async with asyncio.timeout(self._read_within.total_seconds()):
                 return await self._listed(review)
-        except (GitHubUnavailableError, GitHubRateLimitError, TimeoutError):
-            if still_worth_waiting_for(review.dismissed_at, self._now()):
+        except (GitHubUnavailableError, GitHubRateLimitError, TimeoutError) as error:
+            if held_back_for(error, review.dismissed_at, self._now()):
                 raise
             logger.warning(
                 "GitHub could not say what review %s on %s#%s was before it was dismissed, and "

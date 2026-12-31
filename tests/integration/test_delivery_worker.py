@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import AsyncIterator, Mapping, Sequence
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 import pytest
@@ -12,9 +12,14 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from shannon.db.models import WebhookEvent
-from shannon.discord_bot.errors import DiscordPermissionError, DiscordUnreachableError
+from shannon.discord_bot.errors import (
+    DiscordPermissionError,
+    DiscordUnreachableError,
+    SignedOutError,
+)
 from shannon.domain.enums import DeliveryStatus
 from shannon.domain.json import JsonObject
+from shannon.github.errors import GitHubRateLimitError
 from shannon.github.webhooks.events import EventHandler, WebhookOutcome
 from shannon.github.webhooks.router import EventRouter
 from shannon.services.delivery.queue import Delivery, WebhookDeliveryQueue
@@ -184,6 +189,38 @@ async def test_a_delivery_waiting_on_its_backoff_is_left_alone(
     assert handler.calls == 1
 
 
+class TestARateLimitIsWaitedOut:
+    """GitHub says how long to leave it alone, and asking sooner spends an attempt for nothing."""
+
+    @pytest.mark.parametrize(
+        ("asked", "waits"),
+        [
+            pytest.param(2400, 2400, id="longer than the cap on the backoff"),
+            pytest.param(86_400, 3600, id="longer than any limit GitHub has"),
+            pytest.param(1, 5, id="shorter than the backoff"),
+            pytest.param(0, 5, id="no wait"),
+            pytest.param(None, 5, id="GitHub did not say"),
+        ],
+    )
+    async def test_the_longer_of_the_two_waits_is_the_one(
+        self, queue: WebhookDeliveryQueue, db_session: AsyncSession, asked: int | None, waits: int
+    ) -> None:
+        async def limited(
+            action: str, payload: Mapping[str, Any], arrived: int | None = None
+        ) -> WebhookOutcome:
+            raise GitHubRateLimitError("slow down", retry_after=asked)
+
+        await enqueue(queue, "delivery-a")
+        before = datetime.now(UTC)
+        await build_worker(queue, limited).run_once()
+
+        event = await stored(db_session, "delivery-a")
+        assert event.status == DeliveryStatus.PENDING
+        assert event.next_attempt_at is not None
+        waited = (event.next_attempt_at - before).total_seconds()
+        assert waits - 2 <= waited <= waits + 30
+
+
 async def test_attempts_running_out_gives_up_with_the_reason_recorded(
     queue: WebhookDeliveryQueue, db_session: AsyncSession
 ) -> None:
@@ -205,7 +242,7 @@ async def test_one_bad_delivery_does_not_hold_up_the_rest(
     queue: WebhookDeliveryQueue, db_session: AsyncSession
 ) -> None:
     handler = Exploding(failures=1)
-    worker = build_worker(queue, handler)
+    worker = build_worker(queue, handler, batch_size=2)
     await enqueue(queue, "bad")
     await enqueue(queue, "good")
 
@@ -254,6 +291,30 @@ async def test_deliveries_for_one_item_are_handled_in_order(
     assert [locked for _, locked in threads.shuts] == [True, False]
 
 
+async def test_two_workers_share_a_burst(
+    queue: WebhookDeliveryQueue, db_session: AsyncSession
+) -> None:
+    """Why the default is one at a time: a worker that takes the whole burst leaves the one beside
+    it nothing to do. Issue #215."""
+    both_busy = asyncio.Barrier(2)
+
+    async def once_the_other_is_busy(
+        action: str, payload: Mapping[str, Any], arrived: int | None = None
+    ) -> WebhookOutcome:
+        await asyncio.wait_for(both_busy.wait(), timeout=10)
+        return WebhookOutcome.PROCESSED
+
+    for number in (1, 2):
+        event = payloads.issue_event("opened", id=number, number=number)
+        await queue.enqueue(f"delivery-{number}", "issues", event)
+
+    workers = [build_worker(queue, once_the_other_is_busy) for _ in range(2)]
+
+    assert await asyncio.gather(*(worker.run_once() for worker in workers)) == [1, 1]
+    for number in (1, 2):
+        assert (await stored(db_session, f"delivery-{number}")).attempts == 0
+
+
 async def test_the_worker_takes_a_whole_batch_at_once(queue: WebhookDeliveryQueue) -> None:
     worker = build_worker(queue, Exploding(failures=0), batch_size=3)
     for index in range(5):
@@ -297,8 +358,49 @@ class TestErrorsRetryingCannotFix:
         assert await worker.run_once() == 0
 
 
+class TestBeingSignedOutOfDiscord:
+    """Issue #215. A worker whose token was reset says nothing about the deliveries it holds: the
+    main process may be signed in and well, and can handle every one of them."""
+
+    @staticmethod
+    async def signed_out(
+        action: str, payload: Mapping[str, Any], arrived: int | None = None
+    ) -> WebhookOutcome:
+        raise SignedOutError("Discord no longer accepts this process's token")
+
+    async def test_the_delivery_goes_back_without_costing_an_attempt(
+        self, queue: WebhookDeliveryQueue, db_session: AsyncSession
+    ) -> None:
+        await enqueue(queue, "delivery-a")
+
+        with pytest.raises(SignedOutError):
+            await build_worker(queue, self.signed_out).run_once()
+
+        event = await stored(db_session, "delivery-a")
+        assert (event.status, event.attempts) == (DeliveryStatus.PENDING, 0)
+        assert event.next_attempt_at is None, "the process that can handle it has to wait"
+        assert await build_worker(queue, Exploding(failures=0)).run_once() == 1
+
+    async def test_the_loop_says_so_in_one_line_and_does_not_spin(
+        self, queue: WebhookDeliveryQueue, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        await enqueue(queue, "delivery-a")
+        worker = build_worker(queue, self.signed_out, poll_interval=timedelta(hours=1))
+
+        with caplog.at_level(logging.WARNING, logger="shannon.services.delivery.worker"):
+            running = asyncio.create_task(worker.run_forever())
+            await until(lambda: "handed a delivery back" in caplog.text)
+            await asyncio.sleep(0.2)
+            worker.stop()
+            await asyncio.wait_for(running, timeout=5)
+
+        said = [r for r in caplog.records if r.name == "shannon.services.delivery.worker"]
+        assert len(said) == 1
+        assert said[0].exc_info is None
+
+
 class TestANoteThatArrivesTooEarly:
-    """A comment can be leased in the same batch as the event that opens the item's thread."""
+    """A comment can be handled right behind an event that failed to open the item's thread."""
 
     async def test_the_comment_is_retried_rather_than_dropped(
         self, client: DeliveryClient, threads: FakeThreadGateway, db_session: AsyncSession
@@ -308,10 +410,14 @@ class TestANoteThatArrivesTooEarly:
         await post(client, "issue_comment", payloads.issue_comment_event(), delivery="note")
 
         await client.worker.run_once()
+        await client.worker.run_once()
 
-        # The item's own sync failed, so the comment had nowhere to go yet. Both wait.
-        assert (await stored(db_session, "item")).status == DeliveryStatus.PENDING
-        assert (await stored(db_session, "note")).status == DeliveryStatus.PENDING
+        # The item's own sync failed, so the comment had nowhere to go yet. Both were tried, and
+        # both wait.
+        for delivery in ("item", "note"):
+            event = await stored(db_session, delivery)
+            assert event.status == DeliveryStatus.PENDING
+            assert event.attempts == 1
 
     async def test_the_comment_lands_once_the_thread_exists(
         self, client: DeliveryClient, threads: FakeThreadGateway, db_session: AsyncSession
@@ -360,7 +466,9 @@ class TestWhenTheQueueItselfFails:
             async def finish(self, delivery, status) -> None:
                 raise RuntimeError("the database went away")
 
-        worker = build_worker(RefusesToRecord(queue._sessionmaker), Exploding(failures=0))
+        worker = build_worker(
+            RefusesToRecord(queue._sessionmaker), Exploding(failures=0), batch_size=3
+        )
 
         # Still raised. Deciding whether to carry on belongs to `run_forever`, and a caller
         # running one batch at a time has to be able to see that the write did not land.
@@ -391,7 +499,7 @@ class TestStoppingCleanly:
             worker.stop()
             return WebhookOutcome.PROCESSED
 
-        worker = build_worker(queue, stop_after_one)
+        worker = build_worker(queue, stop_after_one, batch_size=4)
         for index in range(4):
             await enqueue(queue, f"delivery-{index}")
 
@@ -415,7 +523,7 @@ class TestStoppingCleanly:
             worker.stop()
             return WebhookOutcome.PROCESSED
 
-        worker = build_worker(queue, stop_at_once)
+        worker = build_worker(queue, stop_at_once, batch_size=2)
         await enqueue(queue, "first")
         await enqueue(queue, "second")
 
@@ -432,7 +540,7 @@ class TestStoppingCleanly:
             stopping.stop()
             return WebhookOutcome.PROCESSED
 
-        stopping = build_worker(queue, stop_at_once)
+        stopping = build_worker(queue, stop_at_once, batch_size=2)
         await enqueue(queue, "first")
         await enqueue(queue, "second")
         await stopping.run_once()
@@ -862,7 +970,7 @@ class TestBeingCancelledOutright:
             await asyncio.sleep(60)
             return WebhookOutcome.PROCESSED
 
-        worker = build_worker(queue, hang)
+        worker = build_worker(queue, hang, batch_size=4)
         for index in range(4):
             await enqueue(queue, f"delivery-{index}")
 
@@ -876,13 +984,51 @@ class TestBeingCancelledOutright:
         with pytest.raises(asyncio.CancelledError):
             await running
 
-        # The one in hand keeps its lease and waits it out; the untouched three come straight
-        # back, rather than sitting locked while the replacement process polls an empty queue.
-        # Read at once, because a cancelled worker waits for its hand-back to commit (#272).
-        for index in range(1, 4):
+        # The one in hand comes back with the untouched three, rather than sitting locked while the
+        # replacement process polls an empty queue: held, it would keep back every later delivery
+        # about its item as well (#215). Read at once, because a cancelled worker waits for its
+        # hand-back to commit (#272).
+        for index in range(4):
             event = await stored(db_session, f"delivery-{index}")
             assert event.status == DeliveryStatus.PENDING
-            assert event.attempts == 0, "a delivery nothing was tried on was charged an attempt"
+            assert event.attempts == 0, "a delivery nothing went wrong with was charged an attempt"
+
+    async def test_what_could_not_be_handed_back_is_before_the_next_batch(
+        self,
+        queue: WebhookDeliveryQueue,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Issue #215. The database goes away for both writes, and the worker lives on: without
+        this its item stands still for the whole lease, with nobody working on it."""
+        away = ["finish", "release"]
+        real = {name: getattr(queue, name) for name in away}
+
+        writes: list[str] = []
+
+        def fails_once(name: str) -> Any:
+            async def write(*args: Any) -> Any:
+                writes.append(name)
+                if name in away:
+                    away.remove(name)
+                    raise ConnectionError(f"no database for {name}")
+                return await real[name](*args)
+
+            return write
+
+        for name in tuple(away):
+            monkeypatch.setattr(queue, name, fails_once(name))
+        handler = Exploding(failures=0)
+        worker = build_worker(queue, handler)
+        await enqueue(queue, "delivery-0")
+        with pytest.raises(ConnectionError, match="release"):
+            await worker.run_once()
+
+        assert await worker.run_once() == 1
+        assert await worker.run_once() == 0
+
+        assert writes == ["finish", "release", "release", "finish"], "it went on handing it back"
+        assert (await stored(db_session, "delivery-0")).status == DeliveryStatus.PROCESSED
 
 
 class TestWhatGetsWrittenToLastError:

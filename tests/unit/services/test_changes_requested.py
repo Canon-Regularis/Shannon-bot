@@ -775,6 +775,15 @@ class TestWhenGitHubCannotBeReached:
         with pytest.raises(type(error)):
             await changes(github).answering(REVIEW)
 
+    async def test_a_rate_limit_holds_a_review_for_its_own_half_hour_at_most(self) -> None:
+        github = two_files()
+        github.error = GitHubRateLimitError("slow down", retry_after=3000)
+
+        with pytest.raises(GitHubRateLimitError) as raised:
+            await changes(github).answering(REVIEW)
+
+        assert raised.value.wait == review_threads.REPLY_WAITS_FOR_GITHUB.total_seconds()
+
     async def test_a_young_review_waits_for_a_read_that_runs_out_of_time(self) -> None:
         reviews = ChangesRequested(
             slow_files(),

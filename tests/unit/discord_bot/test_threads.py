@@ -775,7 +775,35 @@ class TestArchivedThreads:
         ]
         assert (existing.archived, existing.locked) == (True, True)
 
-    async def test_a_thread_already_shut_costs_no_call(self) -> None:
+    async def test_a_thread_another_process_shut_is_given_back(self) -> None:
+        """Issue #215. The cache hears from the gateway, and a worker may have shut the thread a
+        moment ago or while this connection was down. Taken at its word it would leave the thread
+        locked, with nothing ever coming to unlock it."""
+        client = client_with(thread(archived=False, locked=False))
+        as_it_is = thread(archived=True, locked=True)
+        client.fetch_channel.return_value = as_it_is
+
+        await DiscordThreadGateway(client).set_shut(thread_id=500, shut=False)
+
+        as_it_is.edit.assert_awaited_once_with(archived=False, locked=False)
+        client.get_channel.return_value.edit.assert_not_awaited()
+
+    async def test_a_thread_that_was_only_just_fetched_is_not_asked_about_twice(self) -> None:
+        client = client_with(None)
+        client.fetch_channel.return_value = thread(archived=True, locked=True)
+
+        await DiscordThreadGateway(client).set_shut(thread_id=500, shut=True)
+
+        client.fetch_channel.assert_awaited_once_with(500)
+
+    async def test_a_cached_thread_that_has_to_change_is_not_asked_about_first(self) -> None:
+        client = client_with(thread(archived=False, locked=False))
+
+        await DiscordThreadGateway(client).set_shut(thread_id=500, shut=True)
+
+        client.fetch_channel.assert_not_awaited()
+
+    async def test_a_thread_already_shut_is_not_edited(self) -> None:
         existing = thread(archived=True, locked=True)
         gateway = DiscordThreadGateway(client_with(existing))
 
@@ -783,7 +811,7 @@ class TestArchivedThreads:
 
         existing.edit.assert_not_awaited()
 
-    async def test_a_thread_already_open_costs_no_call(self) -> None:
+    async def test_a_thread_already_open_is_not_edited(self) -> None:
         existing = thread(archived=False, locked=False)
         gateway = DiscordThreadGateway(client_with(existing))
 
@@ -985,26 +1013,26 @@ class TestWhetherThisBotIsStillInTheServer:
     separates the two cases is whether the guild is there to be asked about.
     """
 
-    def test_a_server_it_is_in_is_answered_yes(self) -> None:
+    async def test_a_server_it_is_in_is_answered_yes(self) -> None:
         client = client_with(None)
         client.get_guild.return_value = stub_for(discord.Guild)
 
-        assert DiscordThreadGateway(client).is_in(guild_id=1) is True
+        assert await DiscordThreadGateway(client).is_in(guild_id=1) is True
 
-    def test_a_server_it_has_been_removed_from_is_answered_no(self) -> None:
+    async def test_a_server_it_has_been_removed_from_is_answered_no(self) -> None:
         client = client_with(None)
         client.get_guild.return_value = None
 
-        assert DiscordThreadGateway(client).is_in(guild_id=1) is False
+        assert await DiscordThreadGateway(client).is_in(guild_id=1) is False
 
-    def test_a_client_that_has_never_connected_is_not_asked(self) -> None:
+    async def test_a_client_that_has_never_connected_is_not_asked(self) -> None:
         """The same refusal every other call here makes. A client with nothing behind it answers
         the cache lookup with an attribute error several frames down, and a guild that cannot be
         looked up must not read as a guild the bot has been removed from."""
         client = client_with(None, ready=False)
 
         with pytest.raises(DiscordGatewayError):
-            DiscordThreadGateway(client).is_in(guild_id=1)
+            await DiscordThreadGateway(client).is_in(guild_id=1)
 
 
 class TestDeletingAThread:

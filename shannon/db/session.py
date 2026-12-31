@@ -10,20 +10,27 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.pool import NullPool
 
 # What the background work holds when all of it is busy: `LETTING_GO_AT_ONCE` thread deletions
-# and `TRANSCRIBING_AT_ONCE` transcriptions in `discord_bot.client`, then the delivery worker and
-# the project poller at two apiece - `ItemLock.held` keeps a connection for the length of the
-# block and the sync inside it opens its own - and the transcript flusher and the reminder sender,
-# which take no lock, at one apiece. Stated here as a literal because `db` is below `discord_bot`
-# and may not read it; `test_the_pool_covers_what_holds_it` is what holds the two in step.
+# and `TRANSCRIBING_AT_ONCE` transcriptions in `discord_bot.client`, then the project poller and the
+# reminder sender at two apiece - `ItemLock.held` keeps a connection for the length of the block and
+# the work inside it opens its own - the delivery worker at three, because a line about a merge
+# stack is said while `StackLock.held` keeps one more, and the transcript flusher, which takes no
+# lock, at one. Stated here as a literal because `db` is below `discord_bot`
+# and may not read it; `test_the_pool_covers_what_holds_it` is what holds the two in step. Each
+# further delivery worked on at once (`SHANNON_WORKER_CONCURRENCY`) adds three.
 #
 # Anyone raising a limit there has to raise this with it. Left unchanged, what runs out is the
 # webhook endpoint, which is the one caller GitHub will not wait for.
-BACKGROUND_CONNECTIONS = 2 + 8 + 2 + 2 + 1 + 1
+DELIVERY_CONNECTIONS = 3
+BACKGROUND_CONNECTIONS = 2 + 8 + 2 + 2 + DELIVERY_CONNECTIONS + 1
 
 # Slash commands and webhook deliveries on top of that, neither bounded by anything here. A
 # command that syncs takes two as well.
 SPARE_CONNECTIONS = 10
 BURST_CONNECTIONS = 10
+
+# A process that only works through the queue has nothing else to hold one. Two on top of what its
+# deliveries hold, for the hourly clear-out and a hand-back that has to be tried again. Issue #215.
+WORKER_SPARE_CONNECTIONS = 2
 
 # Under the ten seconds GitHub allows the endpoint, so a saturated pool answers 503 inside the
 # budget rather than timing out. GitHub retries neither on its own, so the delivery waits for
@@ -35,19 +42,44 @@ POOL_TIMEOUT_SECONDS = 5.0
 POOL_RECYCLE_SECONDS = 1800
 
 
-def build_engine(database_url: str, *, echo: bool = False) -> AsyncEngine:
+def build_engine(database_url: str, *, echo: bool = False, deliveries: int = 1) -> AsyncEngine:
     """Build the engine, saying which setting is wrong when the URL will not parse.
+
+    `deliveries` is how many are worked on at once, each with its own connections.
 
     SQLAlchemy's own message, "Could not parse SQLAlchemy URL from string ''", names nothing an
     operator can change; blank is usual, from `SHANNON_DATABASE_URL=` empty in a copied `.env`.
     """
+    further = DELIVERY_CONNECTIONS * (deliveries - 1)
+    return _pooled(
+        database_url,
+        echo=echo,
+        size=BACKGROUND_CONNECTIONS + further + SPARE_CONNECTIONS,
+        overflow=BURST_CONNECTIONS,
+    )
+
+
+def build_worker_engine(database_url: str, *, deliveries: int) -> AsyncEngine:
+    """The engine of a process that only works through the queue. Issue #215.
+
+    Small, because there can be several of these and one Postgres gives out a hundred connections
+    in all.
+    """
+    return _pooled(
+        database_url,
+        size=DELIVERY_CONNECTIONS * deliveries,
+        overflow=WORKER_SPARE_CONNECTIONS,
+    )
+
+
+def _pooled(database_url: str, *, size: int, overflow: int, echo: bool = False) -> AsyncEngine:
     try:
         return create_async_engine(
             database_url,
             echo=echo,
             pool_pre_ping=True,
-            pool_size=BACKGROUND_CONNECTIONS + SPARE_CONNECTIONS,
-            max_overflow=BURST_CONNECTIONS,
+            pool_size=size,
+            max_overflow=overflow,
             pool_timeout=POOL_TIMEOUT_SECONDS,
             pool_recycle=POOL_RECYCLE_SECONDS,
         )

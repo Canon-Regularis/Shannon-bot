@@ -53,7 +53,7 @@ def parse_check_suite_event(action: str, payload: JsonObject) -> CheckSuiteEvent
         logger.warning("check_suite.%s arrived without a head commit", action)
         return None
 
-    numbers = _pull_request_numbers(suite.get("pull_requests"))
+    numbers = pull_request_numbers(suite.get("pull_requests"))
     if not numbers:
         # Ordinary rather than a fault: a push to a branch with no pull request open, a push to
         # the default branch, or a fork.
@@ -79,10 +79,11 @@ def heads_a_pull_request(payload: JsonObject) -> bool:
     pull requests in it is dropped whatever else is wrong with it.
     """
     suite = payload.get("check_suite")
-    return is_json_object(suite) and bool(_pull_request_numbers(suite.get("pull_requests")))
+    return is_json_object(suite) and bool(pull_request_numbers(suite.get("pull_requests")))
 
 
-def _pull_request_numbers(payload: object) -> tuple[int, ...]:
+def pull_request_numbers(payload: object) -> tuple[int, ...]:
+    """The numbers in a check suite's `pull_requests`, each once, in the order GitHub gives them."""
     if not is_json_list(payload):
         return ()
     found: list[int] = []

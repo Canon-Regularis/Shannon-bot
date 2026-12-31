@@ -5,14 +5,16 @@ import json
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from shannon.db.models import WebhookEvent
 from shannon.db.stores.webhook_events import WebhookEventStore
 from shannon.domain.enums import DeliveryStatus
 from shannon.domain.json import JsonObject, is_json_object
+from shannon.github.webhooks.subjects import subject_of
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +28,8 @@ class Delivery:
     event_type: str
     payload: JsonObject
     attempts: int
+    # When the lease it was taken under ends, which is also what shows it is still that lease.
+    held_until: datetime
 
     @property
     def action(self) -> str | None:
@@ -33,8 +37,11 @@ class Delivery:
         return action if isinstance(action, str) else None
 
     @property
-    def subject(self) -> str:
-        """What this delivery is about, for a log line somebody has to act on."""
+    def described(self) -> str:
+        """What this delivery is about, for a log line somebody has to act on.
+
+        Not the row's `subject`, which says the same for the lease and is no use to a reader.
+        """
         repository = self.payload.get("repository")
         full_name = repository.get("full_name") if is_json_object(repository) else None
         name = full_name if isinstance(full_name, str) else None
@@ -47,8 +54,8 @@ class Delivery:
                 break
 
         where = f"{name}#{number}" if name and number else name
-        described = f"{self.event_type}.{self.action}" if self.action else self.event_type
-        return f"{described} {where}" if where else described
+        event = f"{self.event_type}.{self.action}" if self.action else self.event_type
+        return f"{event} {where}" if where else event
 
 
 class DeliveryInbox(Protocol):
@@ -80,6 +87,19 @@ class DeliveryQueue(Protocol):
     async def prune(self, *, keep_for: timedelta) -> int: ...
 
 
+def _leased(row: WebhookEvent) -> Delivery:
+    # The lease has just written it, which the checker cannot know.
+    assert row.locked_until is not None
+    return Delivery(
+        id=row.id,
+        delivery_id=row.github_delivery_id,
+        event_type=row.event_type,
+        payload=row.payload or {},
+        attempts=row.attempts,
+        held_until=row.locked_until,
+    )
+
+
 class WebhookDeliveryQueue:
     """The delivery queue, backed by `webhook_events`.
 
@@ -98,6 +118,7 @@ class WebhookDeliveryQueue:
                 event_type=event_type,
                 payload_hash=hashlib.sha256(body).hexdigest(),
                 payload=payload,
+                subject=subject_of(event_type, payload),
             )
         if not accepted:
             logger.info("delivery %s already seen, skipping", delivery_id)
@@ -108,32 +129,43 @@ class WebhookDeliveryQueue:
             rows = await WebhookEventStore(session).lease(limit=limit, lease_for=lease_for)
             # Copied out while the session is open: the caller works on these long after the
             # leasing transaction has closed.
-            return [
-                Delivery(
-                    id=row.id,
-                    delivery_id=row.github_delivery_id,
-                    event_type=row.event_type,
-                    payload=row.payload or {},
-                    attempts=row.attempts,
-                )
-                for row in rows
-            ]
+            return [_leased(row) for row in rows]
 
     async def release(self, deliveries: Sequence[Delivery]) -> None:
         async with self._sessionmaker() as session, session.begin():
-            await WebhookEventStore(session).release([delivery.id for delivery in deliveries])
+            await WebhookEventStore(session).release(
+                [(delivery.id, delivery.held_until) for delivery in deliveries]
+            )
 
     async def finish(self, delivery: Delivery, status: DeliveryStatus) -> None:
         async with self._sessionmaker() as session, session.begin():
-            await WebhookEventStore(session).finish(delivery.id, status)
+            recorded = await WebhookEventStore(session).finish(
+                delivery.id, status, held_until=delivery.held_until
+            )
+        self._note(delivery, recorded)
 
     async def retry_later(self, delivery: Delivery, *, error: str, delay: timedelta) -> None:
         async with self._sessionmaker() as session, session.begin():
-            await WebhookEventStore(session).retry_later(delivery.id, error=error, delay=delay)
+            recorded = await WebhookEventStore(session).retry_later(
+                delivery.id, held_until=delivery.held_until, error=error, delay=delay
+            )
+        self._note(delivery, recorded)
 
     async def give_up(self, delivery: Delivery, *, error: str) -> None:
         async with self._sessionmaker() as session, session.begin():
-            await WebhookEventStore(session).give_up(delivery.id, error=error)
+            recorded = await WebhookEventStore(session).give_up(
+                delivery.id, held_until=delivery.held_until, error=error
+            )
+        self._note(delivery, recorded)
+
+    def _note(self, delivery: Delivery, recorded: bool) -> None:
+        if not recorded:
+            logger.warning(
+                "delivery %s (%s) was no longer held by this worker, so its outcome was not "
+                "recorded: the lease ran out, and another worker may have it",
+                delivery.delivery_id,
+                delivery.described,
+            )
 
     async def prune(self, *, keep_for: timedelta) -> int:
         async with self._sessionmaker() as session, session.begin():

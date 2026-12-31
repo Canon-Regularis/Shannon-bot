@@ -861,6 +861,37 @@ class TestASyncThatMovedNothing:
         assert f"{REPO.full_name}#{snapshot.number} could not be moved" in caplog.text
 
 
+class TestADeliveryThatLandsWhileGitHubIsAnswering:
+    async def test_a_close_is_not_undone(
+        self,
+        registered: Repository,
+        db_session: AsyncSession,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        threads: FakeThreadGateway,
+    ) -> None:
+        """Issue #215. Both carry the same second. The thread stays where it is, and the next run
+        moves it."""
+        at = datetime(2026, 8, 11, 10, tzinfo=UTC)
+        opened = an_issue(updated_at=at)
+        old = await strand_an_issue(db_sessionmaker, threads, opened)
+        await remap(db_session, registered, ObjectType.ISSUE, channel_id=NEW)
+
+        class _ClosedWhileAnswering(FakeGitHubClient):
+            async def get_issue(self, owner, name, number):
+                closed = replace(opened, state="closed")
+                deliveries = build_item_sync(db_sessionmaker, threads, IssuePolicy())
+                assert (await deliveries.sync(closed, arrived=11)).synced
+                return opened
+
+        outcome = await relocation_with(
+            db_sessionmaker, threads, _ClosedWhileAnswering(repositories={KEY: REPO})
+        ).relocate(guild_id=1, object_type=ObjectType.ISSUE, channel_id=NEW)
+
+        assert (outcome.moved, outcome.failed, outcome.left) == (0, 1, 1)
+        row = await row_for(db_session, opened.number)
+        assert (row.github_state, row.discord_thread_id) == ("closed", old)
+
+
 class TestARepositoryRenamedAway:
     async def test_a_name_somebody_else_holds_now_is_refused_and_nothing_written(
         self,

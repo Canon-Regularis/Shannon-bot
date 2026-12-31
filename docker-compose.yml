@@ -71,11 +71,12 @@ services:
     # (`CLOSE_SECONDS`). That is 57 seconds at worst, and a test holds this above whatever the
     # code adds up to.
     #
-    # Killed before that finishes, the worker never hands back the rest of its leased batch, so
-    # up to nine other deliveries sit PROCESSING until their fifteen minute lease lapses. The
-    # replacement process polls a queue that looks empty and those items get no thread for a
-    # quarter of an hour, with nothing in either log saying why. Docker Desktop is worse than
-    # the documented default: it stops containers after about one and a half seconds.
+    # Killed before that finishes, the worker never hands back the delivery it holds, or the rest
+    # of the batch if `SHANNON_WORKER_BATCH_SIZE` is above 1. It sits PROCESSING until its fifteen
+    # minute lease lapses, and later ones about the same item wait behind it. The replacement
+    # process polls a queue that looks empty and the item gets no thread for a quarter of an hour,
+    # with nothing in either log saying why. Docker Desktop is worse than the documented default: it stops
+    # containers after about one and a half seconds.
     stop_grace_period: 70s
 
 volumes:

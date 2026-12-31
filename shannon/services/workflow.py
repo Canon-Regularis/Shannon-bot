@@ -1094,7 +1094,9 @@ class ItemWorkflow:
             return _Lock(
                 locked=False,
                 refused=True,
-                permanent=isinstance(error, PermanentError) and self._threads.is_in(guild_id),
+                permanent=(
+                    isinstance(error, PermanentError) and await self._threads.is_in(guild_id)
+                ),
             )
         return _Lock(locked=locked)
 

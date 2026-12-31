@@ -1102,6 +1102,38 @@ class TestRedrawingWhatAlreadyHasAThread:
 
         assert (outcome.redrawn, outcome.redraws_failed) == (1, 0)
 
+    async def test_a_merge_delivered_since_the_listing_is_not_undone(
+        self,
+        registered: Repository,
+        db_session: AsyncSession,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        threads: FakeThreadGateway,
+    ) -> None:
+        """Issue #215. GitHub stamps items to the second, so the listing can carry the same time as
+        the merge that came after it. Nothing would ever put it right: a merged pull request sends
+        no further event."""
+        at = datetime(2026, 8, 11, 10, tzinfo=UTC)
+        listed = a_pull_request(7, updated_at=at)
+        deliveries = build_item_sync(db_sessionmaker, threads, PullRequestPolicy())
+        thread_id = (await deliveries.sync(listed, arrived=10)).thread_id
+        assert thread_id is not None
+
+        class _MergedWhileListing(FakeGitHubClient):
+            async def list_open_pull_requests(self, repository):
+                merged = replace(listed, state="closed", merged=True)
+                assert (await deliveries.sync(merged, arrived=11)).synced
+                return [listed]
+
+        github = _MergedWhileListing(repositories={FULL_NAME.lower(): REPO})
+        outcome = await refresh_with(db_sessionmaker, threads, github).refresh(
+            guild_id=1, scope=RefreshScope.PULL_REQUESTS
+        )
+
+        assert (outcome.redrawn, outcome.redraws_failed) == (1, 0)
+        state = await db_session.scalar(select(TrackedItem.github_state))
+        assert state == "merged"
+        assert threads.threads[thread_id].locked is True
+
     async def test_no_channel_left_to_redraw_into_ends_the_run(
         self,
         registered: Repository,

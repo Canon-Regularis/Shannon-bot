@@ -51,7 +51,13 @@ CANCEL_GRACE_SECONDS = 12.0
 CLOSE_SECONDS = 5.0
 
 
-class ProcessParts(Protocol):
+class ClosesDown(Protocol):
+    """The wiring once every loop is over: one thing left to close."""
+
+    async def aclose(self) -> None: ...
+
+
+class ProcessParts(ClosesDown, Protocol):
     """What owning the process needs of the wiring, and nothing else.
 
     Container satisfies this by shape, so starting and stopping does not depend on the
@@ -63,7 +69,7 @@ class ProcessParts(Protocol):
     @property
     def engine(self) -> AsyncEngine: ...
     @property
-    def worker(self) -> RunsDeliveries: ...
+    def workers(self) -> RunsDeliveries: ...
     @property
     def poller(self) -> PollsABoard: ...
     @property
@@ -75,11 +81,9 @@ class ProcessParts(Protocol):
     @property
     def verification(self) -> GitHubIdentityVerification | None: ...
 
-    async def aclose(self) -> None: ...
-
 
 class RunsDeliveries(Protocol):
-    """The delivery worker as the lifespan sees it."""
+    """The delivery workers as the lifespan sees them: one thing to start and to stop."""
 
     async def run_forever(self, wait_for_ready: ReadyCheck | None = None) -> None: ...
 
@@ -168,6 +172,19 @@ async def require_database(engine: AsyncEngine) -> None:
         await connection.execute(text("SELECT 1 FROM alembic_version LIMIT 1"))
 
 
+async def prove_the_database(engine: AsyncEngine) -> None:
+    """`require_database`, saying what to look at when it does not."""
+    try:
+        await require_database(engine)
+    except Exception as error:
+        logger.error(
+            "cannot reach the database, or it has never been migrated: %s. "
+            "Check SHANNON_DATABASE_URL and run `alembic upgrade head`.",
+            why(error),
+        )
+        raise
+
+
 def gateway_ready(bot: Gateway, bot_task: asyncio.Task[None]) -> ReadyCheck:
     """Wait for the gateway, and give up if the bot stops trying to reach it.
 
@@ -242,7 +259,7 @@ async def _start(
     else:
         logger.warning("SHANNON_DISCORD_TOKEN is not set, running without the bot")
 
-    worker_task = watch("delivery worker", container.worker.run_forever(ready), shutdown, halt)
+    worker_task = watch("delivery worker", container.workers.run_forever(ready), shutdown, halt)
     flusher_task = watch("transcript flusher", container.flusher.run_forever(), shutdown)
 
     # Starting a task that returns at once would have the done callback report the poller as
@@ -287,10 +304,17 @@ async def _close(
     # for the whole lease. A comment half sent may land with nothing recording that it did, and the
     # batch would then publish twice. A reminder cut off between Discord taking it and its row
     # going is sent a second time once the claim lapses.
-    container.worker.stop()
+    container.workers.stop()
     container.poller.stop()
     container.flusher.stop()
     container.reminders.stop()
+    await wind_down(bot, container, settings, tasks)
+
+
+async def wind_down(
+    bot: Gateway, container: ClosesDown, settings: Settings, tasks: ProcessTasks
+) -> None:
+    """Wait for the loops, which have been asked to stop, then close what they were using."""
     # Before the gateway closes, since what they are finishing may still have to reach it.
     await stop(
         tasks.loops(),
@@ -311,15 +335,7 @@ def build_lifespan(
 ) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
-        try:
-            await require_database(container.engine)
-        except Exception as error:
-            logger.error(
-                "cannot reach the database, or it has never been migrated: %s. "
-                "Check SHANNON_DATABASE_URL and run `alembic upgrade head`.",
-                why(error),
-            )
-            raise
+        await prove_the_database(container.engine)
 
         probes = build_probe_engine(container.engine)
         # The OAuth routes read this off app state: they are entered from outside the process
