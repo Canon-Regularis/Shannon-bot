@@ -24,6 +24,12 @@ class GitHubAuthError(GitHubError):
     """The token is missing, expired, or lacks the scope for this call."""
 
 
+# The longest GitHub's own primary rate limit window runs, which resets hourly. A `retry-after`
+# past that is a header nobody meant, and sitting one out would hold the work back for the rest of
+# the day on the strength of a number nothing here can check.
+RATE_LIMIT_CEILING = 3600
+
+
 class GitHubRateLimitError(GitHubError):
     """GitHub answered, and asked for a wait before it will answer again.
 
@@ -33,6 +39,11 @@ class GitHubRateLimitError(GitHubError):
     def __init__(self, message: str, *, retry_after: int | None = None) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+
+    @property
+    def wait(self) -> int:
+        """How long to leave GitHub alone, in seconds: what it asked for, within reason, or 0."""
+        return min(self.retry_after or 0, RATE_LIMIT_CEILING)
 
 
 class GitHubRefusedError(GitHubError):

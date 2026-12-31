@@ -752,8 +752,8 @@ unhealthy (`bot: false`) for the whole outage, and the hourly check opens an iss
 
 **GitHub is down.** Webhooks stop arriving, because GitHub sends them.
 
-- Deliveries already queued that need to read GitHub retry for up to 2 hours **[auto]**. Slash
-  commands that write to GitHub fail. The access check falls back to the Discord role alone.
+- Deliveries already queued that need to read GitHub retry for about 2 hours **[auto]**, longer
+  where a rate limit asks for longer waits. Slash commands that write to GitHub fail. The access check falls back to the Discord role alone.
 - The board poller logs that it cannot read the board and carries on **[auto]**.
 - Captured conversations wait **[auto]**. A transcript GitHub cannot take while it is down or rate
   limiting is retried every 5 minutes, for as long as a delivery is (at least 30 minutes): about

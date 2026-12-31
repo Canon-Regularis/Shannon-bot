@@ -197,7 +197,8 @@ where each step lives in the code.
    `subject`, stored with it ([subjects.py](shannon/github/webhooks/subjects.py)). One worker
    chooses at a time, under an advisory lock that lasts as long as the choosing. After a failure
    the worker waits and tries again. The wait grows from 5 seconds up to 15 minutes, for 16
-   attempts in all: about two hours. The worker drops a `PermanentError` at once.
+   attempts in all: about two hours. Where GitHub's rate limit asks for a longer wait, the worker
+   waits that long, up to an hour. The worker drops a `PermanentError` at once.
 5. **Parse it.** A parser in [github/webhooks/](shannon/github/webhooks/) turns the payload into a
    frozen snapshot from [domain/models.py](shannon/domain/models.py). The REST client makes the
    same snapshots, so a webhook and a command can share one sync service.

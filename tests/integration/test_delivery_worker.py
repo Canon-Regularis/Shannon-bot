@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import AsyncIterator, Mapping, Sequence
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 import pytest
@@ -15,6 +15,7 @@ from shannon.db.models import WebhookEvent
 from shannon.discord_bot.errors import DiscordPermissionError, DiscordUnreachableError
 from shannon.domain.enums import DeliveryStatus
 from shannon.domain.json import JsonObject
+from shannon.github.errors import GitHubRateLimitError
 from shannon.github.webhooks.events import EventHandler, WebhookOutcome
 from shannon.github.webhooks.router import EventRouter
 from shannon.services.delivery.queue import Delivery, WebhookDeliveryQueue
@@ -182,6 +183,38 @@ async def test_a_delivery_waiting_on_its_backoff_is_left_alone(
 
     assert await worker.run_once() == 0
     assert handler.calls == 1
+
+
+class TestARateLimitIsWaitedOut:
+    """GitHub says how long to leave it alone, and asking sooner spends an attempt for nothing."""
+
+    @pytest.mark.parametrize(
+        ("asked", "waits"),
+        [
+            pytest.param(2400, 2400, id="longer than the cap on the backoff"),
+            pytest.param(86_400, 3600, id="longer than any limit GitHub has"),
+            pytest.param(1, 5, id="shorter than the backoff"),
+            pytest.param(0, 5, id="no wait"),
+            pytest.param(None, 5, id="GitHub did not say"),
+        ],
+    )
+    async def test_the_longer_of_the_two_waits_is_the_one(
+        self, queue: WebhookDeliveryQueue, db_session: AsyncSession, asked: int | None, waits: int
+    ) -> None:
+        async def limited(
+            action: str, payload: Mapping[str, Any], arrived: int | None = None
+        ) -> WebhookOutcome:
+            raise GitHubRateLimitError("slow down", retry_after=asked)
+
+        await enqueue(queue, "delivery-a")
+        before = datetime.now(UTC)
+        await build_worker(queue, limited).run_once()
+
+        event = await stored(db_session, "delivery-a")
+        assert event.status == DeliveryStatus.PENDING
+        assert event.next_attempt_at is not None
+        waited = (event.next_attempt_at - before).total_seconds()
+        assert waits - 2 <= waited <= waits + 30
 
 
 async def test_attempts_running_out_gives_up_with_the_reason_recorded(

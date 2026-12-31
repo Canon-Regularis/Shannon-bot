@@ -11,6 +11,7 @@ from shannon.config import Settings
 from shannon.domain.enums import DeliveryStatus
 from shannon.domain.errors import PermanentError, ShannonError
 from shannon.domain.json import JsonObject
+from shannon.github.errors import GitHubRateLimitError
 from shannon.github.webhooks.events import WebhookOutcome
 from shannon.services.delivery.queue import Delivery, DeliveryQueue
 from shannon.services.stopping import Readiness, ReadyCheck, StopSignal
@@ -96,7 +97,10 @@ class WorkerSettings:
         return min(grown, self.max_backoff)
 
     def total_backoff(self) -> timedelta:
-        """How long a delivery is held before it is given up on."""
+        """How long a delivery is held before it is given up on, at least.
+
+        Longer where GitHub's rate limit asks for waits longer than the backoff's.
+        """
         return sum(
             (self.backoff_for(attempt) for attempt in range(self.max_attempts - 1)),
             timedelta(),
@@ -326,6 +330,11 @@ class DeliveryWorker:
             return
 
         delay = self._settings.backoff_for(delivery.attempts)
+        if isinstance(error, GitHubRateLimitError):
+            # Asking again before then cannot succeed. It spends an attempt, and GitHub lengthens
+            # a secondary limit for requests made during one. Past the cap on the backoff where
+            # GitHub says so, since a primary limit can have most of an hour left to run.
+            delay = max(delay, timedelta(seconds=error.wait))
         logger.warning(
             "delivery %s (%s) failed (attempt %s), retrying in %ss: %s",
             delivery.delivery_id,

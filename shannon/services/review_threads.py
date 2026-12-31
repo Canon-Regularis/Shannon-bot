@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -71,6 +72,20 @@ def still_worth_waiting_for(created_at: datetime | None, now: datetime) -> bool:
     if created_at is None:
         return False
     return now - created_at < REPLY_WAITS_FOR_GITHUB
+
+
+def held_back_for(error: Exception, created_at: datetime | None, now: datetime) -> bool:
+    """Whether to hold a note written at `created_at` back because of `error`, and until when.
+
+    The worker waits out a rate limit for as long as GitHub asks, which can be an hour. A note
+    waits for nothing past its own time, so the wait on the error is cut to what is left of it.
+    """
+    if created_at is None or not still_worth_waiting_for(created_at, now):
+        return False
+    if isinstance(error, GitHubRateLimitError):
+        left = created_at + REPLY_WAITS_FOR_GITHUB - now
+        error.retry_after = min(error.wait, math.ceil(left.total_seconds()))
+    return True
 
 
 def everyone_it_answers(
@@ -152,8 +167,8 @@ class ReviewThreads:
         try:
             async with asyncio.timeout(self._read_within.total_seconds()):
                 thread = await self._github.list_review_comments(note.repository, note.item_number)
-        except (GitHubUnavailableError, GitHubRateLimitError, TimeoutError):
-            if still_worth_waiting_for(note.created_at, self._now()):
+        except (GitHubUnavailableError, GitHubRateLimitError, TimeoutError) as error:
+            if held_back_for(error, note.created_at, self._now()):
                 raise
             logger.warning(
                 "GitHub could not list the inline comments on %s#%s and the reply there is too "

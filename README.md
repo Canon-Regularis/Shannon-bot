@@ -489,6 +489,9 @@ not change them back.
 - A failure that can heal reschedules the whole delivery, until the attempts run out
   (`SHANNON_WORKER_MAX_ATTEMPTS`, 16 by default). So every step is written to be repeatable:
   upserts rather than inserts, compare-and-swap on the thread pointer, claims taken before posting.
+- A GitHub rate limit is waited out for as long as GitHub asks, up to an hour, where that is longer
+  than the backoff. A comment or review that waits for GitHub is still sent after 30 minutes, with
+  less detail.
 - A failure that cannot heal, such as a missing permission or a channel that cannot hold threads,
   is given up at once.
 
@@ -1119,8 +1122,8 @@ for a fixed time, so no other worker takes them.
 | --- | --- | --- |
 | `SHANNON_WORKER_POLL_SECONDS` | `2.0` | How often an empty queue is checked |
 | `SHANNON_WORKER_BATCH_SIZE` | `10` | How many deliveries one lease claims |
-| `SHANNON_WORKER_MAX_ATTEMPTS` | `16` | Roughly two hours of backoff before a delivery is dropped. A transcript GitHub cannot take while it is down is held for the same window, and at least 30 minutes |
-| `SHANNON_WORKER_MAX_BACKOFF_SECONDS` | `900.0` | Cap on the doubling delay between attempts |
+| `SHANNON_WORKER_MAX_ATTEMPTS` | `16` | Roughly two hours of backoff before a delivery is dropped, longer where GitHub's rate limit asks for longer waits. A transcript GitHub cannot take while it is down is held for the same window, and at least 30 minutes |
+| `SHANNON_WORKER_MAX_BACKOFF_SECONDS` | `900.0` | Cap on the doubling delay between attempts. A GitHub rate limit can ask for longer, up to an hour |
 | `SHANNON_WORKER_LEASE_SECONDS` | `900.0` | How long a leased delivery is held. When a worker is killed outright, later deliveries about the same item wait this long too |
 | `SHANNON_WORKER_DELIVERY_TIMEOUT_SECONDS` | `60.0` | Deadline on one delivery |
 | `SHANNON_WORKER_SHUTDOWN_GRACE_SECONDS` | `5.0` | How long shutdown waits for the work in hand, once for each loop it stops. At `0` the loops are cancelled at once. Four loops wait in turn, so if you raise it, raise `stop_grace_period` in the compose file by four times as much |
