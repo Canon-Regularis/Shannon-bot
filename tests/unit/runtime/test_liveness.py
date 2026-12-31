@@ -251,6 +251,27 @@ class TestWhetherTheBackgroundWorkIsAlive:
         assert reporting_on(process(bot=await died()), lambda: True).bot_connected() is False
 
 
+class TestAProcessThatOnlyWorksTheQueue:
+    """Issue #215. It runs no poller, no flusher and no sender, and says none of them is well."""
+
+    async def test_it_answers_for_what_it_runs_and_for_nothing_else(self) -> None:
+        tasks = ProcessTasks(
+            worker_task=alive(),
+            bot_task=alive(),
+            poller_task=None,
+            flusher_task=None,
+            reminders_task=None,
+        )
+        liveness = ProcessLiveness(FakeEngine(), tasks, lambda: True, role="worker")
+
+        assert liveness.worker_running() is True
+        assert liveness.bot_connected() is True
+        assert liveness.poller_running() is None
+        assert liveness.flusher_running() is None
+        assert liveness.reminders_running() is None
+        assert tasks.loops() == (tasks.worker_task,)
+
+
 class TestSayingWhyItIsUnreachable:
     """The health log is the only place a runtime outage is explained.
 

@@ -362,7 +362,7 @@ class TestATaskThatDies:
     ) -> None:
         """Webhooks still mirror everything, so stopping the process over one is worse."""
 
-        def reported() -> dict[str, bool]:
+        def reported() -> dict[str, bool | None]:
             return {
                 "worker": process.liveness.worker_running(),
                 "poller": process.liveness.poller_running(),

@@ -43,6 +43,7 @@ async def test_a_working_process_reports_healthy() -> None:
         "poller": True,
         "flusher": True,
         "reminders": True,
+        "role": "main",
         "version": "unknown",
     }
 
@@ -195,8 +196,35 @@ async def test_with_nothing_wired_in_it_only_claims_to_be_listening() -> None:
         "poller": True,
         "flusher": True,
         "reminders": True,
+        "role": "main",
         "version": "unknown",
     }
+
+
+async def test_a_worker_process_says_what_it_does_not_run(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Issue #215. True would say boards are read here and False that they stopped being, and
+    either sends somebody to the wrong process."""
+    worker = FakeLiveness(poller=None, flusher=None, reminders=None, role="worker")
+
+    with caplog.at_level(logging.WARNING, logger="shannon.api.routes.health"):
+        async with client_with(worker) as client:
+            response = await client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "healthy": True,
+        "database": True,
+        "worker": True,
+        "bot": True,
+        "poller": None,
+        "flusher": None,
+        "reminders": None,
+        "role": "worker",
+        "version": "unknown",
+    }
+    assert caplog.records == []
 
 
 class TestWhichBuildIsAnswering:
