@@ -55,6 +55,14 @@ GRACE = re.compile(r"^\s*stop_grace_period:\s*(\d+)s\s*$", re.MULTILINE)
 # A service of either file: its name, and everything indented under it.
 SERVICE = re.compile(r"^  (\w+):\n((?:    .*\n|\s*\n)+)", re.MULTILINE)
 INIT = re.compile(r"^    init: true$", re.MULTILINE)
+# Lines of a service that say nothing about how it runs: comments, and what the two are meant to
+# differ in.
+COMMENT = re.compile(r"^ *#.*\n", re.MULTILINE)
+WORKERS_OWN = re.compile(
+    r'    command: \["python", "-m", "shannon\.worker"\]\n'
+    r"|    deploy:\n      replicas: \$\{SHANNON_WORKERS:-0\}\n"
+)
+PORTS = re.compile(r'    ports:\n      - "8000:8000"\n')
 
 # What is closed under a limit of its own: the Discord client, the bot's task and the container.
 # A literal, and the stuck shutdown at the end is what holds it.
@@ -137,6 +145,18 @@ def test_the_app_is_not_the_containers_first_process(compose: Path) -> None:
     services = dict(SERVICE.findall(compose.read_text(encoding="utf-8")))
 
     assert INIT.search(services["app"]), f"{compose.name} does not give the app an init"
+
+
+@pytest.mark.parametrize("compose", COMPOSE_FILES, ids=lambda path: path.name)
+def test_a_worker_process_runs_as_the_app_does(compose: Path) -> None:
+    """Issue #215. The same image, settings, init and time to stop, or a fix to one of them would
+    miss the other. All it has of its own is its command and how many there are, none by default;
+    and it takes no port on the host, which two could not share."""
+    services = dict(SERVICE.findall(compose.read_text(encoding="utf-8")))
+    app, worker = (COMMENT.sub("", services[name]).strip() for name in ("app", "worker"))
+
+    assert len(WORKERS_OWN.findall(worker)) == 2
+    assert WORKERS_OWN.sub("", worker) == PORTS.sub("", app)
 
 
 def test_a_cancelled_loop_outlasts_the_claim_it_may_be_waiting_for() -> None:
