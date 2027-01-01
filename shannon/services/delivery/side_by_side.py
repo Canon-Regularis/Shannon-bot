@@ -7,6 +7,7 @@ import logging
 from collections.abc import Sequence
 from datetime import timedelta
 
+from shannon.logs import bound
 from shannon.services.delivery.worker import DeliveryWorker, discord_answered
 from shannon.services.stopping import ReadyCheck, StopSignal
 
@@ -22,9 +23,15 @@ class DeliveryWorkers:
     """
 
     def __init__(
-        self, workers: Sequence[DeliveryWorker], *, gateway_wait: timedelta | None
+        self,
+        workers: Sequence[DeliveryWorker],
+        *,
+        gateway_wait: timedelta | None,
+        process: str = "main",
     ) -> None:
+        """`process` is what the log calls this process, with each worker's number behind it."""
         self._workers = tuple(workers)
+        self._process = process
         self._gateway_wait = gateway_wait
         self._stop = StopSignal()
 
@@ -46,10 +53,13 @@ class DeliveryWorkers:
         ):
             return
 
-        loops = [
-            asyncio.create_task(worker.run_forever(), name=f"delivery worker {number}")
-            for number, worker in enumerate(self._workers, start=1)
-        ]
+        loops: list[asyncio.Task[None]] = []
+        for number, worker in enumerate(self._workers, start=1):
+            # A task keeps what it was started with, so each goes on carrying its own name.
+            with bound(worker=f"{self._process}/{number}"):
+                loops.append(
+                    asyncio.create_task(worker.run_forever(), name=f"delivery worker {number}")
+                )
         try:
             ended, _ = await asyncio.wait(loops, return_when=asyncio.FIRST_COMPLETED)
             if not self._stop.requested:

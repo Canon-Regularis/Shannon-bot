@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import runpy
+from socket import gethostname
 
 import pytest
 import uvicorn
@@ -94,6 +95,17 @@ def test_the_main_process_still_goes_ahead_after_a_while() -> None:
     container = build_container(threads=RestThreadGateway(SignedInClient()), settings=SETTINGS)
 
     assert container.workers._gateway_wait is not None
+
+
+def test_the_log_tells_the_processes_apart() -> None:
+    """Issue #216. One main process, and any number of these, each in a container of its own."""
+    main = build_container(threads=RestThreadGateway(SignedInClient()), settings=SETTINGS)
+    worker = build_container(
+        threads=RestThreadGateway(SignedInClient()), settings=SETTINGS, needs_discord=True
+    )
+
+    assert main.workers._process == "main"
+    assert worker.workers._process == f"worker@{gethostname()}"
 
 
 class TestStartingTheProcess:
