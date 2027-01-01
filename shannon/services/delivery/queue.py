@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Collection, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Protocol
@@ -13,8 +14,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from shannon.db.models import WebhookEvent
 from shannon.db.stores.webhook_events import WebhookEventStore
 from shannon.domain.enums import DeliveryStatus
-from shannon.domain.json import JsonObject, is_json_object
-from shannon.github.webhooks.subjects import subject_of
+from shannon.domain.json import JsonObject
+from shannon.github.webhooks.subjects import number_in, repository_in, subject_of
+from shannon.logs import bound
 
 logger = logging.getLogger(__name__)
 
@@ -42,20 +44,24 @@ class Delivery:
 
         Not the row's `subject`, which says the same for the lease and is no use to a reader.
         """
-        repository = self.payload.get("repository")
-        full_name = repository.get("full_name") if is_json_object(repository) else None
-        name = full_name if isinstance(full_name, str) else None
-
-        number: int | None = None
-        for key in ("pull_request", "issue"):
-            item = self.payload.get(key)
-            if is_json_object(item) and isinstance(found := item.get("number"), int):
-                number = found
-                break
-
+        name = repository_in(self.payload)
+        number = number_in(self.payload)
         where = f"{name}#{number}" if name and number else name
         event = f"{self.event_type}.{self.action}" if self.action else self.event_type
         return f"{event} {where}" if where else event
+
+    def in_the_log(self) -> AbstractContextManager[None]:
+        """Everything written inside names this delivery. Issue #216."""
+        number = number_in(self.payload)
+        return bound(
+            delivery_id=self.delivery_id,
+            repository=repository_in(self.payload),
+            github_object=f"#{number}" if number is not None else None,
+            event=self.event_type,
+            action=self.action,
+            # The one being made now. `attempts` is how many have failed.
+            attempt=self.attempts + 1,
+        )
 
 
 class DeliveryInbox(Protocol):

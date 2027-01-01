@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Sequence
+import time
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Protocol
@@ -184,31 +185,52 @@ class DeliveryWorker:
                 # lease while the replacement process polls a queue that looks empty.
                 await self._hand_back(deliveries[index:])
                 return index
-            try:
-                await self._handle(delivery)
-            except Exception:
-                # Only the queue write recording the outcome reaches here; a database that cannot
-                # take it leaves this delivery and every one behind it leased and PROCESSING
-                # until the lease runs out. Released from this one inclusive: `release` moves
-                # only rows still held under this lease, so an outcome that did commit is left
-                # alone.
-                await self._hand_back(deliveries[index:])
-                raise
-            except asyncio.CancelledError:
-                # Cancelled mid-delivery: hand back the batch rather than let it sit out the lease,
-                # from this one inclusive. Its handler has already unwound, and while its row stays
-                # held every later delivery about the same item waits for it (#215). One cancel is
-                # delivered once, so this await is an ordinary one and the release is waited for to
-                # its end. The shield is for a second cancel, which ends the wait and leaves the
-                # release running; if the process ends before it finishes, those rows wait out the
-                # lease instead (#272). So do rows a database that is away cannot take back: that
-                # failure is only logged, or it would replace the cancel and the loop would run on.
-                try:
-                    await asyncio.shield(self._hand_back(deliveries[index:]))
-                except Exception:
-                    logger.exception("could not hand back what a cancelled worker still held")
-                raise
+            # Around the hand-backs as well as the work, or the lines that say what became of a
+            # delivery would be the ones without its id. Issue #216.
+            with delivery.in_the_log():
+                await self._see_through(delivery, behind=deliveries[index:])
         return len(deliveries)
+
+    async def _see_through(self, delivery: Delivery, *, behind: Sequence[Delivery]) -> None:
+        """Handle one, and give up the lease on it and those behind it if it cannot be finished.
+
+        `behind` starts with this one.
+        """
+        try:
+            await self._handle(delivery)
+        except SignedOutError as error:
+            await self._hand_back(behind)
+            # The process is about to be stopped for it. Until then this takes the next delivery
+            # and hands it back, once a poll.
+            logger.warning("handed a delivery back: %s", error)
+            raise
+        except Exception as error:
+            # Only the queue write recording the outcome reaches here; a database that cannot take
+            # it leaves this delivery and every one behind it leased and PROCESSING until the lease
+            # runs out. Released from this one inclusive: `release` moves only rows still held
+            # under this lease, so an outcome that did commit is left alone.
+            logger.warning(
+                "the outcome of delivery %s (%s) may not have been recorded: %s",
+                delivery.delivery_id,
+                delivery.described,
+                type(error).__name__,
+            )
+            await self._hand_back(behind)
+            raise
+        except asyncio.CancelledError:
+            # Cancelled mid-delivery: hand back the batch rather than let it sit out the lease, from
+            # this one inclusive. Its handler has already unwound, and while its row stays held
+            # every later delivery about the same item waits for it (#215). One cancel is delivered
+            # once, so this await is an ordinary one and the release is waited for to its end. The
+            # shield is for a second cancel, which ends the wait and leaves the release running; if
+            # the process ends before it finishes, those rows wait out the lease instead (#272). So
+            # do rows a database that is away cannot take back: that failure is only logged, or it
+            # would replace the cancel and the loop would run on.
+            try:
+                await asyncio.shield(self._hand_back(behind))
+            except Exception:
+                logger.exception("could not hand back what a cancelled worker still held")
+            raise
 
     async def _hand_back(self, deliveries: Sequence[Delivery]) -> None:
         """Give up the lease on these, or remember to before the next batch is taken.
@@ -228,8 +250,23 @@ class DeliveryWorker:
             await asyncio.shield(release)
         except asyncio.CancelledError:
             await asyncio.wait({release})
+            if not release.cancelled() and release.exception() is None:
+                self._handed_back(deliveries, release.result())
             raise
+        self._handed_back(deliveries, release.result())
+
+    def _handed_back(self, deliveries: Sequence[Delivery], moved: Collection[int]) -> None:
+        """Each says so itself, or the log would end at a delivery's start."""
         self._not_handed_back = ()
+        for delivery in deliveries:
+            with delivery.in_the_log():
+                logger.info(
+                    "handed delivery %s (%s) back to the queue, with no attempt counted"
+                    if delivery.id in moved
+                    else "delivery %s (%s) was not held any more, so nothing was handed back",
+                    delivery.delivery_id,
+                    delivery.described,
+                )
 
     async def run_forever(self, wait_for_ready: ReadyCheck | None = None) -> None:
         """Work the queue until asked to stop.
@@ -259,10 +296,8 @@ class DeliveryWorker:
                     await self._wait()
             except asyncio.CancelledError:
                 raise
-            except SignedOutError as error:
-                # The process is about to be stopped for it. Until then this takes the next
-                # delivery and hands it back, once a poll.
-                logger.warning("handed a delivery back: %s", error)
+            except SignedOutError:
+                # Said where the delivery was handed back.
                 await self._wait()
             except Exception:
                 # A bad batch must not kill the loop, or every later delivery waits for a restart.
@@ -290,6 +325,9 @@ class DeliveryWorker:
             logger.info("pruned %s spent verification links", spent)
 
     async def _handle(self, delivery: Delivery) -> None:
+        # Said before the work, so one cut off by a killed process was not simply never seen.
+        logger.info("started delivery %s (%s)", delivery.delivery_id, delivery.described)
+        started = time.monotonic()
         try:
             outcome = await asyncio.wait_for(
                 self._dispatch.dispatch(
@@ -322,6 +360,15 @@ class DeliveryWorker:
             await self._reschedule(delivery, error)
             return
 
+        # Before it is recorded, and worded as no more than that: a lease that ran out meanwhile is
+        # the next line, from the queue.
+        logger.info(
+            "handled delivery %s (%s) in %.1fs: %s",
+            delivery.delivery_id,
+            delivery.described,
+            time.monotonic() - started,
+            outcome,
+        )
         await self._queue.finish(
             delivery,
             DeliveryStatus.PROCESSED

@@ -49,6 +49,7 @@ class Queue:
         self.releasing = asyncio.Event()
         self.may_release = asyncio.Event()
         self.released: list[Delivery] = []
+        self.release_fails = False
 
     async def lease(self, *, limit: int, lease_for: timedelta) -> Sequence[Delivery]:
         self.leases += 1
@@ -64,6 +65,8 @@ class Queue:
     async def release(self, deliveries: Sequence[Delivery]) -> Collection[int]:
         self.releasing.set()
         await self.may_release.wait()
+        if self.release_fails:
+            raise ConnectionError("the database went away")
         self.released.extend(deliveries)
         return [delivery.id for delivery in deliveries]
 
@@ -187,6 +190,31 @@ class TestHandingBackOnCancellation:
             await asyncio.wait({task}, timeout=PROMPTLY)
             assert task.cancelled()
             assert queue.released == untouched
+
+    @pytest.mark.parametrize("fails", [False, True], ids=["done", "failed"])
+    async def test_a_cancel_during_it_still_has_each_say_what_became_of_it(
+        self, fails: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Issue #216. Without a line of its own the log would end at where a delivery started."""
+        in_hand, *untouched = (a_delivery(number) for number in (1, 2, 3))
+        queue = Queue(in_hand, *untouched)
+        queue.release_fails = fails
+        handler = Hangs()
+        worker = build(queue, handler)
+
+        with caplog.at_level("INFO"):
+            async with running(worker) as task:
+                await asyncio.wait_for(handler.started.wait(), timeout=PROMPTLY)
+                worker.stop()
+                handler.may_answer.set()
+                await asyncio.wait_for(queue.releasing.wait(), timeout=PROMPTLY)
+                task.cancel()
+                await asyncio.wait({task}, timeout=0.1)
+                queue.may_release.set()
+                await asyncio.wait({task}, timeout=PROMPTLY)
+
+        said = [r.getMessage() for r in caplog.records if "back to the queue" in r.getMessage()]
+        assert [line.split()[2] for line in said] == ([] if fails else ["delivery-2", "delivery-3"])
 
     async def test_the_hand_back_is_waited_for_and_a_second_cancel_does_not_undo_it(self) -> None:
         """A cancelled task is cancelled once, so what it awaits afterwards runs as usual. The
