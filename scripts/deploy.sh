@@ -99,6 +99,9 @@ QUIET_WAIT_SECONDS="${SHANNON_QUIET_WAIT_SECONDS:-120}"
 VERIFY_TIMEOUT_SECONDS="${SHANNON_VERIFY_TIMEOUT_SECONDS:-180}"
 # A rollback is a known-good image against a warm database, so it gets less rope.
 ROLLBACK_TIMEOUT_SECONDS="${SHANNON_ROLLBACK_TIMEOUT_SECONDS:-120}"
+# How long to wait for the worker processes, once the main process is healthy. They start beside
+# it, and their own health check needs about twenty seconds to say so.
+WORKERS_TIMEOUT_SECONDS="${SHANNON_WORKERS_TIMEOUT_SECONDS:-120}"
 # How many reads in a row, five seconds apart, a build must answer with only Discord missing
 # before that is taken as waiting on Discord rather than as a fault (verify, below).
 STEADY_READS=6
@@ -297,6 +300,7 @@ release_run() {
 
 finish() {
   release_run "$1"
+  tell_missing_workers
   exit "$1"
 }
 
@@ -723,6 +727,50 @@ start_build() {
   SHANNON_WORKERS=0 compose up -d
 }
 
+# Wait for every worker of commit $1 to be up, on that commit's image and healthy. Leaves how many
+# are not in WORKERS_MISSING. Never a reason to roll back: the main process works the queue as well,
+# so a deploy whose workers fail is as good as the one before there were any.
+WORKERS_MISSING=0
+check_workers() {
+  local ids up deadline
+  if [ "$WORKERS" -eq 0 ] || ! has_workers "$1"; then
+    return 0
+  fi
+  say "Checking the worker processes"
+  deadline=$(($(date +%s) + WORKERS_TIMEOUT_SECONDS))
+  while :; do
+    ids="$(compose ps -q worker 2>/dev/null || true)"
+    up=0
+    if [ -n "$ids" ]; then
+      # shellcheck disable=SC2086 # one id a line, each its own argument
+      up="$(docker inspect -f '{{.Config.Image}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' \
+        $ids 2>/dev/null | grep -cFx "$IMAGE:sha-$1 healthy" || true)"
+    fi
+    info "$up of $WORKERS healthy"
+    if [ "$up" -ge "$WORKERS" ]; then
+      WORKERS_MISSING=0
+      return 0
+    fi
+    WORKERS_MISSING=$((WORKERS - up))
+    [ "$(date +%s)" -lt "$deadline" ] || return 0
+    sleep 5
+  done
+}
+
+# Said last, once the run has its verdict, so that it is what the terminal is left showing.
+tell_missing_workers() {
+  [ "$WORKERS_MISSING" -gt 0 ] || return 0
+  tell <<EOF
+
+    $WORKERS_MISSING of the $WORKERS worker processes did not become healthy. Nothing was rolled back
+    for it: the main process works the queue as well. Docker keeps restarting one that stops. To see
+    why:
+      docker compose -f $COMPOSE_FILE logs --tail=50 worker
+    To run none, set SHANNON_WORKERS=0 in $ENV_FILE, then:
+      docker compose -f $COMPOSE_FILE up -d
+EOF
+}
+
 # ---------------------------------------------------------------------------------------------
 # What /health says right now.
 #
@@ -1085,6 +1133,7 @@ EOF
   compose up -d --force-recreate caddy ||
     info "could not recreate caddy; the proxy may still run $TARGET_COMMIT's Caddyfile"
   verify "$RUNNING_BEFORE" "$ROLLBACK_TIMEOUT_SECONDS" || back=$?
+  [ "$back" -eq 1 ] || check_workers "$RUNNING_BEFORE"
   if [ "$back" -eq 0 ]; then
     tell <<EOF
 
@@ -1353,12 +1402,13 @@ EOF
 
 deployed() {
   local before back proxy=0
-  # Asked before the run is released, because it can take ten seconds: a stop during it leaves the
+  # Both asked before the run is released, because they take time: a stop during them leaves the
   # run at verify, for --resume to verify again, rather than gone with no word of how it ended.
   # The deploy is done whatever it says.
   if proxy_reaches /oauth/github/callback; then
     proxy=1
   fi
+  check_workers "$TARGET_COMMIT"
   release_run "$VERIFIED"
   if [ "$proxy" -eq 1 ]; then
     say "Deployed $TARGET_COMMIT"
@@ -1396,8 +1446,10 @@ deployed() {
     It connects by itself once Discord's gateway is back: check https://discordstatus.com. If
     Discord is fine and it still does not connect, it is at fault. $back
 EOF
+    tell_missing_workers
     exit 3
   fi
+  tell_missing_workers
   exit 0
 }
 
@@ -1411,6 +1463,10 @@ failed_to_verify() {
   compose logs --no-color --tail=200 app >"$FAILED_LOG" 2>&1 || true
   info "app logs saved to $FAILED_LOG; last lines:"
   compose logs --no-color --tail=40 app 2>&1 | sed "s/^/    /" || true
+  if [ "$WORKERS" -gt 0 ] && has_workers "$TARGET_COMMIT"; then
+    compose logs --no-color --tail=200 worker >>"$FAILED_LOG" 2>&1 || true
+    info "the worker processes' logs are in that file too, below the app's"
+  fi
 
   # Rolling back needs somewhere to roll back TO. A first install, or a deploy attempted while the
   # bot was already down, has no known-good commit: /health reported no version, so the only tag
@@ -1482,6 +1538,7 @@ do_rollback() {
   SHANNON_IMAGE_TAG="$ROLLBACK_TAG" start_build "$RUNNING_BEFORE" || true
 
   verify "$RUNNING_BEFORE" "$ROLLBACK_TIMEOUT_SECONDS" || rolled_back=$?
+  [ "$rolled_back" -eq 1 ] || check_workers "$RUNNING_BEFORE"
   if [ "$rolled_back" -eq 3 ]; then
     if [ "$VERIFIED" -eq 3 ]; then
       # Both waited on Discord, steadily, after the old one had been connected at the start.
