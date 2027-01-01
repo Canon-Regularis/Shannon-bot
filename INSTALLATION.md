@@ -300,8 +300,8 @@ ssh root@<host> /opt/shannon/scripts/deploy.sh <commit>     # a named commit
 ssh root@<host> /opt/shannon/scripts/deploy.sh --rollback   # the previous build
 ```
 
-If you started a [worker process](README.md#worker-processes) by hand, stop and remove it before
-that, and start it again after.
+The script also runs as many [worker processes](README.md#worker-processes) as `SHANNON_WORKERS` in
+`.env` says. The default is none.
 
 It refuses a commit CI never built an image for, and puts the previous image back if the new one
 never reports healthy, unless the new one applied a migration the previous build does not have. Then

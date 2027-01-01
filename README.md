@@ -775,8 +775,8 @@ database was migrated at all, not that it reached the revision this code expects
 with `scripts/deploy.sh`. [scripts/README.md](scripts/README.md) has the full deploy
 procedure.
 
-Only one copy may run at a time. Two copies would both hold the Discord gateway. What you can run
-beside it is a [worker process](#worker-processes).
+Run exactly one main process (`app`). Two would both hold the Discord gateway. Beside it you can run
+any number of [worker processes](#worker-processes).
 
 What the deploy script does:
 
@@ -787,6 +787,8 @@ What the deploy script does:
   Discord's API does not answer the box, nor while the running build is not connected to Discord
   unless given `--without-discord`. A deploy started that way, or while nothing healthy was
   running, keeps a new build that waits only on Discord (exit 3).
+- It brings the [worker processes](#worker-processes) up on the same build and checks that each one
+  is healthy. It says so if one is not, and does not roll back for it.
 - It runs detached and logs to `/var/log/shannon-deploy-<time>-<pid>.log`, which the ssh session it
   was run from follows. A dropped session does not stop it, unless the clone is on a commit from
   before
@@ -821,16 +823,15 @@ A worker process only works through the queue. It is an extra pair of hands for 
 come in faster than one process handles them. The main process handles deliveries too, so you need
 none.
 
-The command is `python -m shannon.worker`. On a server that runs `compose.prod.yaml`, start one from
-the folder that file is in:
+Set how many you want in `.env`, next to `compose.prod.yaml`:
 
 ```sh
-docker compose -f compose.prod.yaml run -d --no-deps --name shannon-worker app \
-  python -m shannon.worker
+SHANNON_WORKERS=2
 ```
 
-That gives it the image, the `.env` and the database address of the main process. The address in
-`.env` alone does not work inside a container.
+Then run `docker compose -f compose.prod.yaml up -d`. Each deploy keeps that number running, on the
+same build as the main process. `0`, or no line at all, runs none. `docker-compose.yml` reads the same
+setting.
 
 - Run as many as you like, and stop them whenever you like. What one holds when it is stopped goes
   back on the queue. One that is killed outright keeps its delivery, and later ones about the same
@@ -838,19 +839,19 @@ That gives it the image, the `.env` and the database address of the main process
   can when the main process is killed.
 - It needs `SHANNON_DISCORD_TOKEN` and does not start without it. It opens no second connection to
   Discord and registers no slash commands.
-- Nothing starts it again. It stops itself when Discord refuses its token or when a part of it
-  fails, and it stays stopped after a reboot. The main process handles deliveries meanwhile.
-- It answers `/health` on `SHANNON_API_PORT` and nothing else. In a container of its own that is
-  fine. Two processes on one machine need two ports.
+- It stops itself when Discord refuses its token or when a part of it fails, and Docker starts it
+  again. The main process handles deliveries meanwhile.
+- It answers `/health` and nothing else, inside its container only. The public address always shows
+  the main process. `docker compose -f compose.prod.yaml ps` shows the health of each worker.
 - Each one opens up to 6 database connections, or 15 with `SHANNON_WORKER_CONCURRENCY` at 4.
   PostgreSQL allows 100 in all unless you change it.
 - For a few more deliveries at once, raise `SHANNON_WORKER_CONCURRENCY` first. It does the same
   inside the process you already have.
 
-The compose files and `scripts/deploy.sh` do not know about workers yet. So before each deploy, run
-`docker stop -t 70 shannon-worker` and then `docker rm shannon-worker`. Start it again after the
-deploy, so that it runs the same version as the main process. Do the same after a change to `.env`:
-`up -d` gives the new settings to the main process only.
+The command behind it is `python -m shannon.worker`. Without Docker, start it by hand with the same
+`.env` as the main process and a different `SHANNON_API_PORT`. If you started one on a server as
+`shannon-worker` before `SHANNON_WORKERS` existed, remove it: run `docker stop -t 70 shannon-worker`
+and then `docker rm shannon-worker`. Neither `up -d` nor a deploy touches that one.
 
 What more workers do not change is in
 [ARCHITECTURE.md](ARCHITECTURE.md#more-than-one-process).
@@ -1162,6 +1163,7 @@ time, so no other worker takes it. Every process reads these settings, the main 
 
 | Setting | Default | Controls |
 | --- | --- | --- |
+| `SHANNON_WORKERS` | `0` | How many [worker processes](#worker-processes) Docker Compose runs beside the main one. Only the compose files and `scripts/deploy.sh` read it, not the bot |
 | `SHANNON_WORKER_POLL_SECONDS` | `2.0` | How often an empty queue is checked |
 | `SHANNON_WORKER_CONCURRENCY` | `1` | How many deliveries this process works on at once, from 1 to 4, each about a different item. Each one above the first adds three database connections. It does not raise the rate limits of GitHub or Discord |
 | `SHANNON_WORKER_BATCH_SIZE` | `1` | How many deliveries one lease claims. A worker works through them one at a time and no other worker can start on them, so with more than one worker leave it at 1 |
