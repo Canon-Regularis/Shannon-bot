@@ -11,6 +11,8 @@ as a value that was set, and pydantic takes it, so nothing before this notices.
 
 from __future__ import annotations
 
+import traceback
+
 import pytest
 from pydantic import SecretStr
 from sqlalchemy.exc import ArgumentError
@@ -26,6 +28,17 @@ URL = "postgresql+asyncpg://shannon:shannon@localhost:5433/shannon"
 def test_it_says_which_setting_to_go_and_look_at(url: str) -> None:
     with pytest.raises(ArgumentError, match="SHANNON_DATABASE_URL"):
         build_engine(url)
+
+
+def test_a_password_with_a_colon_in_it_is_not_printed() -> None:
+    """Issue #216. What follows the colon is read as a port, and the error about it quotes it."""
+    # Not on the line of the call, which a traceback shows.
+    url = "postgresql+asyncpg://me:FAKE@PASS:pigeon@host:5432/shannon"
+    with pytest.raises(ArgumentError, match="SHANNON_DATABASE_URL") as refused:
+        build_engine(url)
+
+    shown = "".join(traceback.format_exception(refused.value))
+    assert "pigeon" not in shown
 
 
 def test_it_shows_the_shape_a_working_one_has() -> None:

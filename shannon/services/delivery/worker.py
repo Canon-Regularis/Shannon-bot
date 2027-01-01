@@ -14,6 +14,7 @@ from shannon.domain.errors import PermanentError, ShannonError
 from shannon.domain.json import JsonObject
 from shannon.github.errors import GitHubRateLimitError
 from shannon.github.webhooks.events import WebhookOutcome
+from shannon.logs import hide
 from shannon.services.delivery.queue import Delivery, DeliveryQueue
 from shannon.services.stopping import Readiness, ReadyCheck, StopSignal
 
@@ -331,7 +332,8 @@ class DeliveryWorker:
     def _reason(self, error: Exception) -> str:
         # A TimeoutError from `wait_for` has no message, and "TimeoutError: " reads as cut off.
         # Not runtime's `why`: services import nothing from runtime.
-        text = str(error)
+        # Kept in the row, which the log's own hiding does not reach (#216).
+        text = hide(str(error))
         named = f"{type(error).__name__}: {text}" if text else type(error).__name__
         return named[: self._settings.error_limit]
 
