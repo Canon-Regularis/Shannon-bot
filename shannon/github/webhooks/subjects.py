@@ -1,4 +1,5 @@
-"""What a delivery is about, for keeping the deliveries about one thing in order. Issue #215.
+"""What a delivery is about, for keeping the deliveries about one thing in order and for naming it
+in the log. Issues #215 and #216.
 
 Two deliveries that may not overtake each other have to answer the same here. An item is its
 repository's id and its number: the id survives a rename, and a comment on a pull request names it
@@ -27,13 +28,21 @@ def subject_of(event: str, payload: JsonObject) -> str | None:
 
     repository = payload.get("repository")
     repository_id = repository.get("id") if is_json_object(repository) else None
-    number = _number(payload)
+    number = number_in(payload)
     if not isinstance(repository_id, int) or number is None:
         return None
     return f"item:{repository_id}#{number}"
 
 
-def _number(payload: JsonObject) -> int | None:
+def repository_in(payload: JsonObject) -> str | None:
+    """`owner/name`, as the delivery spells it."""
+    repository = payload.get("repository")
+    full_name = repository.get("full_name") if is_json_object(repository) else None
+    return full_name if isinstance(full_name, str) else None
+
+
+def number_in(payload: JsonObject) -> int | None:
+    """The number of the pull request or issue, or None for a delivery about neither."""
     for key in ("pull_request", "issue"):
         item = payload.get(key)
         if is_json_object(item) and isinstance(number := item.get("number"), int):
