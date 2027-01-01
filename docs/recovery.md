@@ -138,6 +138,7 @@ running. It does **not** prove that the data is right or that the queue is movin
 
 ```sh
 docker compose -f compose.prod.yaml logs --tail=200 app
+docker compose -f compose.prod.yaml logs --tail=200 worker   # the worker processes, if there are any
 ```
 
 **Deploy and roll back**, as described in [scripts/README.md](../scripts/README.md):
@@ -175,10 +176,14 @@ not connected to Discord unless given `--without-discord`
 **Settings:** a change to `.env` reaches the bot only when its container is recreated:
 `docker compose -f compose.prod.yaml up -d`. `docker compose restart` keeps the old values.
 
-**A worker process you started by hand** ([README](../README.md#worker-processes)) is touched by
-neither `up -d` nor `deploy.sh`. It keeps its old settings and its old build until you stop it,
-remove it and start it again. Do that wherever a step below runs `up -d` for a new setting or image.
-Around a deploy, stop and remove it before, and start it again after.
+**Worker processes** ([README](../README.md#worker-processes)) are the `worker` service: as many as
+`SHANNON_WORKERS` in `.env` says, none by default. `up -d` and `deploy.sh` move them along with the
+main process. To stop everything that writes to the database, stop both:
+`docker compose -f compose.prod.yaml stop app worker`. Then check with `docker ps` that no worker is
+left, and stop one that is with `docker stop -t 70 <its name>`. One is left when it was started by
+hand, or when the stack files are from a commit before the `worker` service existed. With such files,
+some versions of Docker Compose answer `no such service: worker` and stop nothing: run `stop app`
+then.
 
 ## 4. What each table holds and how to get it back
 
@@ -262,8 +267,8 @@ Signs:
 - Postgres itself logs errors about pages, checksums or files.
 
 1. **[manual]** Stop every writer, so nothing makes it worse:
-   `docker compose -f compose.prod.yaml stop app`, and any worker process you started by hand
-   (`docker stop -t 70 shannon-worker`). Webhooks now get 502 and are lost until replayed
+   `docker compose -f compose.prod.yaml stop app worker`
+   ([section 3](#3-how-to-reach-things)). Webhooks now get 502 and are lost until replayed
    ([section 8](#8-replaying-missed-deliveries)), so note the time.
 2. **[manual]** Take a copy of what is there before touching it, even if it is damaged:
 
@@ -420,7 +425,8 @@ anything, and use them in the steps below.
   `docker compose -f compose.prod.yaml up -d --force-recreate caddy`, because the deploy may
   already have recreated Caddy from the other commit's `Caddyfile`. Never run the checkout with an
   empty commit: git then stays where it is and says nothing. Not after `NOT ROLLING BACK`, when
-  `.env` names the commit that failed.
+  `.env` names the commit that failed. If `SHANNON_WORKERS` is above 0, do this before any `up -d`
+  by hand: the newer stack files would start workers on an old image that may not have them.
 
 #### Exit 1, rolled back and healthy
 
@@ -548,8 +554,8 @@ To stay on the running build, do nothing more, and fix forward. To go back anywa
    `running` line; the `target` line is the build that failed. The running one is the
    one `.env` names, or the `version` from `/health` if `.env` names no commit.
 2. **[manual]** Stop the bot, so the newer code is not running while its schema is taken away:
-   `docker compose -f compose.prod.yaml stop app`, and any worker process you started by hand
-   (`docker stop -t 70 shannon-worker`). Note the time; webhooks get 502 from here until step 7, and
+   `docker compose -f compose.prod.yaml stop app worker`
+   ([section 3](#3-how-to-reach-things)). Note the time; webhooks get 502 from here until step 7, and
    need replaying ([section 8](#8-replaying-missed-deliveries)).
 3. **[manual]** Take the copy in [scenario B](#b-the-database-is-corrupt-or-a-table-cannot-be-read)
    step 2.
@@ -705,10 +711,9 @@ name the new build.
 
 ### E. A credential leaked
 
-General rule for each: issue the new value, put it in `.env`, recreate the container with
-`docker compose -f compose.prod.yaml up -d`, and any worker process you started by hand
-([section 3](#3-how-to-reach-things)), then delete or revoke the old value. Expect a few seconds
-with no bot while the container restarts: webhooks in that window are lost until replayed
+General rule for each: issue the new value, put it in `.env`, recreate the containers with
+`docker compose -f compose.prod.yaml up -d`, then delete or revoke the old value. Expect a few seconds
+with no bot while they restart: webhooks in that window are lost until replayed
 ([section 8](#8-replaying-missed-deliveries)).
 
 | Credential | What a holder can do | Rotate | What rotating breaks |
@@ -749,9 +754,8 @@ unhealthy (`bot: false`) for the whole outage, and the hourly check opens an iss
    either build, and exits 2 ([scenario D](#exit-2-could-not-roll-back)).
 2. **[manual]** If the outage will run past 2 hours, give deliveries longer before you lose them.
    Raise `SHANNON_WORKER_MAX_ATTEMPTS` (default 16; each extra attempt adds 15 minutes) in `.env`,
-   then `docker compose -f compose.prod.yaml up -d`, and recreate any worker process you started by
-   hand ([section 3](#3-how-to-reach-things)), or it still gives up at the old number. Do this
-   **only while Discord's API still answers** (the outage is the gateway only). A restarted bot logs in and registers its commands
+   then `docker compose -f compose.prod.yaml up -d`. Do this **only while Discord's API still
+   answers** (the outage is the gateway only). A restarted bot logs in and registers its commands
    through the API first. If the API is down, that fails, the process stops, and it restarts in a
    loop until the API is back. Then leave it running and replay failed deliveries afterwards.
 3. **[manual]** Afterwards: deliveries that failed anyway can be replayed for 3 days
@@ -795,9 +799,9 @@ dump loads: with the whole stack up, the bot would take deliveries and send ping
 against the old data. Load into an **empty** database: `pg_restore --clean` drops only what is in
 the dump, so a table a newer migration created would stay behind and stop the next upgrade.
 
-1. **[manual]** Stop the bot if it is running: `docker compose -f compose.prod.yaml stop app`, and
-   any worker process you started by hand (`docker stop -t 70 shannon-worker`). A worker left running
-   blocks step 4, and would work through the old data.
+1. **[manual]** Stop the bot and its workers if they are running:
+   `docker compose -f compose.prod.yaml stop app worker` ([section 3](#3-how-to-reach-things)). A
+   worker left running blocks step 4, and would work through the old data.
 2. **[manual]** Start only the database, and wait for it:
 
    ```sh

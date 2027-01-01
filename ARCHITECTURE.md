@@ -428,6 +428,20 @@ hands for the queue (#215). It shares the main process's database and image.
 | Boards, transcripts, reminders | Yes | No |
 | Starts without a Discord token | Yes | No |
 
+What runs on a server ([compose.prod.yaml](compose.prod.yaml)):
+
+| Service | How many | What it is |
+| --- | --- | --- |
+| `caddy` | One | The only one reachable from outside. It sends the public routes to `app` |
+| `app` | Exactly one | The main process. It holds the one connection to Discord |
+| `worker` | `SHANNON_WORKERS`, none by default | Worker processes. Nothing connects to them |
+| `db` | One | PostgreSQL. It holds the queue, so the processes share nothing else |
+| `migrate` | Once for each start | `alembic upgrade head`, before `app` and the workers start |
+
+If two main processes ever run at once by mistake, the boards still have one poller, because the
+pollers elect one through the database (#214). Both would still act on every slash
+command, so do not rely on it.
+
 How it is made safe:
 
 - **The queue keeps an item's deliveries in order** between all of them, in one process or in many.
@@ -710,8 +724,7 @@ Issues #211 to #226 carry the `awaiting re-write` label. The label means: ignore
 were written with an LLM and nobody has agreed them yet. They are listed so you know what may come
 later. Do not start one until it has been rewritten and agreed.
 
-- **Running it:** off-site backups (#211) and restore checks (#212); running worker processes from
-  the deploy (#215).
+- **Running it:** off-site backups (#211) and restore checks (#212).
 - **Seeing what it does:** structured logs with a correlation id (#216); metrics (#217, #218);
   service levels and alerts (#219). Today logging is plain `logging`, set up in
   [main.py](shannon/main.py).

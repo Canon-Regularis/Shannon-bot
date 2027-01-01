@@ -10057,3 +10057,21 @@ feature end to end rather than assuming a predecessor the file never recorded.
   `.env`: `.env.example` used to set 10. Change it to 1 or remove the line.
 - **Tests.** A worker process from the queue to a stand-in for Discord's API: a burst, a wrong token,
   a token reset while it works, Discord down at the start, and the bot taken out of a server.
+
+## Worker processes as part of the stack
+
+- **A worker process had to be started by hand**, and stopped, removed and started again around every
+  deploy. This is the last part of #215.
+- **Now it is one line in `.env`.** `SHANNON_WORKERS=2` runs two beside the main process, and
+  Docker starts them again when they stop. The default is 0, so nothing changes until you set it.
+- **A deploy moves them with the main process.** It checks that each one is healthy, and says so if
+  one is not. It does not roll back for it, because the main process works the queue as well.
+- **Going back to a build from before workers removes them.** Docker Compose would have left them
+  running on the build that was replaced. The deploy script of such a build would have too, so a
+  deploy to one is now carried out by the newer script.
+- **A wrong number is refused at the start of a deploy.** With a word there, Docker Compose refuses
+  every command on the stack.
+- **For whoever deploys it.** No migration. If you started a worker by hand as `shannon-worker`, stop
+  and remove it, and set `SHANNON_WORKERS` instead.
+- **Tests.** The real deploy script forwards, backwards and stopped halfway, with workers that come
+  up, fail and will not stop; and the worker service held to the settings of the main one.

@@ -107,9 +107,6 @@ the two states that stay red.
 
 ## Deploying
 
-If you started a [worker process](../README.md#worker-processes) by hand, stop and remove it first,
-and start it again after. The script does not know about it.
-
 Run it from your laptop. It is one command, and ssh asks for one password:
 
 ```bash
@@ -141,7 +138,8 @@ takes it until the lease runs out.
 
 The script does these steps in order:
 
-1. Reads `/health`. It records the commit that is running and whether it is healthy. Then it asks
+1. Reads `.env`, and stops if `SHANNON_WORKERS` is not a number from 0 to 99. It reads `/health`
+   and records the commit that is running and whether it is healthy. Then it asks
    Discord's API for the gateway address (`https://discord.com/api/v10/gateway`, no token): if that
    does not answer, it stops, having changed nothing, because a build started now could not log in,
    nor could the old one a rollback starts. If the running build reaches its database and runs its
@@ -166,10 +164,11 @@ The script does these steps in order:
    `compose.prod.yaml` and the `Caddyfile` come from that commit. It runs from a copy of itself
    throughout, so the checkout never edits the file it is reading. If the target's own copy of
    the script reads the same record and is not this same copy, newer or older, it hands the rest
-   of the run to that copy. A copy from before #325 knows nothing of the record, so this copy
+   of the run to that copy. A copy from before #325 knows nothing of the record, and one from before
+   `SHANNON_WORKERS` would leave the workers running on the build it replaces. For those, this copy
    carries out the rest itself.
-5. Pulls the image. If the pull fails, it checks the clone back out where it was, and nothing has
-   changed.
+5. Pulls the image, which the [worker processes](../README.md#worker-processes) run too. If the
+   pull fails, it checks the clone back out where it was, and nothing has changed.
 6. Waits up to two minutes until `webhook_events` has nothing in `PROCESSING` with a live lease.
    This way the restart strands no deliveries. If the queue does not go quiet, it puts the clone
    back and refuses to go on, unless `--force`. A `--resume` of a run stopped after this step and
@@ -181,7 +180,9 @@ The script does these steps in order:
    `.deploy-previous-tag` and the clone back, and the old container keeps serving.
 8. Runs `up -d`, then recreates the `caddy` container on every deploy. A checkout replaces the
    Caddyfile, and Docker still holds the old one, so recreating is what makes the target commit's
-   Caddyfile live. A Caddyfile edited by hand on the box also goes live at this point.
+   Caddyfile live. A Caddyfile edited by hand on the box also goes live at this point. `up -d` also
+   starts as many workers as `SHANNON_WORKERS` in `.env` says. If the target is from before that
+   setting, the script stops and removes the workers instead.
 9. Polls `/health` through the public URL for three minutes. It calls the deploy done only when
    the version matches the target commit **and** `healthy` is true. It uses the public URL so
    that Caddy and the certificate are checked too. It then requests `/oauth/github/callback`. If
@@ -190,12 +191,15 @@ The script does these steps in order:
    with only `bot` false for the last 30 seconds in a row, and no build was connected at the start
    (it was started with `--without-discord`, or nothing healthy was running), it keeps the new
    build and exits 3. If the running build was connected at the start, a new build that never
-   connects is taken to be at fault.
-10. On failure, it saves the app logs to `/var/log/shannon-failed-<commit>.log` and prints the
-    last forty lines. If the previous build has the database's revision, it puts the previous
-    image back and checks that it is healthy. If the old build then waits only on Discord, it says
-    so. If the previous build lacks the revision, it prints `NOT ROLLING BACK` and leaves the new
-    build running, because the old image could not start.
+   connects is taken to be at fault. Last, it waits up to two minutes for every worker to be
+   healthy. If one is not, it says so and how to see why. It does not roll back, because the main
+   process works the queue as well, and the exit code stays the same.
+10. On failure, it saves the app logs to `/var/log/shannon-failed-<commit>.log`, with the workers'
+    logs below them, and prints the last forty lines of the app's. If the previous build has the
+    database's revision, it puts the previous image back and checks that it is healthy. Its workers
+    come back with it, or none if it is from before them. If the old build then waits only on
+    Discord, it says so. If the previous build lacks the revision, it prints `NOT ROLLING BACK` and
+    leaves the new build running, because the old image could not start.
 
 ## A deploy that was stopped
 

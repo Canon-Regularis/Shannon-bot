@@ -80,6 +80,29 @@ services:
     # its fifteen minute lease lapses, and later ones about the same item with it.
     stop_grace_period: 70s
 
+  # Extra hands for the queue, as many as SHANNON_WORKERS in .env says and none by default. There
+  # is no such number for `app`: a second one would open a second connection to Discord, and both
+  # would act on every command. ARCHITECTURE.md, "More than one process", has the difference (#215).
+  #
+  # The same image, settings and limits as `app`, which a test holds this to. Its health check is
+  # the image's own: a worker answers `/health` too. Nothing else reaches it, so Caddy does not.
+  worker:
+    image: ghcr.io/canon-regularis/shannon-bot:${SHANNON_IMAGE_TAG:-edge}
+    command: ["python", "-m", "shannon.worker"]
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      SHANNON_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-shannon}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    deploy:
+      replicas: ${SHANNON_WORKERS:-0}
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 70s
+
   caddy:
     image: caddy:2-alpine
     ports:
