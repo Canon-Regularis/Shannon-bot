@@ -26,6 +26,7 @@ from typing import Protocol
 import httpx
 
 from shannon.domain.json import JsonObject, is_json_object
+from shannon.domain.text import in_one_line
 from shannon.github.errors import (
     GitHubAuthError,
     GitHubNotFoundError,
@@ -354,7 +355,7 @@ class GitHubTransport:
                     method, path, follow_redirects=False, headers=headers, json=json
                 )
         except httpx.HTTPError as exc:
-            raise _unreachable(exc) from exc
+            raise unreachable(exc) from exc
 
         # A redirect still standing after that lands in the catch-all as "GitHub returned 301",
         # which is retryable and loud, and for a chain that never resolves is the right answer.
@@ -381,7 +382,7 @@ class GitHubTransport:
             async with cut_off():
                 return await self._client.get(url, params=params, headers=headers)
         except httpx.HTTPError as exc:
-            raise _unreachable(exc) from exc
+            raise unreachable(exc) from exc
 
     async def _authorization(self, owner: str, token: str = "") -> dict[str, str]:
         """The credential for calls about one account, or nothing at all.
@@ -519,7 +520,7 @@ def _message(response: httpx.Response) -> str | None:
         return None
 
     said = payload.get("message") if is_json_object(payload) else None
-    return said if isinstance(said, str) and said else None
+    return in_one_line(said) or None if isinstance(said, str) else None
 
 
 def _redirect_target(response: httpx.Response, path: str) -> str:
@@ -550,8 +551,14 @@ def _json_body(response: httpx.Response, path: str) -> object:
         raise GitHubUnavailableError(f"GitHub returned a non-JSON body for {path}") from exc
 
 
-def _unreachable(exc: httpx.HTTPError) -> GitHubUnavailableError:
-    return GitHubUnavailableError(f"Could not reach GitHub: {exc}")
+def unreachable(exc: httpx.HTTPError) -> GitHubUnavailableError:
+    """Why GitHub was not reached, in httpx's words where they are safe to repeat.
+
+    A request that cannot be sent at all is the exception: what httpx says about a bad header is
+    the header, token and all. Issue #216.
+    """
+    why = type(exc).__name__ if isinstance(exc, httpx.LocalProtocolError) else exc
+    return GitHubUnavailableError(f"Could not reach GitHub: {why}")
 
 
 def _next_url(response: httpx.Response) -> str | None:

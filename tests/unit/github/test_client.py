@@ -281,6 +281,31 @@ async def test_network_failure_raises_unavailable() -> None:
     assert caught.value.status is None, "no answer came back, so there is no status to give"
 
 
+async def test_a_header_that_cannot_be_sent_is_not_repeated() -> None:
+    """Issue #216. What httpx says about one is the whole header, token and all."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.LocalProtocolError("Illegal header value b'Bearer a-token\\n'", request=request)
+
+    async with client_with(handler) as client:
+        with pytest.raises(GitHubUnavailableError) as caught:
+            await client.get_repository("owner", "repo")
+
+    assert str(caught.value) == "Could not reach GitHub: LocalProtocolError"
+
+
+async def test_what_github_says_is_cut_to_one_short_line() -> None:
+    """Issue #216. It goes into the log and into a reply, and a proxy can send a page of it."""
+    async with client_with(responds(422, {"message": "No\n\n  can do. " + "x" * 900})) as client:
+        with pytest.raises(GitHubRefusedError) as caught:
+            await client.add_comment("owner", "repo", 7, "hello")
+
+    said = str(caught.value)
+    assert said.startswith("No can do. xxx")
+    assert said.endswith("x…")
+    assert len(said) == 300
+
+
 async def test_non_json_body_raises_unavailable() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=b"<html>maintenance</html>")
