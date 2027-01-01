@@ -10075,3 +10075,30 @@ feature end to end rather than assuming a predecessor the file never recorded.
   and remove it, and set `SHANNON_WORKERS` instead.
 - **Tests.** The real deploy script forwards, backwards and stopped halfway, with workers that come
   up, fail and will not stop; and the worker service held to the settings of the main one.
+
+## Every log line says which delivery it is about
+
+- **A delivery could not be followed through the log.** One that worked left no line in the worker at
+  all, and two of the lines about a failure did not say which delivery had failed (#216).
+- **Now one search finds all of it.** Every line written while a delivery is worked on carries its
+  `X-GitHub-Delivery` id, the repository, the item, the event, the attempt and which worker. That
+  goes for the web server's lines and for a crash too. The worker says when it starts one, when it
+  is done with it and when it hands it back.
+- **The production log is JSON**, one object a line. On a laptop it is still text, with the same
+  fields in brackets at the end.
+- **The log held things it should not have.** A write the database refused was printed with its
+  values: what people said in a logged conversation, reminders and one-time link states. The same
+  text was kept in `webhook_events.last_error`. A Discord timeout printed a token that answers a
+  slash command. A link or a name somebody typed was repeated, and a setting that was refused was
+  printed beside the start of the bot's token.
+- **None of these is written any more.** Each is stopped where it started. On top of that, every line
+  has credentials and database values taken out as it is written, the libraries' lines included.
+- **`SHANNON_LOG_LEVEL=DEBUG` no longer prints every Discord message.** It is for Shannon's own lines
+  now. discord.py, httpx and httpcore stay quieter.
+- **For whoever deploys it.** No migration. Put `SHANNON_LOG_FORMAT=text` in `.env` to keep the old
+  lines. All lines go to stderr now, the access log included, and `docker compose logs` shows both
+  as before. Logs written before this still hold what they held.
+- **Tests.** One id followed through the real route, queue and worker for each way a delivery can
+  end; a large delivery, a probe and a crash on one real connection; every secret in the settings
+  and every kind of token, in both formats, as text, argument and chained error; and a Discord
+  message the database refuses in three ways.
