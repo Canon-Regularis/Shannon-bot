@@ -8,7 +8,7 @@ no sleep is needed to let it get there.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Collection, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
@@ -61,10 +61,11 @@ class Queue:
         batch, self._batch = self._batch, ()
         return batch
 
-    async def release(self, deliveries: Sequence[Delivery]) -> None:
+    async def release(self, deliveries: Sequence[Delivery]) -> Collection[int]:
         self.releasing.set()
         await self.may_release.wait()
         self.released.extend(deliveries)
+        return [delivery.id for delivery in deliveries]
 
     async def finish(self, delivery: Delivery, status: DeliveryStatus) -> None: ...
 

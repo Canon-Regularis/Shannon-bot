@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Protocol
@@ -76,7 +76,7 @@ class DeliveryQueue(Protocol):
 
     async def lease(self, *, limit: int, lease_for: timedelta) -> Sequence[Delivery]: ...
 
-    async def release(self, deliveries: Sequence[Delivery]) -> None: ...
+    async def release(self, deliveries: Sequence[Delivery]) -> Collection[int]: ...
 
     async def finish(self, delivery: Delivery, status: DeliveryStatus) -> None: ...
 
@@ -131,9 +131,10 @@ class WebhookDeliveryQueue:
             # leasing transaction has closed.
             return [_leased(row) for row in rows]
 
-    async def release(self, deliveries: Sequence[Delivery]) -> None:
+    async def release(self, deliveries: Sequence[Delivery]) -> Collection[int]:
+        """Put these back, and answer with the ids of those that were still held to put back."""
         async with self._sessionmaker() as session, session.begin():
-            await WebhookEventStore(session).release(
+            return await WebhookEventStore(session).release(
                 [(delivery.id, delivery.held_until) for delivery in deliveries]
             )
 

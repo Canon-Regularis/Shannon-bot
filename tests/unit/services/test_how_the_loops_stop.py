@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Sequence
 from datetime import timedelta
 from typing import Any
 
@@ -124,7 +124,8 @@ class Queue:
         self.leases += 1
         return ()
 
-    async def release(self, deliveries: Sequence[Delivery]) -> None: ...
+    async def release(self, deliveries: Sequence[Delivery]) -> Collection[int]:
+        return ()
 
     async def finish(self, delivery: Delivery, status: DeliveryStatus) -> None: ...
 
