@@ -42,8 +42,7 @@ LEAKS = (
 )
 
 
-@pytest.fixture
-def settings() -> Settings:
+def with_every_secret() -> Settings:
     return Settings(
         discord_token=SecretStr(BOT_TOKEN),
         github_webhook_secret=SecretStr(WEBHOOK_SECRET),
@@ -55,6 +54,11 @@ def settings() -> Settings:
         discord_client_secret=SecretStr(DISCORD_SECRET),
         database_url=SecretStr(DATABASE_URL),
     )
+
+
+@pytest.fixture
+def settings() -> Settings:
+    return with_every_secret()
 
 
 def assert_hides_everything(text: str) -> None:

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import re
 from functools import lru_cache
+from urllib.parse import unquote
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -249,6 +251,21 @@ class Settings(BaseSettings):
                 "can outlive its own lease"
             )
         return self
+
+    def secrets(self) -> tuple[str, ...]:
+        """Every credential this deployment holds, for the log to keep out. Issue #216.
+
+        Read off the types, so a new one is covered by being a `SecretStr`. Two of them hold
+        others: the database URL its password, which is also given as Postgres has it, and the
+        board key a list of keys.
+        """
+        values = [value.get_secret_value() for _, value in self if isinstance(value, SecretStr)]
+        # To the first `@` and to the last, because a password can hold one and so can what follows.
+        for password in (r"://[^:/]*:([^@]*)@", r"://[^:/]*:(.*)@", r"[?&]password=([^&]*)"):
+            if found := re.search(password, self.database_url.get_secret_value()):
+                values += [found[1], unquote(found[1])]
+        values += [key.strip() for key in self.board_credential_key.get_secret_value().split(",")]
+        return tuple(value for value in values if value)
 
 
 @lru_cache(maxsize=1)
