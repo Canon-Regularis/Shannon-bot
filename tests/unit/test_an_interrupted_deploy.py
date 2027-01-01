@@ -505,7 +505,7 @@ class TestWhatTheBoxWasLeftWith:
     def test_an_unreadable_record_is_refused(self, box: Box) -> None:
         _stop(box, box.commits.plain, "before", "run --rm migrate")
         state = box.stack / ".deploy-run" / "state"
-        state.write_text(state.read_text().replace("version=1", "version=2"))
+        state.write_text(state.read_text().replace("version=2", "version=3"))
         calls = box.calls()
 
         result = box.run("--resume")

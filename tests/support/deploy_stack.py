@@ -18,6 +18,8 @@ The stand-ins model only what a deploy decides on:
   if its commit carries the migration file the database is at. Otherwise its migrate step stops
   with "Can't locate revision", as alembic does, and compose leaves app created but not running.
 - **Which build is up,** and whether it answers healthy. The test names the commits that do.
+- **The worker processes.** `up` runs as many as `SHANNON_WORKERS` says, if the stack file has the
+  service. With a file that does not, it leaves the ones running alone, as compose does.
 
 Every call to `docker` is written to a log, one line each, so a test can say what was never run.
 """
@@ -82,8 +84,8 @@ _at("before", line)
 atexit.register(_at, "after", line)
 """
 
-# One stand-in for `docker`, covering the calls deploy.sh makes: manifest inspect, and compose
-# exec (psql), pull, run migrate, up, logs.
+# One stand-in for `docker`, covering the calls deploy.sh makes: manifest inspect, compose exec
+# (psql), pull, run migrate, up, logs, and ps, stop and rm for the worker processes.
 _DOCKER = (
     """
 import json, os, subprocess, sys
@@ -105,13 +107,23 @@ def read(name, default=""):
     return path.read_text().strip() if path.exists() else default
 
 
+def setting(name, default=""):
+    # As compose reads one: the environment first, then .env.
+    if os.environ.get(name):
+        return os.environ[name]
+    for line in Path(".env").read_text().splitlines():
+        if line.startswith(name + "="):
+            return line.split("=", 1)[1]
+    return default
+
+
 def image_commit():
-    tag = os.environ.get("SHANNON_IMAGE_TAG")
-    if not tag:
-        for line in Path(".env").read_text().splitlines():
-            if line.startswith("SHANNON_IMAGE_TAG="):
-                tag = line.split("=", 1)[1]
-    return tag.removeprefix("sha-")
+    return setting("SHANNON_IMAGE_TAG").removeprefix("sha-")
+
+
+def workers():
+    # The commit each running worker is on, one a line.
+    return read("workers").split()
 
 
 def revisions(commit):
@@ -136,6 +148,16 @@ if args[:2] == ["manifest", "inspect"]:
     asked = int(read("registry_asked", "0")) + 1
     (state / "registry_asked").write_text(str(asked))
     sys.exit(1 if asked > int(read("registry_answers", "1000000")) else 0)
+if args[0] == "ps":
+    print("\\n".join(f"worker-{n}" for n, _ in enumerate(workers())))
+    sys.exit(0)
+if args[0] in ("stop", "rm"):
+    if (state / "workers_stay").exists():
+        print("cannot stop container", file=sys.stderr)
+        sys.exit(1)
+    if args[0] == "rm":
+        (state / "workers").write_text("")
+    sys.exit(0)
 if args[0] != "compose":
     sys.exit(0)
 if not Path(args[2]).exists():
@@ -171,6 +193,9 @@ if verb == "up":
         (state / "discord_down").unlink(missing_ok=True)
     if migrate(commit):
         (state / "running").write_text(commit)
+        if "  worker:" in Path(args[2]).read_text().splitlines():
+            count = int(setting("SHANNON_WORKERS", "0"))
+            (state / "workers").write_text("\\n".join([commit] * count))
         sys.exit(0)
     (state / "running").write_text("")
     print("service migrate didn't complete successfully: exit 1", file=sys.stderr)
@@ -546,14 +571,52 @@ class Box:
         _git(self.stack, "worktree", "remove", "--force", str(tree))
         return commit
 
+    def a_script_that_knows_no_workers(self, *, on: str | None = None) -> str:
+        """A commit in the clone only: `on` (A by default), with a deploy.sh from before #215.
+
+        It is this one at the version it had then, which is all a run asks of it before it is
+        handed over, and what it writes into a record.
+        """
+        script = DEPLOY_SCRIPT.read_bytes()
+        older = script.replace(b"\nDEPLOY_STATE_PROTOCOL=2\n", b"\nDEPLOY_STATE_PROTOCOL=1\n")
+        assert older != script
+        return self._with_script(older, on or self.commits.old, "a deploy.sh from before workers")
+
+    def with_a_worker_service(self, *, on: str | None = None) -> str:
+        """A commit in the clone only: `on` (C by default), whose stack file can run workers."""
+        return self._with_file(
+            "compose.prod.yaml", b"services:\n  worker:\n", on or self.commits.plain, "workers"
+        )
+
     def _with_script(self, script: bytes, on: str, message: str) -> str:
+        return self._with_file("scripts/deploy.sh", script, on, message)
+
+    def _with_file(self, path: str, content: bytes, on: str, message: str) -> str:
         tree = self.stack.parent / "scripted"
         _git(self.stack, "worktree", "add", "--quiet", "--detach", str(tree), on)
-        (tree / "scripts" / "deploy.sh").write_bytes(script)
+        (tree / path).write_bytes(content)
         _git(tree, "commit", "--quiet", "-am", message)
         commit = _git(tree, "rev-parse", "HEAD")
         _git(self.stack, "worktree", "remove", "--force", str(tree))
         return commit
+
+    def ask_for_workers(self, count: str) -> None:
+        """Write `SHANNON_WORKERS` into `.env`, as the person who runs the box does."""
+        with (self.stack / ".env").open("a") as env:
+            env.write(f"SHANNON_WORKERS={count}\n")
+
+    def workers_running(self, commit: str, count: int) -> None:
+        """Make `count` workers of `commit`'s build the ones that are up."""
+        (self.state / "workers").write_text("\n".join([commit] * count))
+
+    def workers(self) -> list[str]:
+        """The commit each running worker is on."""
+        path = self.state / "workers"
+        return path.read_text().split() if path.exists() else []
+
+    def workers_stay(self) -> None:
+        """Docker refuses to stop a worker."""
+        (self.state / "workers_stay").touch()
 
     def leased(self, count: int) -> None:
         """How many deliveries the queue has leased and not finished, until told otherwise."""

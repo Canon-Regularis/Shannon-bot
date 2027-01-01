@@ -65,10 +65,16 @@ case "$0" in
 esac
 ARGS=("$@")
 
-# The version of .deploy-run/state this copy writes and reads. A run is handed over to the target
-# commit's own copy only if that copy reads at least this version (hand_over_if_newer, below),
-# which it finds by this line's exact shape: keep it at column 0, a number and nothing else.
-DEPLOY_STATE_PROTOCOL=1
+# The version of .deploy-run/state this copy writes; it reads every version up to it. A run is
+# handed over to the target commit's own copy only if that copy is at least at this version
+# (hand_over_if_newer, below), which it finds by this line's exact shape: keep it at column 0, a
+# number and nothing else. Raise it when an older copy can no longer be trusted with a run, even if
+# the record itself is the same:
+#
+#   1  a stopped run is finished or undone (#325)
+#   2  worker processes (#215). A copy at 1 does not know of them, so going back to a build without
+#      any it would leave them running, on the build that was just replaced.
+DEPLOY_STATE_PROTOCOL=2
 
 STACK_DIR="${SHANNON_STACK_DIR:-/opt/shannon}"
 COMPOSE_FILE="compose.prod.yaml"
@@ -157,7 +163,7 @@ sget() {
 # cannot read, from a newer copy or a person's editor, is refused rather than guessed at.
 load_state() {
   local key
-  [ "$(sget version)" = "$DEPLOY_STATE_PROTOCOL" ] || return 1
+  [[ $(sget version) =~ ^[12]$ ]] || return 1
   for key in $STATE_KEYS; do
     printf -v "ST_$key" "%s" "$(sget "$key")"
   done
@@ -481,6 +487,18 @@ PG_DB="$(sed -n "s/^POSTGRES_DB=//p" "$ENV_FILE" | tail -n 1)"
 [ -n "$PG_USER" ] || PG_USER="shannon"
 [ -n "$PG_DB" ] || PG_DB="shannon"
 
+# How many worker processes compose is to run. Checked here because compose puts it straight into
+# compose.prod.yaml: with a word there, it refuses every command on the stack, the ones that read
+# the database and put the old build back included.
+WORKERS="$(sed -n "s/^SHANNON_WORKERS=//p" "$ENV_FILE" | tail -n 1 |
+  sed "s/[[:space:]]#.*//; s/[[:space:]\"']//g")"
+[ -n "$WORKERS" ] || WORKERS=0
+[[ $WORKERS =~ ^(0|[1-9][0-9]?)$ ]] ||
+  die "SHANNON_WORKERS in $ENV_FILE is '$WORKERS'. It has to be a number from 0 to 99: how many
+    worker processes run beside the main one. Correct it, then run this again$(
+      [ "$MODE" = new ] || printf ":\n        %s --%s" "$RUN_DIR/deploy.sh" "$MODE"
+    )"
+
 # ---------------------------------------------------------------------------------------------
 # A run that was stopped before it finished.
 #
@@ -668,6 +686,41 @@ has_revision() {
 newest_revision() {
   { git ls-tree --name-only "$1" migrations/versions/ 2>/dev/null || true; } |
     sed -n "s#^migrations/versions/\([0-9A-Za-z]*\)_.*\.py\$#\1#p" | sort | tail -n 1
+}
+
+# ---------------------------------------------------------------------------------------------
+# Worker processes.
+
+# Whether commit $1 runs any. Asked of its compose.prod.yaml: a commit whose file has the service
+# also has the code. Going back to one without it, .env still asks for workers.
+has_workers() {
+  local file
+  file="$(git cat-file blob "$1:$COMPOSE_FILE" 2>/dev/null)" || return 1
+  printf "%s\n" "$file" | grep "^  worker:" >/dev/null
+}
+
+# Bring the stack up as commit $1, with the workers .env asks for if that commit has any.
+#
+# For one that has none, they are taken away by hand. Compose touches only the services its file
+# names, so an older file leaves them running, on the build being replaced. And a rollback keeps
+# the newer file, which would start them on an old image that has no such command, to fail and
+# restart for ever.
+start_build() {
+  local ids
+  if has_workers "$1"; then
+    compose up -d
+    return
+  fi
+  ids="$(docker ps -aq --filter "label=com.docker.compose.project=shannon" \
+    --filter "label=com.docker.compose.service=worker" || true)"
+  if [ -n "$ids" ]; then
+    info "$1 has no worker processes, so the ones running are stopped and removed"
+    # Their stop_grace_period came with them, so this waits for what they have in hand.
+    # shellcheck disable=SC2086 # one id a line, each its own argument
+    { docker stop $ids && docker rm $ids; } >/dev/null ||
+      info "could not remove them all; see 'docker ps'"
+  fi
+  SHANNON_WORKERS=0 compose up -d
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -1028,7 +1081,7 @@ EOF
   # Pinned to the commit rather than to the tag .env had, which may be a moving one: the same
   # rule as the rollback's.
   write_tag "$ROLLBACK_TAG"
-  SHANNON_IMAGE_TAG="$ROLLBACK_TAG" compose up -d || true
+  SHANNON_IMAGE_TAG="$ROLLBACK_TAG" start_build "$RUNNING_BEFORE" || true
   compose up -d --force-recreate caddy ||
     info "could not recreate caddy; the proxy may still run $TARGET_COMMIT's Caddyfile"
   verify "$RUNNING_BEFORE" "$ROLLBACK_TIMEOUT_SECONDS" || back=$?
@@ -1067,10 +1120,11 @@ EOF
 # ---------------------------------------------------------------------------------------------
 # Handing over.
 #
-# The run is carried out by the target commit's own copy if it reads this copy's state, newer or
-# older, and by this one otherwise. A copy from before #325 knows nothing of stopped runs, so this
-# one deploys such a target itself, with that commit's compose.prod.yaml and Caddyfile, which the
-# checkout has just put in place; every older image reports what verify reads.
+# The run is carried out by the target commit's own copy if that is at this copy's version or a
+# later one (DEPLOY_STATE_PROTOCOL), and by this one otherwise. A copy from before #325 knows
+# nothing of stopped runs, and one from before #215 nothing of worker processes, so this one deploys
+# such a target itself, with that commit's compose.prod.yaml and Caddyfile, which the checkout has
+# just put in place; every older image reports what verify reads.
 #
 # Compared by blob, which is also what keeps a copy from handing over to itself for ever: the
 # copy handed to reads the same target, finds its own bytes, and carries on.
@@ -1085,8 +1139,8 @@ hand_over_if_newer() {
   protocol="$(printf "%s\n" "$text" |
     sed -n "s/^DEPLOY_STATE_PROTOCOL=\([0-9][0-9]*\)\$/\1/p" | sed -n 1p)"
   if [ "${protocol:-0}" -lt "$DEPLOY_STATE_PROTOCOL" ]; then
-    info "$TARGET_COMMIT's deploy.sh is from before a stopped deploy could be finished or undone,"
-    info "so this copy carries out the rest itself, with that commit's $COMPOSE_FILE and Caddyfile"
+    info "$TARGET_COMMIT's deploy.sh is older and knows less than this one, so this copy carries"
+    info "out the rest itself, with that commit's $COMPOSE_FILE and Caddyfile"
     return 0
   fi
   say "Handing over to $TARGET_COMMIT's deploy.sh"
@@ -1215,7 +1269,8 @@ carry_on() {
       undo_before_pin "the checkout of $TARGET_COMMIT failed. Nothing has been changed."
     hand_over_if_newer
 
-    # Pull before stopping anything. A pull that fails has cost nothing.
+    # Pull before stopping anything. A pull that fails has cost nothing. The workers run the same
+    # image, and are not named here because an older compose.prod.yaml has no such service.
     say "Pulling ${IMAGE}:${TARGET_TAG}"
     SHANNON_IMAGE_TAG="$TARGET_TAG" compose pull app migrate ||
       undo_before_pin "pull failed. Nothing has been changed."
@@ -1258,7 +1313,8 @@ EOF
   advance swap
   write_tag "$TARGET_TAG"
   say "Starting $TARGET_COMMIT"
-  compose up -d || info "compose up reported an error; the verification below decides"
+  start_build "$TARGET_COMMIT" ||
+    info "compose up reported an error; the verification below decides"
 
   # Caddy is recreated by hand, every time, because nothing else will do it.
   #
@@ -1423,7 +1479,7 @@ do_rollback() {
   fi
   say "Rolling back to $ROLLBACK_TAG"
   write_tag "$ROLLBACK_TAG"
-  SHANNON_IMAGE_TAG="$ROLLBACK_TAG" compose up -d || true
+  SHANNON_IMAGE_TAG="$ROLLBACK_TAG" start_build "$RUNNING_BEFORE" || true
 
   verify "$RUNNING_BEFORE" "$ROLLBACK_TIMEOUT_SECONDS" || rolled_back=$?
   if [ "$rolled_back" -eq 3 ]; then
