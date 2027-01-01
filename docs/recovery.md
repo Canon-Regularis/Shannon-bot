@@ -141,6 +141,45 @@ docker compose -f compose.prod.yaml logs --tail=200 app
 docker compose -f compose.prod.yaml logs --tail=200 worker   # the worker processes, if there are any
 ```
 
+Each line is one JSON object (#216). Put `SHANNON_LOG_FORMAT=text` in `.env` and run
+`docker compose -f compose.prod.yaml up -d` for lines that are easier to read. That makes new
+containers, and the log so far goes with the old ones. So do not do it while you look into something.
+
+**Follow one delivery.** Take its id from **Recent Deliveries** on the GitHub App's **Advanced**
+page, where it is the `X-GitHub-Delivery` header. Every line about it has that id, from the webhook
+to what became of it, whichever process wrote it. `sort` puts the lines of both processes in order
+of time. The second `grep` leaves out the web server's own line for the request:
+
+```sh
+docker compose -f compose.prod.yaml logs --no-log-prefix app worker \
+  | grep <delivery id> | grep -v uvicorn.access | sort -s -k2,2
+```
+
+With `jq` on the server, this shows the time, the process and the message:
+
+```sh
+docker compose -f compose.prod.yaml logs --no-log-prefix app worker \
+  | sort -s -k2,2 | jq -Rr 'fromjson? | select(.delivery_id == "<delivery id>" and .component != "uvicorn.access") | "\(.timestamp) \(.worker // "webhook") \(.message)"'
+```
+
+| The last line says | What happened |
+| --- | --- |
+| `outcome=ignored` | Shannon does nothing with this kind of event |
+| `outcome=duplicate` | GitHub sent it before. Look for an earlier line |
+| `rejecting ...` | It was turned away, and the line says why |
+| `abandoning a delivery ...` | The connection closed before all of it had arrived. Press **Redeliver** on GitHub |
+| `no connection to record delivery ...` | The database had no connection to spare, and the delivery was not kept. Press **Redeliver** on GitHub |
+| `Exception in ASGI application` | The database was away, or Shannon has a bug: the traceback in the line says which. The delivery was not kept. Press **Redeliver** on GitHub |
+| `outcome=accepted` | It is waiting for a worker, or for another delivery about the same item |
+| `started delivery ...` | A worker is on it now, or was killed while it was |
+| `handled delivery ...: processed` | Done. `ignored` in its place means there was nothing to do |
+| `... retrying in ...` | It failed and is tried again. The line says why |
+| `handed delivery ... back to the queue ...` | The worker stopped or could not record the result. It is done again, and this was not counted as an attempt |
+| `handed a delivery back: ...` | It is back in the queue, and the process is about to stop: Discord no longer takes the bot's token |
+| `... was not held any more ...` | The result was recorded after all, or another worker has it. Look at the line before |
+| `... was no longer held by this worker ...` | It took longer than the lease, so another worker may do it again |
+| `giving up on delivery ...`, `... cannot be handled ...` | It failed for good. The line says why |
+
 **Deploy and roll back**, as described in [scripts/README.md](../scripts/README.md):
 
 ```sh

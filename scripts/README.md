@@ -195,11 +195,12 @@ The script does these steps in order:
    healthy. If one is not, it says so and how to see why. It does not roll back, because the main
    process works the queue as well, and the exit code stays the same.
 10. On failure, it saves the app logs to `/var/log/shannon-failed-<commit>.log`, with the workers'
-    logs below them, and prints the last forty lines of the app's. If the previous build has the
-    database's revision, it puts the previous image back and checks that it is healthy. Its workers
-    come back with it, or none if it is from before them. If the old build then waits only on
-    Discord, it says so. If the previous build lacks the revision, it prints `NOT ROLLING BACK` and
-    leaves the new build running, because the old image could not start.
+    logs below them, and prints the last forty lines of the app's. Each is the container's
+    name and then one JSON object, unless `.env` says `SHANNON_LOG_FORMAT=text`. If the previous
+    build has the database's revision, it puts the previous image back and checks that it is
+    healthy. Its workers come back with it, or none if it is from before them. If the old build then
+    waits only on Discord, it says so. If the previous build lacks the revision, it prints
+    `NOT ROLLING BACK` and leaves the new build running, because the old image could not start.
 
 ## A deploy that was stopped
 
