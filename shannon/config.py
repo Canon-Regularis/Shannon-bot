@@ -12,6 +12,9 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        # A setting that is refused would otherwise be printed, with the start of whichever secret
+        # stands first beside it. Issue #216.
+        hide_input_in_errors=True,
     )
 
     # Credentials are SecretStr so the first careless `logger.debug` of the settings prints

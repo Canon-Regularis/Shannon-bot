@@ -238,6 +238,19 @@ class TestTheLeaseCoversItsBatch:
         assert settings.worker_batch_size == 100
 
 
+def test_a_setting_that_is_refused_is_not_printed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Issue #216. Pydantic shows what it was given, and that starts with the bot's token."""
+    monkeypatch.setenv("SHANNON_DISCORD_TOKEN", BOT_TOKEN)
+    monkeypatch.setenv("SHANNON_WORKER_LEASE_SECONDS", "1")
+
+    with pytest.raises(ValidationError) as refused:
+        Settings()
+
+    assert "worker_lease_seconds" in str(refused.value)
+    assert "input_value" not in str(refused.value)
+    assert BOT_TOKEN[:6] not in str(refused.value)
+
+
 class TestReadingSettingsOnce:
     """`get_settings` is what wiring calls, and it had never been called by anything else."""
 
