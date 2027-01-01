@@ -163,7 +163,10 @@ class TeamLinkingService:
     async def link(self, *, guild_id: int, github_team: str, discord_role_id: int) -> str:
         slug = github_team.strip().lstrip("@")
         if not is_team_slug(slug):
-            raise InvalidGitHubTeamError(f"{code_span(github_team)} is not a GitHub team.")
+            raise InvalidGitHubTeamError(
+                f"{code_span(github_team)} is not a GitHub team.",
+                logged="what was typed is not a GitHub team.",
+            )
 
         async with self._sessionmaker() as session, session.begin():
             repository = await RepositoryStore(session).get_by_guild(guild_id)

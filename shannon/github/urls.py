@@ -77,17 +77,20 @@ def _parse_object_url(link: str, wanted: str) -> RepositoryRef:
     owner, repo, segments = _split_repository_path(link)
 
     if len(segments) < 4:
-        raise UnparseableLinkError(f"{code_span(link)} does not point at {_KINDS[wanted]}")
+        raise _refused(link, f"does not point at {_KINDS[wanted]}")
 
     kind = segments[2]
     if kind == wanted:
         return RepositoryRef(owner=owner, name=repo, number=_parse_number(segments[3], link))
 
     if kind in _KINDS:
-        raise UnparseableLinkError(
-            f"{code_span(link)} is {_KINDS[kind]} link, not {_KINDS[wanted]} link"
-        )
-    raise UnparseableLinkError(f"{code_span(link)} does not point at {_KINDS[wanted]}")
+        raise _refused(link, f"is {_KINDS[kind]} link, not {_KINDS[wanted]} link")
+    raise _refused(link, f"does not point at {_KINDS[wanted]}")
+
+
+def _refused(typed: str, why: str, *, what: str = "the link") -> UnparseableLinkError:
+    """Quotes the link to whoever pasted it, and not to the log."""
+    return UnparseableLinkError(f"{code_span(typed)} {why}", logged=f"{what} {why}")
 
 
 def _split_repository_path(link: str) -> tuple[str, str, list[str]]:
@@ -103,28 +106,30 @@ def _split_repository_path(link: str) -> tuple[str, str, list[str]]:
     try:
         parsed = urlparse(raw)
         host = parsed.hostname or ""
-    except ValueError as exc:
+    except ValueError:
         # An unbalanced square bracket looks like a malformed IPv6 host, and urlparse raises
-        # rather than returning anything.
-        raise UnparseableLinkError(f"{code_span(link)} is not a usable link") from exc
+        # rather than returning anything. Not chained, because its text quotes the host.
+        raise _refused(link, "is not a usable link") from None
 
     if parsed.scheme not in {"http", "https"}:
-        raise UnparseableLinkError(f"{code_span(link)} is not an http or https link")
+        raise _refused(link, "is not an http or https link")
 
     if host.lower().removeprefix("www.") != GITHUB_HOST:
-        raise UnparseableLinkError(f"{code_span(link)} is not a {GITHUB_HOST} link")
+        raise _refused(link, f"is not a {GITHUB_HOST} link")
 
     segments = [segment for segment in parsed.path.split("/") if segment]
     if len(segments) < 2:
-        raise UnparseableLinkError(f"{code_span(link)} does not contain an owner and repository")
+        raise _refused(link, "does not contain an owner and repository")
 
     owner, repo = segments[0], segments[1].removesuffix(".git")
     # `fullmatch` for the reason `commit_url` gives. urlsplit drops newlines today, but these
     # names go into API paths signed with the bot's token, so the check stands on its own. #271.
     if not _OWNER.fullmatch(owner):
-        raise UnparseableLinkError(f"{code_span(owner)} is not a valid GitHub owner")
+        raise _refused(owner, "is not a valid GitHub owner", what="the owner in the link")
     if not _REPO.fullmatch(repo) or repo in _NOT_REPOSITORIES:
-        raise UnparseableLinkError(f"{code_span(repo)} is not a valid GitHub repository name")
+        raise _refused(
+            repo, "is not a valid GitHub repository name", what="the repository in the link"
+        )
 
     return owner, repo, segments
 
@@ -136,8 +141,8 @@ def _parse_number(segment: str, link: str) -> int:
     into a number nobody typed, and of superscripts and circled digits, which raise on conversion.
     """
     if not (segment.isascii() and segment.isdigit()):
-        raise UnparseableLinkError(f"{code_span(link)} has no valid number")
+        raise _refused(link, "has no valid number")
     number = int(segment)
     if number < 1:
-        raise UnparseableLinkError(f"{code_span(link)} has no valid number")
+        raise _refused(link, "has no valid number")
     return number

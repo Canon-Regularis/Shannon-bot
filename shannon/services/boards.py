@@ -352,7 +352,9 @@ class BoardLinkingService:
                     "owner against who owns it - a board number is a sequence GitHub keeps per "
                     "account, so the pair means something neither half does alone. If the board "
                     "belongs to somebody else, name its owner too, and your authorisation has to "
-                    "cover it."
+                    "cover it.",
+                    logged=f"board {project_number} of the owner asked for cannot be opened with "
+                    "their authorisation.",
                 )
 
             # Read again, and held until this commits. GitHub was asked with no lock held, so

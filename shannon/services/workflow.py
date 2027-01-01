@@ -642,12 +642,15 @@ class ItemWorkflow:
         if isinstance(reserved, Priority):
             raise WorkflowRefusedError(
                 f"{code_span(name)} already means {spoken(reserved)} priority here. Run "
-                f"/priority and pick {spoken(reserved)} instead."
+                f"/priority and pick {spoken(reserved)} instead.",
+                logged=f"the label typed already means {spoken(reserved)} priority here.",
             )
         # A status label names its column rather than a status since issue #246, so the column is
         # what to pick: `status: Ready To Merge` is a column this bot has no status for.
         raise WorkflowRefusedError(
-            f"{code_span(name)} is a workflow status here. Run /status and pick {reserved} instead."
+            f"{code_span(name)} is a workflow status here. Run /status and pick {reserved} "
+            "instead.",
+            logged="the label typed is a workflow status here.",
         )
 
     async def _status_label(
@@ -664,7 +667,9 @@ class ItemWorkflow:
             raise WorkflowRefusedError(
                 f"{code_span(name)} is {len(name)} characters, and GitHub takes a label of "
                 f"{labels.LONGEST_LABEL} at most. Give that column a shorter name on the board to "
-                "use it here."
+                "use it here.",
+                logged=f"a status label of {len(name)} characters, and GitHub takes "
+                f"{labels.LONGEST_LABEL} at most.",
             )
         return label
 
@@ -716,7 +721,8 @@ class ItemWorkflow:
         rest = len(known) - _ENOUGH_TO_SHOW
         raise WorkflowRefusedError(
             f"{found.full_name} has no label called {code_span(name)}. It has: {shown}"
-            + (f", and {rest} more." if rest > 1 else ", and one more." if rest == 1 else ".")
+            + (f", and {rest} more." if rest > 1 else ", and one more." if rest == 1 else "."),
+            logged=f"{found.full_name} has no label of the name typed.",
         )
 
     async def _move_the_card(

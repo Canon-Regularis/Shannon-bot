@@ -169,8 +169,10 @@ class TestTheNameThisBotOwns:
     async def test_the_refusal_names_the_command_and_the_word_to_pick(
         self, workflow: ItemWorkflow, thread_id: int
     ) -> None:
-        with pytest.raises(WorkflowRefusedError, match="/status and pick In review"):
+        with pytest.raises(WorkflowRefusedError) as refused:
             await workflow.set_label(thread_id=thread_id, name="IN_REVIEW", adding=True)
+
+        assert "/status and pick In review" in refused.value.message
 
     @pytest.mark.parametrize("name", ["critical", "urgent", "minor", "p-high"])
     async def test_anything_the_priority_parser_reads_is_refused(
@@ -186,8 +188,10 @@ class TestTheNameThisBotOwns:
     async def test_the_priority_refusal_names_its_command_and_word(
         self, workflow: ItemWorkflow, thread_id: int
     ) -> None:
-        with pytest.raises(WorkflowRefusedError, match="/priority and pick Medium"):
+        with pytest.raises(WorkflowRefusedError) as refused:
             await workflow.set_label(thread_id=thread_id, name="moderate", adding=True)
+
+        assert "/priority and pick Medium" in refused.value.message
 
     async def test_it_is_refused_before_github_is_asked_anything(
         self, workflow: ItemWorkflow, thread_id: int, github: FakeGitHubClient
@@ -205,16 +209,20 @@ class TestTheNameTheRepositoryDoesNotHave:
     async def test_an_unknown_name_is_refused(
         self, workflow: ItemWorkflow, thread_id: int, github: FakeGitHubClient
     ) -> None:
-        with pytest.raises(WorkflowRefusedError, match="no label called"):
+        with pytest.raises(WorkflowRefusedError) as refused:
             await workflow.set_label(thread_id=thread_id, name="bugg", adding=True)
 
+        assert "no label called `bugg`" in refused.value.message
+        assert "bugg" not in refused.value.logged
         assert github.label_calls == []
 
     async def test_the_refusal_lists_what_the_repository_does_have(
         self, workflow: ItemWorkflow, thread_id: int
     ) -> None:
-        with pytest.raises(WorkflowRefusedError, match="good first issue"):
+        with pytest.raises(WorkflowRefusedError) as refused:
             await workflow.set_label(thread_id=thread_id, name="bugg", adding=True)
+
+        assert "good first issue" in refused.value.message
 
     async def test_a_repository_with_no_labels_says_so_differently(
         self, workflow: ItemWorkflow, thread_id: int, github: FakeGitHubClient

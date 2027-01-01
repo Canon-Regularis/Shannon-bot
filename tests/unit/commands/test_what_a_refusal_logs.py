@@ -306,7 +306,8 @@ async def test_a_refusal_is_logged_once_as_a_warning(
     an operator filters on.
     """
     with caplog.at_level(logging.WARNING, logger=logger):
-        await runs(RepositoryMismatchError(REFUSAL))
+        # What the person is told quotes them, and the line has to be the other one (#216).
+        await runs(RepositoryMismatchError("you typed acme/gadget", logged=REFUSAL))
 
     written = [(record.levelname, record.getMessage()) for record in caplog.records]
     assert written == [("WARNING", line)]

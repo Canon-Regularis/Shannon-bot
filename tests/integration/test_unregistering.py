@@ -537,9 +537,11 @@ class TestUnbinding:
         github = FakePermissions("admin")
         service = RepositoryUnregistrationService(db_sessionmaker, github)
 
-        with pytest.raises(RepositoryMismatchError):
+        with pytest.raises(RepositoryMismatchError) as refused:
             await service.unregister(guild_id=GUILD, full_name="acme/something", login="octocat")
 
+        assert "not acme/something" in refused.value.message
+        assert "acme/something" not in refused.value.logged
         assert github.asked == []
 
     async def test_the_confirmation_ignores_case_and_stray_spaces(

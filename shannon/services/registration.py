@@ -217,5 +217,6 @@ class RepositoryRegistrationService:
         where = f" {INSTALL_URL.format(slug=slug)}" if slug else ""
         raise NotInstalledError(
             f"This bot cannot see {owner}/{name}. Install the GitHub App on it and run "
-            f"/register again.{where}"
+            f"/register again.{where}",
+            logged="this bot cannot see the repository in the link.",
         )

@@ -107,7 +107,7 @@ def build_refresh_command(
             except ShannonError as error:
                 # `repository` rather than a kind: an item that fails is counted rather than
                 # raised, so what reaches here is about the repository or about GitHub.
-                logger.warning("/refresh could not finish: %s", error.message)
+                logger.warning("/refresh could not finish: %s", error.logged)
                 await reply(invocation, reply_for(error, noun="repository"))
             else:
                 await reply(invocation, done(_said(outcome, _KINDS[wanted])))

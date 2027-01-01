@@ -137,7 +137,7 @@ def build_register_command(
             )
         except ShannonError as error:
             # Worded as every other command words it, so one search finds them all (#267).
-            logger.warning("/register could not finish: %s", error.message)
+            logger.warning("/register could not finish: %s", error.logged)
             await reply(invocation, reply_for(error, noun="repository"))
         else:
             await reply(

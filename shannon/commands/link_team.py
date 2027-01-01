@@ -54,7 +54,7 @@ def build_link_team_command(service: LinksTeams, gate: PermissionGate) -> SlashC
                 discord_role_id=role.id,
             )
         except ShannonError as error:
-            logger.warning("/link_team could not finish: %s", error.message)
+            logger.warning("/link_team could not finish: %s", error.logged)
             await reply(invocation, reply_for(error, noun="team"))
         else:
             warning = _unmentionable_role_warning(role, permits(interaction.app_permissions))

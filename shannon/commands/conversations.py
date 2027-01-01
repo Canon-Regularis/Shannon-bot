@@ -143,7 +143,7 @@ async def _act(
         act = service.start if starting else service.stop
         full_name, number = await act(thread_id=where.channel_id, by=interaction.user.id)
     except ShannonError as error:
-        logger.warning("/%s could not finish: %s", command, error.message)
+        logger.warning("/%s could not finish: %s", command, error.logged)
         await reply(interaction, reply_for(error))
     else:
         await reply(interaction, done(_said(full_name, number, starting=starting)))

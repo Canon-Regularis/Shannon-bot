@@ -86,7 +86,9 @@ class ManualSync:
 
         if named is None or named.github_repo_id != registered.github_repo_id:
             raise RepositoryMismatchError(
-                f"This server is registered to {registered.full_name}, not {ref.full_name}."
+                f"This server is registered to {registered.full_name}, not {ref.full_name}.",
+                logged=f"This server is registered to {registered.full_name}, not to the "
+                "repository in the link.",
             )
 
         async with self._sessionmaker() as session, session.begin():
@@ -113,7 +115,10 @@ class ManualSync:
             # The link parsers guarantee a number, so this is a contract breach rather than
             # user error. Not an assert: those vanish under `python -O`. Checked before any read:
             # the rename check below asks GitHub and writes the new name.
-            raise UnparseableLinkError(f"{code_span(link)} has no {self._noun} number.")
+            raise UnparseableLinkError(
+                f"{code_span(link)} has no {self._noun} number.",
+                logged=f"the link has no {self._noun} number.",
+            )
 
         # Plain values out of the session, not the row itself: reading an ORM attribute after
         # its session has closed raises DetachedInstanceError.
