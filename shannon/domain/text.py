@@ -57,6 +57,17 @@ def lines_within(text: str, budget: int) -> list[str]:
     return kept
 
 
+# Long enough for any reason GitHub or Discord gives, and short enough that an error page is not
+# copied whole into the log.
+LONGEST_REASON = 300
+
+
+def in_one_line(said: object, *, longest: int = LONGEST_REASON) -> str:
+    """What another service said went wrong, short enough to go into a message of ours. #216."""
+    text = " ".join(str(said).split())
+    return text if len(text) <= longest else f"{text[: longest - 1]}…"
+
+
 _BACKTICK_RUN = re.compile(r"``+")
 
 

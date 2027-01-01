@@ -37,6 +37,7 @@ import discord
 import pytest
 
 from shannon.discord_bot import responses
+from shannon.discord_bot.errors import DiscordGatewayError
 from shannon.discord_bot.panels import Accent, Panel
 from shannon.discord_bot.responses import (
     OWED,
@@ -44,6 +45,7 @@ from shannon.discord_bot.responses import (
     SUCCEEDED,
     defer,
     done,
+    in_the_channel,
     owed,
     refused,
     reply,
@@ -290,6 +292,25 @@ class TestAReplyThatGoesAway:
         assert interaction.deleted == [False]
         assert "never retrieved" not in caplog.text
         assert not responses._DELETES, "a finished delete was held on to"
+
+
+async def test_a_public_line_discord_refuses_says_why_in_one_short_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #216. Discord's answer can be a whole web page, and this goes into the log."""
+    interaction = FakeInteraction()
+    refusal = discord.HTTPException(MagicMock(status=502), "a line of a page\n" * 200)
+
+    async def refuses(*_: object, **__: object) -> None:
+        raise refusal
+
+    monkeypatch.setattr(interaction.response, "send_message", refuses)
+
+    with pytest.raises(DiscordGatewayError) as raised:
+        await in_the_channel(interaction, "Verified.")
+
+    assert "\n" not in str(raised.value)
+    assert len(str(raised.value)) < 400
 
 
 class TestTheThreeOutcomesAReplyCanHave:

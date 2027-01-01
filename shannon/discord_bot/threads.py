@@ -24,6 +24,7 @@ from shannon.discord_bot.errors import (
 )
 from shannon.discord_bot.layout import as_message
 from shannon.discord_bot.panels import Panel
+from shannon.domain.text import in_one_line
 
 logger = logging.getLogger(__name__)
 
@@ -310,12 +311,14 @@ def _translated(what: str) -> Generator[None]:
     try:
         yield
     except discord.Forbidden as exc:
-        raise DiscordPermissionError(f"Discord will not let the bot {what}: {exc}") from exc
+        raise DiscordPermissionError(
+            f"Discord will not let the bot {what}: {in_one_line(exc)}"
+        ) from exc
     except discord.HTTPException as exc:
-        raise DiscordGatewayError(f"Discord refused to {what}: {exc}") from exc
+        raise DiscordGatewayError(f"Discord refused to {what}: {in_one_line(exc)}") from exc
     except UNREACHABLE as exc:
         raise DiscordUnreachableError(
-            f"could not reach Discord to {what}: {type(exc).__name__} {exc}"
+            f"could not reach Discord to {what}: {type(exc).__name__} {in_one_line(exc)}"
         ) from exc
 
 
@@ -593,7 +596,7 @@ class DiscordThreadGateway:
             # up is one it cannot vouch for, which is not the same as one who has left.
             raise DiscordGatewayError(
                 f"Discord would not say whether {user_id} is in server {guild_id}: "
-                f"{type(exc).__name__} {exc}"
+                f"{type(exc).__name__} {in_one_line(exc)}"
             ) from exc
 
     def _settled(self, lookup: asyncio.Task[discord.Member]) -> None:
@@ -698,11 +701,12 @@ class DiscordThreadGateway:
             ) from exc
         except discord.HTTPException as exc:
             raise DiscordGatewayError(
-                f"Discord refused to look up {noun} {snowflake}: {exc}"
+                f"Discord refused to look up {noun} {snowflake}: {in_one_line(exc)}"
             ) from exc
         except UNREACHABLE as exc:
             raise DiscordUnreachableError(
-                f"could not reach Discord to look up {noun} {snowflake}: {type(exc).__name__} {exc}"
+                f"could not reach Discord to look up {noun} {snowflake}: "
+                f"{type(exc).__name__} {in_one_line(exc)}"
             ) from exc
 
     async def _channel(

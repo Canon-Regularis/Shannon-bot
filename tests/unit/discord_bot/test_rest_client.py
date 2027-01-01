@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
+from unittest.mock import MagicMock
 
 import aiohttp
 import discord
@@ -341,6 +342,30 @@ class TestWhetherTheBotIsInAServer:
             await gateway.is_in(GUILD)
 
         assert not isinstance(raised.value, PermanentError)
+
+    @pytest.mark.parametrize("kind", [ConnectionResetError, "a page"])
+    async def test_why_is_one_short_line(
+        self,
+        client: SignedInClient,
+        gateway: RestThreadGateway,
+        monkeypatch: pytest.MonkeyPatch,
+        kind: type[Exception] | str,
+    ) -> None:
+        """Issue #216. It goes into the log and into `last_error`, and can be a whole web page."""
+        page = "a line of a page\n" * 200
+
+        async def fetch(guild_id: int, *, with_counts: bool = True) -> discord.Guild:
+            if isinstance(kind, str):
+                raise discord.HTTPException(MagicMock(status=502), page)
+            raise kind(page)
+
+        monkeypatch.setattr(client, "fetch_guild", fetch)
+
+        with pytest.raises(DiscordGatewayError) as raised:
+            await gateway.is_in(GUILD)
+
+        assert "\n" not in str(raised.value)
+        assert len(str(raised.value)) < 450
 
     @pytest.mark.parametrize("error", [ConnectionResetError(), aiohttp.ServerDisconnectedError()])
     async def test_a_discord_that_cannot_be_reached_is_not_one_either(
