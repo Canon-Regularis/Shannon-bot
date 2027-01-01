@@ -306,7 +306,7 @@ def build_board_command(
             # bare message in red, so a spent rate limit read as GitHub's raw sentence with no
             # wait, and nothing reached the log. The board's own refusals have rows of their own
             # there, so their words are unchanged. Issue #267.
-            logger.warning("/board link could not finish: %s", error.message)
+            logger.warning("/board link could not finish: %s", error.logged)
             await reply(invocation, reply_for(error, noun="board"))
             return
 
@@ -384,7 +384,7 @@ def build_board_command(
             standing = await boards.standing(guild_id=guild_id, asking=invocation.user.id)
         except ShannonError as error:
             # Through the reply table, for the reason `link` gives. Issue #267.
-            logger.warning("/board show could not finish: %s", error.message)
+            logger.warning("/board show could not finish: %s", error.logged)
             await reply(invocation, reply_for(error, noun="board"))
             return
 

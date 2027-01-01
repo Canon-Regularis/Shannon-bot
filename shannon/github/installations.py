@@ -33,6 +33,7 @@ from shannon.github.transport import (
     holding,
     is_rate_limited,
     retry_after,
+    unreachable,
 )
 
 logger = logging.getLogger(__name__)
@@ -414,7 +415,7 @@ class InstallationTokens:
             async with cut_off():
                 return await self._http.request(method, url, params=params, headers=headers)
         except httpx.HTTPError as exc:
-            raise GitHubUnavailableError(f"Could not reach GitHub: {exc}") from exc
+            raise unreachable(exc) from exc
 
 
 def _app_refusal(response: httpx.Response, *, asking: str, do: str, refused: str) -> GitHubError:

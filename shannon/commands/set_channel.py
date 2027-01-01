@@ -106,7 +106,7 @@ def build_set_channel_command(
                 channel_id=channel.id,
             )
         except ShannonError as error:
-            logger.warning("/set_channel could not move the threads: %s", error.message)
+            logger.warning("/set_channel could not move the threads: %s", error.logged)
             await reply(
                 invocation,
                 owed(

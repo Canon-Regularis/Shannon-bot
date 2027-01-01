@@ -138,7 +138,9 @@ def _status_command(
             # since issue #246: `Ready To Merge` moves the card and the label, and the item keeps
             # its status. Asked here, after the defer, because it can be a GitHub read.
             if wanted is None and await columns.column_named(where.guild_id, typed) is None:
-                raise WorkflowRefusedError(_not_a_status(typed))
+                raise WorkflowRefusedError(
+                    _not_a_status(typed), logged="that is not a status or a column of the board"
+                )
             # The text goes down as the column too. The status decides the lock and the block in
             # Discord; the column decides the label and which of the board's own columns the card
             # lands in, which are not the same question on a board with two columns for one
@@ -151,7 +153,17 @@ def _status_command(
                 acting=invocation.user.id,
             )
 
-        await _act(invocation, "status", gate, access, move, said=typed, nowhere=_no_column(typed))
+        await _act(
+            invocation,
+            "status",
+            gate,
+            access,
+            move,
+            said=typed,
+            # Only a name this bot knows: what was typed can be anything at all.
+            logged=spoken(wanted) if wanted is not None else "(another column)",
+            nowhere=_no_column(typed),
+        )
 
     run.autocomplete("to")(_suggesting(columns))
 
@@ -179,6 +191,7 @@ def _priority_command(
                 thread_id=where.channel_id, priority=wanted, acting=invocation.user.id
             ),
             said=f"{spoken(wanted)} priority",
+            logged=f"{spoken(wanted)} priority",
             nowhere=_no_option(spoken(wanted)),
         )
 
@@ -195,6 +208,7 @@ async def _act(
     call: Callable[[InAThread], Awaitable[WorkflowOutcome]],
     *,
     said: str,
+    logged: str,
     nowhere: str,
 ) -> None:
     """The half both of them share: check, defer, call, answer.
@@ -202,7 +216,8 @@ async def _act(
     `call` is handed the place the guards approved, guild and thread both, so it never reads them
     back off the interaction and re-checks what the guards already refused. Issue #267. `nowhere`
     is the sentence for a board with no place for this: a column for a status, and an option of
-    the Priority field for a priority.
+    the Priority field for a priority. `said` is the state as the person gave it and `logged` is it
+    as the log may have it.
 
     Two checks, in this order on purpose. The Discord role first, because somebody
     without it should be told that rather than told about a GitHub account they may
@@ -227,7 +242,7 @@ async def _act(
         # The value as well as the name. With eight commands the name said what was asked
         # for; with two it does not, and "/status could not finish" names neither the item
         # nor the state somebody wanted.
-        logger.warning("/%s %s could not finish: %s", name, said, error.message)
+        logger.warning("/%s %s could not finish: %s", name, logged, error.logged)
         await reply(interaction, reply_for(error))
     else:
         await reply(interaction, done(_said(outcome, said, nowhere)))

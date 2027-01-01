@@ -134,7 +134,7 @@ async def _act(
     try:
         outcome = await service.set_label(thread_id=where.channel_id, name=name, adding=adding)
     except ShannonError as error:
-        logger.warning("/%s could not finish: %s", command, error.message)
+        logger.warning("/%s could not finish: %s", command, error.logged)
         await reply(interaction, reply_for(error))
     else:
         await reply(interaction, done(_said(outcome, adding=adding)))

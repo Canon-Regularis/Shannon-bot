@@ -21,7 +21,11 @@ from shannon.db.stores.user_links import UserLinkStore
 from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.threads import PostsToThread
 from shannon.domain.errors import ShannonError
-from shannon.github.errors import GitHubRateLimitError, GitHubUnavailableError
+from shannon.github.errors import (
+    GitHubRateLimitError,
+    GitHubRefusedError,
+    GitHubUnavailableError,
+)
 from shannon.services.locating import locate_item
 from shannon.services.stopping import StopSignal
 from shannon.services.transcripts.lines import Tagged, TranscriptLine
@@ -247,12 +251,17 @@ class TranscriptFlusher:
             await self._done(batch, claim, read)
             return
 
+        refused: ShannonError | None = None
         try:
             await self._publisher.publish(found, lines, thread_id=batch.discord_thread_id)
         except ShannonError as error:
-            await self._failed(batch, claim, error, read=read)
+            refused = error
+        if refused is None:
+            await self._done(batch, claim, read)
             return
-        await self._done(batch, claim, read)
+        # Out here, so that a failure while dealing with it is not chained to it: a traceback would
+        # then print GitHub's words, which `_why` keeps out of the log (#216).
+        await self._failed(batch, claim, refused, read=read)
 
     async def _lines(
         self, guild_id: int, conversation_id: int, through: int
@@ -350,7 +359,7 @@ class TranscriptFlusher:
                 "could not publish the transcript for conversation %s, and the claim is no longer "
                 "this pass's (taken over, or its batch was deleted): %s",
                 batch.conversation_id,
-                error.message,
+                _why(error),
             )
             return
         held_since = max(batch.oldest, self._up_since)
@@ -362,7 +371,7 @@ class TranscriptFlusher:
                 batch.conversation_id,
                 held_since.isoformat(),
                 self._held_through_outage,
-                error.message,
+                _why(error),
             )
         else:
             logger.warning(
@@ -370,7 +379,7 @@ class TranscriptFlusher:
                 batch.conversation_id,
                 failures,
                 MOST_ATTEMPTS,
-                error.message,
+                _why(error),
             )
         if failures < MOST_ATTEMPTS and not held_too_long:
             return
@@ -389,6 +398,17 @@ class TranscriptFlusher:
                 batch.discord_thread_id,
                 exc_info=True,
             )
+
+
+def _why(error: ShannonError) -> str:
+    """The failure as the log may have it. Issue #216.
+
+    GitHub's own words about a refusal answer a request whose body was the transcript, so they are
+    left out of the log. The thread is told them, and everybody there has read the words already.
+    """
+    if isinstance(error, GitHubRefusedError):
+        return "GitHub refused it, for the reason the thread is given if it is dropped"
+    return error.logged
 
 
 def _is_outage(error: ShannonError) -> bool:

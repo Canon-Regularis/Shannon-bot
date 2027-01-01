@@ -42,6 +42,12 @@ POOL_TIMEOUT_SECONDS = 5.0
 POOL_RECYCLE_SECONDS = 1800
 
 
+# Said on every engine: an error from the database then names the statement and not what was in it.
+# What a failed insert carried was whole Discord messages and one-time link states, printed by
+# whoever logged the error and kept in `webhook_events.last_error`. Issue #216.
+HIDE_WHAT_A_STATEMENT_CARRIED = True
+
+
 def build_engine(database_url: str, *, echo: bool = False, deliveries: int = 1) -> AsyncEngine:
     """Build the engine, saying which setting is wrong when the URL will not parse.
 
@@ -82,12 +88,15 @@ def _pooled(database_url: str, *, size: int, overflow: int, echo: bool = False) 
             max_overflow=overflow,
             pool_timeout=POOL_TIMEOUT_SECONDS,
             pool_recycle=POOL_RECYCLE_SECONDS,
+            hide_parameters=HIDE_WHAT_A_STATEMENT_CARRIED,
         )
-    except ArgumentError as error:
+    except (ArgumentError, ValueError):
+        # Neither repeated nor chained. A password with a colon in it is read as a port, and the
+        # error about the port then quotes the rest of the password. Issue #216.
         raise ArgumentError(
-            f"SHANNON_DATABASE_URL is not a database URL: {error}. It should look like "
+            "SHANNON_DATABASE_URL is not a database URL. It should look like "
             "postgresql+asyncpg://user:password@host:5432/database"
-        ) from error
+        ) from None
 
 
 def build_probe_engine(engine: AsyncEngine) -> AsyncEngine:
@@ -96,7 +105,12 @@ def build_probe_engine(engine: AsyncEngine) -> AsyncEngine:
     A cancelled pre-ping has SQLAlchemy terminate the asyncpg connection, which opens a second
     socket for the cancel and waits on it unbounded: one health check stalled eleven minutes.
     """
-    return create_async_engine(engine.url, poolclass=NullPool, pool_pre_ping=False)
+    return create_async_engine(
+        engine.url,
+        poolclass=NullPool,
+        pool_pre_ping=False,
+        hide_parameters=HIDE_WHAT_A_STATEMENT_CARRIED,
+    )
 
 
 # When Postgres decides that a holder of the lead which has gone quiet is gone: ten seconds, then
@@ -125,6 +139,7 @@ def build_lead_engine(engine: AsyncEngine) -> AsyncEngine:
         pool_pre_ping=False,
         isolation_level="AUTOCOMMIT",
         connect_args={"server_settings": LEAD_KEEPALIVE},
+        hide_parameters=HIDE_WHAT_A_STATEMENT_CARRIED,
     )
 
 

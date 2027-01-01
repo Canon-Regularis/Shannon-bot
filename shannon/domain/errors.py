@@ -1,9 +1,17 @@
 class ShannonError(Exception):
     """Base for every error this project raises deliberately."""
 
-    def __init__(self, message: str) -> None:
-        super().__init__(message)
+    def __init__(self, message: str, *, logged: str | None = None) -> None:
+        """`logged` is what the log is told, for a message that quotes what somebody typed.
+
+        The person gets their own words back. The log does not: a link pasted into `/pr` can carry
+        a token, and a log is read by more people than the reply is. Issue #216.
+
+        `str` is the logged one, because that is what a traceback prints.
+        """
         self.message = message
+        self.logged = message if logged is None else logged
+        super().__init__(self.logged)
 
 
 class PermanentError(ShannonError):

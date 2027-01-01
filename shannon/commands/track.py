@@ -144,7 +144,7 @@ def build_track_command(service: ChoosesWhatAThreadIsTold, gate: PermissionGate)
                     by=invocation.user.id,
                 )
         except ShannonError as error:
-            logger.warning("choosing which lines a thread is told failed: %s", error.message)
+            logger.warning("choosing which lines a thread is told failed: %s", error.logged)
             await reply(invocation, reply_for(error))
             return
         await reply(invocation, _answer(lines, kind, wanted))

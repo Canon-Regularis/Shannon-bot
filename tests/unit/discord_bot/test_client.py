@@ -514,8 +514,11 @@ class TestTheBackstopItself:
             await backstop(bot, interaction, app_commands.AppCommandError("boom"))
 
         [warning] = [r for r in caplog.records if r.levelname == "WARNING"]
-        assert "could not reach Discord to answer the failed slash command" in warning.getMessage()
-        assert "ServerDisconnectedError" in warning.getMessage()
+        # The kind of failure alone: its text can hold the address of the answer, and the token
+        # that lets anybody give it is part of that address (#216).
+        assert warning.getMessage() == (
+            "could not reach Discord to answer the failed slash command: ServerDisconnectedError"
+        )
         assert warning.exc_info is None
 
 

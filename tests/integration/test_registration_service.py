@@ -437,6 +437,7 @@ class TestARepositoryTheAppIsNotInstalledOn:
 
         assert "acme/secret" in refusal.value.message
         assert "https://github.com/apps/shannon-bot/installations/new" in refusal.value.message
+        assert "acme" not in refusal.value.logged
 
     async def test_a_deployment_whose_slug_could_not_be_read_still_says_the_useful_part(
         self, db_sessionmaker: async_sessionmaker[AsyncSession]

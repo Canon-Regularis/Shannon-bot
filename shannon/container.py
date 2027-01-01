@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, replace
 from datetime import timedelta
+from socket import gethostname
 from typing import Protocol
 
 import httpx
@@ -1295,7 +1296,13 @@ def build_container(
         github=github,
         queue=queue,
         worker=workers[0],
-        workers=DeliveryWorkers(workers, gateway_wait=worker_settings.gateway_wait),
+        workers=DeliveryWorkers(
+            workers,
+            gateway_wait=worker_settings.gateway_wait,
+            # There is one main process and any number of these, and in a container the host name
+            # is the id `docker ps` lists.
+            process=f"worker@{gethostname()}" if needs_discord else "main",
+        ),
         poller=ProjectPoller(
             sessionmaker,
             boards,

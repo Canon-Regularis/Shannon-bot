@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Sequence
 
 from fastapi import APIRouter, Header, HTTPException, Request, status
@@ -18,11 +19,20 @@ from shannon.api.dependencies import (
 from shannon.domain.json import JsonObject, is_json_object
 from shannon.github.webhooks.events import WebhookOutcome
 from shannon.github.webhooks.signature import SignatureResult, verify_any
+from shannon.github.webhooks.subjects import number_in, repository_in
+from shannon.logs import bind
 from shannon.services.delivery.queue import DeliveryInbox
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
+
+
+# What the two headers look like when GitHub sends them. Anybody can send anything in them, and they
+# go on the log's lines before the signature is checked, so one of another shape stays off. Never
+# cut to fit: half an id finds nothing, or another delivery. Issue #216.
+_DELIVERY_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
+_EVENT = re.compile(r"[a-z0-9_]{1,64}")
 
 
 class WebhookResponse(BaseModel):
@@ -41,11 +51,17 @@ async def receive_github_webhook(
     x_github_delivery: str = Header(default=""),
     x_hub_signature_256: str | None = Header(default=None),
 ) -> WebhookResponse:
+    bind(
+        delivery_id=x_github_delivery if _DELIVERY_ID.fullmatch(x_github_delivery) else None,
+        event=x_github_event if _EVENT.fullmatch(x_github_event) else None,
+    )
     if not x_github_event:
+        logger.warning("rejecting a delivery with no X-GitHub-Event header")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="X-GitHub-Event header is missing"
         )
     if not x_github_delivery:
+        logger.warning("rejecting a delivery with no X-GitHub-Delivery header")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="X-GitHub-Delivery header is missing"
         )
@@ -61,7 +77,14 @@ async def receive_github_webhook(
     )
     payload = _decode(body)
     action = payload.get("action")
+    number = number_in(payload)
+    bind(
+        repository=repository_in(payload),
+        github_object=f"#{number}" if number is not None else None,
+        action=action if isinstance(action, str) else None,
+    )
     if action is not None and not isinstance(action, str):
+        logger.warning("rejecting a delivery whose action is not text")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Payload action must be a string"
         )
@@ -204,11 +227,14 @@ def _decode(body: bytes) -> JsonObject:
     try:
         payload: object = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        # Signed, so GitHub sent it. Nothing of the body is said.
+        logger.warning("rejecting a delivery whose body is not JSON")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Body is not valid JSON"
         ) from exc
 
     if not is_json_object(payload):
+        logger.warning("rejecting a delivery whose body is not a JSON object")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Body must be a JSON object"
         )

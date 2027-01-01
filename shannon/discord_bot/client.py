@@ -182,8 +182,11 @@ class ShannonBot(discord.Client):
             with contextlib.suppress(discord.HTTPException):
                 await reply(DiscordInvocation(interaction), self._explain_error(error))
         except UNREACHABLE as unreachable:
+            # The type alone: its text can hold the address of the answer, and the token that lets
+            # anybody give it is part of that address. Issue #216.
             logger.warning(
-                "could not reach Discord to answer the failed slash command: %r", unreachable
+                "could not reach Discord to answer the failed slash command: %s",
+                type(unreachable).__name__,
             )
 
     def install(self, *commands: Installable) -> None:

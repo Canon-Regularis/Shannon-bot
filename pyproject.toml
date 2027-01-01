@@ -153,6 +153,7 @@ layers = [
     "github",
     "db",
     "domain",
+    "logs",
     "config",
 ]
 exhaustive = true
@@ -172,6 +173,7 @@ name = "FastAPI is only used by api/, runtime/, main.py and worker.py"
 type = "forbidden"
 source_modules = [
     "shannon.config",
+    "shannon.logs",
     "shannon.domain",
     "shannon.db",
     "shannon.github",
@@ -188,6 +190,7 @@ name = "discord.py is only imported by discord_bot/ and commands/"
 type = "forbidden"
 source_modules = [
     "shannon.config",
+    "shannon.logs",
     "shannon.domain",
     "shannon.db",
     "shannon.github",

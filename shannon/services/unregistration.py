@@ -68,7 +68,8 @@ class RepositoryUnregistrationService:
         if stored.repo_name.casefold() != full_name.strip().casefold():
             raise RepositoryMismatchError(
                 f"This server is registered to {stored.repo_name}, not {full_name.strip()}. "
-                "Run /unregister with the repository's full name to confirm."
+                "Run /unregister with the repository's full name to confirm.",
+                logged=f"This server is registered to {stored.repo_name}, not to what was typed.",
             )
 
         owner, _, name = stored.repo_name.partition("/")

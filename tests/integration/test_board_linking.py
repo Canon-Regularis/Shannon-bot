@@ -371,8 +371,10 @@ class TestTheBoardIsOpenedBeforeItIsStored:
     ) -> None:
         projects.opens = False
 
-        with pytest.raises(BoardUnreadableError, match="numbered 3"):
+        with pytest.raises(BoardUnreadableError) as refused:
             await service.assign(guild_id=1, project_number=PROJECT, typed_owner="", acting=LINKER)
+
+        assert "numbered 3" in refused.value.message
 
     async def test_nothing_is_written_when_it_does_not_open(
         self,
@@ -400,8 +402,10 @@ class TestTheBoardIsOpenedBeforeItIsStored:
         """
         projects.opens = False
 
-        with pytest.raises(BoardUnreadableError, match="number against the board's URL"):
+        with pytest.raises(BoardUnreadableError) as refused:
             await service.assign(guild_id=1, project_number=PROJECT, typed_owner="", acting=LINKER)
+
+        assert "number against the board's URL" in refused.value.message
 
     async def test_it_is_opened_with_the_linkers_own_authorisation(
         self, service: BoardLinkingService, projects: FakeProjects, registered: Repository

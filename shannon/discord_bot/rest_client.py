@@ -25,6 +25,7 @@ from shannon.discord_bot.errors import (
     SignedOutError,
 )
 from shannon.discord_bot.threads import UNREACHABLE, DiscordThreadGateway
+from shannon.domain.text import in_one_line
 
 logger = logging.getLogger(__name__)
 
@@ -118,12 +119,13 @@ class RestThreadGateway(DiscordThreadGateway):
             return False
         except discord.HTTPException as error:
             raise DiscordGatewayError(
-                f"Discord would not say whether the bot is in server {guild_id}: {error}"
+                f"Discord would not say whether the bot is in server {guild_id}: "
+                f"{in_one_line(error)}"
             ) from error
         except UNREACHABLE as error:
             raise DiscordUnreachableError(
                 f"could not reach Discord to ask whether the bot is in server {guild_id}: "
-                f"{type(error).__name__} {error}"
+                f"{type(error).__name__} {in_one_line(error)}"
             ) from error
         return True
 

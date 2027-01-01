@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import re
 from functools import lru_cache
+from typing import Literal
+from urllib.parse import unquote
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -12,6 +15,9 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        # A setting that is refused would otherwise be printed, with the start of whichever secret
+        # stands first beside it. Issue #216.
+        hide_input_in_errors=True,
     )
 
     # Credentials are SecretStr so the first careless `logger.debug` of the settings prints
@@ -86,6 +92,9 @@ class Settings(BaseSettings):
     api_host: str = "0.0.0.0"
     api_port: int = 8000
     log_level: str = "INFO"
+    # `json` for a server, where a program reads the log first, and `text` to read as it is.
+    # `compose.prod.yaml` asks for `json`, so this is what everybody else gets. Issue #216.
+    log_format: Literal["json", "text"] = "text"
 
     # The commit the running image was built from, stamped in by the Dockerfile and reported by
     # `/health`. Kept out of `.env.example`: compose passes that file as real environment
@@ -219,6 +228,12 @@ class Settings(BaseSettings):
     def _upper(cls, value: str) -> str:
         return value.upper()
 
+    @field_validator("log_format", mode="before")
+    @classmethod
+    def _blank_is_text(cls, value: object) -> object:
+        """`.env.example` leaves it blank, which compose turns into `json` and nothing else does."""
+        return (value.strip().lower() or "text") if isinstance(value, str) else value
+
     @field_validator("github_app_private_key")
     @classmethod
     def _unescape_newlines(cls, value: SecretStr) -> SecretStr:
@@ -246,6 +261,21 @@ class Settings(BaseSettings):
                 "can outlive its own lease"
             )
         return self
+
+    def secrets(self) -> tuple[str, ...]:
+        """Every credential this deployment holds, for the log to keep out. Issue #216.
+
+        Read off the types, so a new one is covered by being a `SecretStr`. Two of them hold
+        others: the database URL its password, which is also given as Postgres has it, and the
+        board key a list of keys.
+        """
+        values = [value.get_secret_value() for _, value in self if isinstance(value, SecretStr)]
+        # To the first `@` and to the last, because a password can hold one and so can what follows.
+        for password in (r"://[^:/]*:([^@]*)@", r"://[^:/]*:(.*)@", r"[?&]password=([^&]*)"):
+            if found := re.search(password, self.database_url.get_secret_value()):
+                values += [found[1], unquote(found[1])]
+        values += [key.strip() for key in self.board_credential_key.get_secret_value().split(",")]
+        return tuple(value for value in values if value)
 
 
 @lru_cache(maxsize=1)

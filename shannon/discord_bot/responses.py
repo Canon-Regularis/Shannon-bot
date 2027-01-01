@@ -13,6 +13,7 @@ from shannon.discord_bot.invocation import Invocation
 from shannon.discord_bot.layout import as_message
 from shannon.discord_bot.panels import Accent, Block, BlockKind, Panel
 from shannon.discord_bot.safe_text import fit_characters
+from shannon.domain.text import in_one_line
 
 # Command replies stay ephemeral: thread traffic is the signal, an acknowledgement is not.
 EPHEMERAL = True
@@ -110,7 +111,7 @@ async def in_the_channel(interaction: Invocation, message: str) -> None:
     try:
         await interaction.response.send_message(fit_characters(message), ephemeral=False)
     except discord.HTTPException as refusal:
-        raise DiscordGatewayError(str(refusal)) from refusal
+        raise DiscordGatewayError(in_one_line(refusal)) from refusal
 
 
 def done(message: str) -> Panel:

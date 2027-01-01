@@ -56,6 +56,8 @@ def run() -> None:
         host=settings.api_host,
         port=settings.api_port,
         timeout_graceful_shutdown=HTTP_GRACE_SECONDS,
+        log_config=None,
+        reset_contextvars=True,
     )
 
 

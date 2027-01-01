@@ -145,8 +145,11 @@ async def test_an_unregistered_guild_is_told_to_register(
 async def test_a_link_to_another_repository_is_refused(
     registered: Repository, manual: ManualSync, github: FakeGitHubClient
 ) -> None:
-    with pytest.raises(RepositoryMismatchError, match="not someone/else"):
+    with pytest.raises(RepositoryMismatchError) as refused:
         await manual.sync_link(guild_id=1, link="https://github.com/someone/else/pull/1")
+
+    assert "not someone/else" in refused.value.message
+    assert "someone/else" not in refused.value.logged
 
     assert github.pull_request_calls == []
 
@@ -500,8 +503,11 @@ class TestARenamedRepository:
         github = FakeGitHubClient(repositories={"someone/else": elsewhere})
         service = build_pull_request_link_sync(db_sessionmaker, github, sync_service)
 
-        with pytest.raises(RepositoryMismatchError, match="not someone/else"):
+        with pytest.raises(RepositoryMismatchError) as refused:
             await service.sync_link(guild_id=1, link="https://github.com/someone/else/pull/7")
+
+        assert "not someone/else" in refused.value.message
+        assert "someone/else" not in refused.value.logged
 
     async def test_a_link_to_nothing_at_all_is_still_refused(
         self,

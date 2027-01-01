@@ -969,7 +969,8 @@ Two words used below:
 | `SHANNON_DATABASE_URL` | `postgresql+asyncpg://shannon:shannon@localhost:5433/shannon` | The database. The default is the compose database |
 | `SHANNON_API_HOST` | `0.0.0.0` | The address the HTTP server listens on |
 | `SHANNON_API_PORT` | `8000` | The port the HTTP server listens on |
-| `SHANNON_LOG_LEVEL` | `INFO` | Uppercased, not validated |
+| `SHANNON_LOG_LEVEL` | `INFO` | Uppercased, not validated. `DEBUG` is for Shannon's own lines: discord.py, httpx and httpcore stay quieter, because at `DEBUG` they print messages and tokens |
+| `SHANNON_LOG_FORMAT` | blank | `json` or `text`. Blank means `json` under `compose.prod.yaml` and `text` everywhere else. Both put the delivery a line is about on the line (#216) |
 | `SHANNON_BUILD` | `unknown` | The commit the image was built from. `/health` reports it. The Dockerfile writes it, so do not set it: compose passes `.env` into the container, and a value there would override the real one. For that reason it is the only setting missing from `.env.example` |
 
 ### GitHub
@@ -1199,7 +1200,7 @@ before you point Shannon at one, and when somebody asks what a backup contains.
 | `tracked_items` | `title`, `github_url`, `shown_labels`, `project_column`, a pull request's branch names (`pr_base_ref`, `pr_head_ref`) and, for board tickets, `shown_fields` (the text of each board field), kept for as long as the repository is registered |
 | `item_assignments` | GitHub logins of authors, assignees and reviewers |
 | The Discord channel | Everything a thread shows. A thread's NAME is the item's title, and anybody who can see the channel can see it |
-| The log | Repository full name and item number on every delivery retry, and item titles at INFO from the project board poller |
+| The log | Repository full name and item number on every line about a delivery, and item titles at INFO from the project board poller. Never a message, a comment or a credential: they are taken out as each line is written (#216) |
 
 Pruning has two gaps:
 

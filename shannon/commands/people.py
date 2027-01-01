@@ -132,7 +132,7 @@ async def _act(
     try:
         outcome = await call(thread_id=where.channel_id, discord_user_id=discord_user_id)
     except ShannonError as error:
-        logger.warning("/%s could not finish: %s", name, error.message)
+        logger.warning("/%s could not finish: %s", name, error.logged)
         await reply(invocation, reply_for(error))
     else:
         await reply(invocation, done(_said(outcome, discord_user_id)))

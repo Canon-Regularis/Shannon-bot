@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -56,10 +56,12 @@ class Queue:
     async def lease(self, *, limit: int, lease_for: timedelta) -> Sequence[Delivery]:
         return (self.waiting.pop(0),) if self.waiting else ()
 
-    async def release(self, deliveries: Sequence[Delivery]) -> None:
+    async def release(self, deliveries: Sequence[Delivery]) -> Collection[int]:
         if self.release_fails:
             raise ConnectionError("the database went away")
-        self.released.extend(delivery.id for delivery in deliveries)
+        moved = [delivery.id for delivery in deliveries]
+        self.released.extend(moved)
+        return moved
 
     async def finish(self, delivery: Delivery, status: DeliveryStatus) -> None:
         self.finished.append(delivery.id)

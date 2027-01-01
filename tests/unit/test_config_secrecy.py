@@ -42,8 +42,7 @@ LEAKS = (
 )
 
 
-@pytest.fixture
-def settings() -> Settings:
+def with_every_secret() -> Settings:
     return Settings(
         discord_token=SecretStr(BOT_TOKEN),
         github_webhook_secret=SecretStr(WEBHOOK_SECRET),
@@ -55,6 +54,11 @@ def settings() -> Settings:
         discord_client_secret=SecretStr(DISCORD_SECRET),
         database_url=SecretStr(DATABASE_URL),
     )
+
+
+@pytest.fixture
+def settings() -> Settings:
+    return with_every_secret()
 
 
 def assert_hides_everything(text: str) -> None:
@@ -236,6 +240,51 @@ class TestTheLeaseCoversItsBatch:
         settings = Settings(worker_batch_size=100, worker_lease_seconds=6000)
 
         assert settings.worker_batch_size == 100
+
+
+def test_a_setting_that_is_refused_is_not_printed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Issue #216. Pydantic shows what it was given, and that starts with the bot's token."""
+    monkeypatch.setenv("SHANNON_DISCORD_TOKEN", BOT_TOKEN)
+    monkeypatch.setenv("SHANNON_WORKER_LEASE_SECONDS", "1")
+
+    with pytest.raises(ValidationError) as refused:
+        Settings()
+
+    assert "worker_lease_seconds" in str(refused.value)
+    assert "input_value" not in str(refused.value)
+    assert BOT_TOKEN[:6] not in str(refused.value)
+
+
+class TestTheLogFormat:
+    """Issue #216. `.env.example` ships it blank, and compose is what turns blank into json."""
+
+    @pytest.mark.parametrize(
+        ("written", "read"),
+        [("", "text"), ("  ", "text"), ("json", "json"), ("JSON", "json"), ("text", "text")],
+    )
+    def test_it_is_read_as_it_is_written(
+        self, written: str, read: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SHANNON_LOG_FORMAT", written)
+
+        assert Settings().log_format == read
+
+    def test_anything_else_stops_the_start(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("SHANNON_LOG_FORMAT", "yaml")
+
+        with pytest.raises(ValidationError, match="log_format"):
+            Settings()
+
+    def test_the_server_asks_for_json_and_a_laptop_does_not(self) -> None:
+        from pathlib import Path
+
+        root = Path(__file__).parents[2]
+        asked = "SHANNON_LOG_FORMAT: ${SHANNON_LOG_FORMAT:-json}"
+
+        # The main process and the workers.
+        assert (root / "compose.prod.yaml").read_text("utf-8").count(asked) == 2
+        assert "SHANNON_LOG_FORMAT" not in (root / "docker-compose.yml").read_text("utf-8")
+        assert Settings().log_format == "text"
 
 
 class TestReadingSettingsOnce:

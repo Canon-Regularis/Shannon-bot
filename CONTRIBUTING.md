@@ -187,6 +187,10 @@ they do. The rest follow the convention the code already uses.
   - A credential is a `SecretStr`. Give it a placeholder value in
     `tests/unit/test_config_secrecy.py`, and put that value into `LEAKS` and into the `settings`
     fixture, so the masking tests see it.
+- **A log line.**
+  - Name the item or the row it is about. Inside a delivery the delivery's id is added for you.
+  - Never pass it text somebody wrote: a message, a comment, or what was typed into a command. An
+    error that quotes one takes `logged=`, which is what the log gets instead (#216).
 - **A migration.**
   - Add a file in `migrations/versions/` named `NNNN_what_it_does.py`.
   - Set `revision = "NNNN"` and `down_revision` to the one before it. You number it by hand, not

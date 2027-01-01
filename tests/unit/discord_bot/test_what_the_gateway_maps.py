@@ -68,6 +68,26 @@ def _missing_from_the_cache(error: Exception) -> NonCallableMagicMock:
     return client
 
 
+class TestHowMuchOfDiscordsAnswerIsKept:
+    """Issue #216. It is the body of a web page when the refusal came from in front of Discord, and
+    it goes into the log and into `last_error`."""
+
+    PAGE = "<html>\n" + "a line of a page\n" * 200
+
+    @pytest.mark.parametrize("call", [_post, _update, _create, _post_in_channel])
+    @pytest.mark.parametrize("kind", [discord.HTTPException, discord.Forbidden])
+    async def test_it_is_one_short_line(
+        self, call: Call, kind: type[discord.HTTPException]
+    ) -> None:
+        error = kind(MagicMock(status=502), self.PAGE)
+
+        with pytest.raises(DiscordGatewayError) as caught:
+            await call(DiscordThreadGateway(_missing_from_the_cache(error)))
+
+        assert "\n" not in str(caught.value)
+        assert len(str(caught.value)) < 400
+
+
 class TestARefusedWrite:
     """A post or an update Discord refuses, named by what the bot was trying to do."""
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
@@ -919,8 +919,8 @@ class _PruneFails:
     async def lease(self, *, limit: int, lease_for: timedelta) -> Sequence[Delivery]:
         return await self._queue.lease(limit=limit, lease_for=lease_for)
 
-    async def release(self, deliveries: Sequence[Delivery]) -> None:
-        await self._queue.release(deliveries)
+    async def release(self, deliveries: Sequence[Delivery]) -> Collection[int]:
+        return await self._queue.release(deliveries)
 
     async def finish(self, delivery: Delivery, status: DeliveryStatus) -> None:
         await self._queue.finish(delivery, status)

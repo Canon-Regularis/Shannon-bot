@@ -52,7 +52,7 @@ async def _act(
     try:
         outcome = await service.sync_link(guild_id=guild_id, link=link)
     except ShannonError as error:
-        logger.warning("/%s could not finish: %s", name, error.message)
+        logger.warning("/%s could not finish: %s", name, error.logged)
         await reply(invocation, reply_for(error, noun=noun))
     else:
         verb = "Opened" if outcome.created else "Updated"

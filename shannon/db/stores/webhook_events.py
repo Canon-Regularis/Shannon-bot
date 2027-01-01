@@ -161,24 +161,26 @@ class WebhookEventStore:
         # RETURNING makes no promise about order, and the order is the point.
         return sorted(claimed, key=lambda row: row.id)
 
-    async def release(self, leases: Sequence[tuple[int, datetime]]) -> None:
-        """Hand leased deliveries back without counting an attempt against them.
+    async def release(self, leases: Sequence[tuple[int, datetime]]) -> frozenset[int]:
+        """Hand leased deliveries back without counting an attempt against them, and say which.
 
         Each by its id and when its lease ends, so one another worker has since taken is left to
         it. Leaving them locked would keep the replacement process from touching them until the
         lease ran out.
         """
         if not leases:
-            return
-        await self._session.execute(
+            return frozenset()
+        moved = await self._session.scalars(
             update(WebhookEvent)
             .where(
                 tuple_(WebhookEvent.id, WebhookEvent.locked_until).in_(leases),
                 WebhookEvent.status == DeliveryStatus.PROCESSING,
             )
             .values(status=DeliveryStatus.PENDING, locked_until=None)
+            .returning(WebhookEvent.id)
             .execution_options(synchronize_session=False)
         )
+        return frozenset(moved)
 
     async def finish(self, event_id: int, status: DeliveryStatus, *, held_until: datetime) -> bool:
         """Record the outcome, on the row this worker still holds, and say whether it did.

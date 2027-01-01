@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import logging
 import runpy
+from collections.abc import Iterator
+from typing import Any
 
 import discord
 import pytest
@@ -27,6 +29,7 @@ from shannon.config import Settings
 from shannon.container import Container
 from shannon.db.session import POOL_TIMEOUT_SECONDS
 from shannon.discord_bot.client import ExplainError, ShannonBot
+from shannon.logs import JsonFormatter, TextFormatter
 from shannon.main import HTTP_GRACE_SECONDS, build_app, configure_logging, run
 from shannon.services.transcripts.log import ConversationLog
 
@@ -227,6 +230,20 @@ class TestStartingTheProcess:
 
         assert served["timeout_graceful_shutdown"] == HTTP_GRACE_SECONDS
 
+    def test_uvicorn_writes_through_the_same_handler(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Issue #216. Its own would print a traceback with nothing hidden in it. And each request
+        starts with nothing in its context, or it could carry the delivery of the one before."""
+        served: dict[str, object] = {}
+        monkeypatch.setattr("shannon.main.uvicorn.run", lambda app, **kwargs: served.update(kwargs))
+        monkeypatch.setattr("shannon.main.get_settings", lambda: SETTINGS)
+        monkeypatch.setattr("shannon.main.configure_logging", lambda settings: None)
+        monkeypatch.setattr("shannon.main.build_app", lambda settings: None)
+
+        run()
+
+        assert served["log_config"] is None
+        assert served["reset_contextvars"] is True
+
     def test_a_delivery_waiting_for_a_connection_is_answered_before_it_is_cut(self) -> None:
         """A saturated pool is answered 503 once its wait is over. A grace that ended first would
         cut a delivery GitHub is still waiting on, and GitHub does not send it again (#272)."""
@@ -276,6 +293,16 @@ class TestStartingTheProcess:
         assert len(started) == 1, "python -m shannon.main did not start the app"
         assert isinstance(started[0], FastAPI)
 
+    @pytest.fixture
+    def levels_put_back(self) -> Iterator[None]:
+        """`configure_logging` sets the libraries' own, which every other test here shares."""
+        names = (None, "discord", "httpcore", "httpx", "pydantic_settings", "uvicorn")
+        before = {name: logging.getLogger(name).level for name in names}
+        yield
+        for name, level in before.items():
+            logging.getLogger(name).setLevel(level)
+
+    @pytest.mark.usefixtures("levels_put_back")
     def test_logging_is_set_up_from_the_configured_level(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -287,3 +314,36 @@ class TestStartingTheProcess:
         configure_logging(Settings(log_level="warning"))
 
         assert configured["level"] == "WARNING"
+
+    @pytest.mark.usefixtures("levels_put_back")
+    @pytest.mark.parametrize(("asked", "made"), [("json", JsonFormatter), ("text", TextFormatter)])
+    def test_and_from_the_configured_format(
+        self, asked: str, made: type[logging.Formatter], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One handler, and it knows this deployment's own secrets (#216)."""
+        configured: dict[str, Any] = {}
+        monkeypatch.setattr("shannon.main.logging.basicConfig", lambda **kw: configured.update(kw))
+
+        configure_logging(
+            Settings.model_validate({"log_format": asked, "discord_token": "a-token-of-ours-1234"})
+        )
+
+        (handler,) = configured["handlers"]
+        assert isinstance(handler.formatter, made)
+        record = logging.makeLogRecord({"msg": "it is a-token-of-ours-1234"})
+        assert "a-token-of-ours-1234" not in handler.format(record)
+
+    @pytest.mark.usefixtures("levels_put_back")
+    def test_debug_is_not_for_the_libraries_that_print_messages(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Issue #216. discord.py prints every message it is sent there, and its tokens."""
+        monkeypatch.setattr(
+            "shannon.main.logging.basicConfig",
+            lambda *, level, handlers: logging.getLogger().setLevel(level),
+        )
+
+        configure_logging(Settings(log_level="debug"))
+
+        assert logging.getLogger("discord.gateway").getEffectiveLevel() == logging.INFO
+        assert logging.getLogger("shannon").getEffectiveLevel() == logging.DEBUG

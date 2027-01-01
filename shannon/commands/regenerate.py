@@ -71,7 +71,7 @@ def build_regenerate_command(
                 # command takes no argument.
                 outcome = await service.regenerate(thread_id=where.channel_id)
             except ShannonError as error:
-                logger.warning("/regenerate could not finish: %s", error.message)
+                logger.warning("/regenerate could not finish: %s", error.logged)
                 # No `noun`, so a 404 reads as "that item": the command does not know which kind
                 # of item it is in until it has looked.
                 await reply(invocation, reply_for(error))
