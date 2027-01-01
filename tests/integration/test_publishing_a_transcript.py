@@ -693,6 +693,27 @@ class TestAPassWhoseClaimWasTakenOver:
 
 
 class TestWhenGitHubSaysNo:
+    async def test_its_reason_is_for_the_thread_and_not_for_the_log(
+        self,
+        log: ConversationLog,
+        flusher: TranscriptFlusher,
+        logging_thread: int,
+        github: FakeGitHubClient,
+        clock: list[datetime],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Issue #216. It answers a request whose body is the transcript, so it may quote it."""
+        await say(log, logging_thread, "one")
+        github.write_error = REFUSED
+        clock[0] = AT + QUIET
+
+        with caplog.at_level(logging.INFO):
+            await flusher.flush_once()
+
+        assert "could not publish the transcript" in caplog.text
+        assert "GitHub refused it" in caplog.text
+        assert "body is too long" not in caplog.text
+
     async def test_the_claim_is_kept_so_the_retry_waits(
         self,
         log: ConversationLog,
@@ -1427,6 +1448,32 @@ async def test_a_thread_that_will_not_take_the_give_up_notice(
     assert record.exc_info[1] is threads.post_error
     db_session.expire_all()
     assert await waiting(db_session) == 0
+
+
+async def test_nor_does_the_log_get_githubs_words_from_it(
+    log: ConversationLog,
+    flusher: TranscriptFlusher,
+    logging_thread: int,
+    github: FakeGitHubClient,
+    threads: FakeThreadGateway,
+    caplog: pytest.LogCaptureFixture,
+    clock: list[datetime],
+) -> None:
+    """Issue #216. The notice fails while the refusal is being dealt with, and a traceback prints
+    what an error was raised during."""
+    await say(log, logging_thread, "one")
+    github.write_error = REFUSED
+    clock[0] = AT + QUIET
+    threads.post_error = RuntimeError("Discord said no")
+
+    with caplog.at_level(logging.INFO):
+        for _ in range(MOST_ATTEMPTS):
+            await flusher.flush_once()
+            clock[0] = clock[0] + FLUSH_RETRY_AFTER
+
+    assert "could not say in thread" in caplog.text
+    assert "RuntimeError: Discord said no" in caplog.text
+    assert "body is too long" not in caplog.text
 
 
 class TestWhoWasTagged:
