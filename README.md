@@ -969,7 +969,8 @@ Two words used below:
 | `SHANNON_DATABASE_URL` | `postgresql+asyncpg://shannon:shannon@localhost:5433/shannon` | The database. The default is the compose database |
 | `SHANNON_API_HOST` | `0.0.0.0` | The address the HTTP server listens on |
 | `SHANNON_API_PORT` | `8000` | The port the HTTP server listens on |
-| `SHANNON_LOG_LEVEL` | `INFO` | Uppercased, not validated |
+| `SHANNON_LOG_LEVEL` | `INFO` | Uppercased, not validated. `DEBUG` is for Shannon's own lines: discord.py, httpx and httpcore stay quieter, because at `DEBUG` they print messages and tokens |
+| `SHANNON_LOG_FORMAT` | blank | `json` or `text`. Blank means `json` under `compose.prod.yaml` and `text` everywhere else. Both put the delivery a line is about on the line (#216) |
 | `SHANNON_BUILD` | `unknown` | The commit the image was built from. `/health` reports it. The Dockerfile writes it, so do not set it: compose passes `.env` into the container, and a value there would override the real one. For that reason it is the only setting missing from `.env.example` |
 
 ### GitHub

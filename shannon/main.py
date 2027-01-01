@@ -12,6 +12,7 @@ from shannon.config import Settings, get_settings
 from shannon.container import build_container
 from shannon.discord_bot.client import ShannonBot
 from shannon.discord_bot.threads import DiscordThreadGateway
+from shannon.logs import handler, quieten_the_libraries
 from shannon.runtime.lifespan import build_lifespan
 
 # How long a stop waits for the requests still open, before uvicorn cancels them and starts the
@@ -26,10 +27,12 @@ HTTP_GRACE_SECONDS = 10
 
 
 def configure_logging(settings: Settings) -> None:
+    """Send every line through one handler, in this process's format. Issue #216."""
     logging.basicConfig(
         level=settings.log_level,
-        format="%(asctime)s %(levelname)-8s %(name)s %(message)s",
+        handlers=[handler(settings.log_format, secrets=settings.secrets())],
     )
+    quieten_the_libraries()
 
 
 def build_app(settings: Settings | None = None) -> FastAPI:
@@ -68,6 +71,12 @@ def run() -> None:
         host=settings.api_host,
         port=settings.api_port,
         timeout_graceful_shutdown=HTTP_GRACE_SECONDS,
+        # Uvicorn's own handlers would write its lines past ours, tracebacks included.
+        log_config=None,
+        # Or a request that follows a large delivery on the same connection carries that delivery's
+        # id: uvicorn goes on reading the socket from inside the first one. Its own lines about what
+        # it reads there are covered in `logs.py`. Issue #216.
+        reset_contextvars=True,
     )
 
 

@@ -118,6 +118,8 @@ class TestStartingTheProcess:
             "host": SETTINGS.api_host,
             "port": SETTINGS.api_port,
             "timeout_graceful_shutdown": HTTP_GRACE_SECONDS,
+            "log_config": None,
+            "reset_contextvars": True,
         }
         assert levels == [SETTINGS]
 

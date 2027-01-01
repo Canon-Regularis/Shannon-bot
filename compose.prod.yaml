@@ -66,6 +66,9 @@ services:
       # the development file explains at length: `.env` carries the host's localhost:5433 URL,
       # and inside the network the database is a service name on 5432.
       SHANNON_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-shannon}
+      # One JSON object a line, for a program to search. `SHANNON_LOG_FORMAT=text` in .env goes
+      # back to lines for reading (#216).
+      SHANNON_LOG_FORMAT: ${SHANNON_LOG_FORMAT:-json}
     # No `ports` either. Caddy reaches this over the compose network by service name.
     depends_on:
       migrate:
@@ -94,6 +97,7 @@ services:
         required: true
     environment:
       SHANNON_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-shannon}
+      SHANNON_LOG_FORMAT: ${SHANNON_LOG_FORMAT:-json}
     depends_on:
       migrate:
         condition: service_completed_successfully

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from functools import lru_cache
+from typing import Literal
 from urllib.parse import unquote
 
 from pydantic import Field, SecretStr, field_validator, model_validator
@@ -91,6 +92,9 @@ class Settings(BaseSettings):
     api_host: str = "0.0.0.0"
     api_port: int = 8000
     log_level: str = "INFO"
+    # `json` for a server, where a program reads the log first, and `text` to read as it is.
+    # `compose.prod.yaml` asks for `json`, so this is what everybody else gets. Issue #216.
+    log_format: Literal["json", "text"] = "text"
 
     # The commit the running image was built from, stamped in by the Dockerfile and reported by
     # `/health`. Kept out of `.env.example`: compose passes that file as real environment
@@ -223,6 +227,12 @@ class Settings(BaseSettings):
     @classmethod
     def _upper(cls, value: str) -> str:
         return value.upper()
+
+    @field_validator("log_format", mode="before")
+    @classmethod
+    def _blank_is_text(cls, value: object) -> object:
+        """`.env.example` leaves it blank, which compose turns into `json` and nothing else does."""
+        return (value.strip().lower() or "text") if isinstance(value, str) else value
 
     @field_validator("github_app_private_key")
     @classmethod

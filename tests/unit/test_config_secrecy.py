@@ -255,6 +255,38 @@ def test_a_setting_that_is_refused_is_not_printed(monkeypatch: pytest.MonkeyPatc
     assert BOT_TOKEN[:6] not in str(refused.value)
 
 
+class TestTheLogFormat:
+    """Issue #216. `.env.example` ships it blank, and compose is what turns blank into json."""
+
+    @pytest.mark.parametrize(
+        ("written", "read"),
+        [("", "text"), ("  ", "text"), ("json", "json"), ("JSON", "json"), ("text", "text")],
+    )
+    def test_it_is_read_as_it_is_written(
+        self, written: str, read: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SHANNON_LOG_FORMAT", written)
+
+        assert Settings().log_format == read
+
+    def test_anything_else_stops_the_start(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("SHANNON_LOG_FORMAT", "yaml")
+
+        with pytest.raises(ValidationError, match="log_format"):
+            Settings()
+
+    def test_the_server_asks_for_json_and_a_laptop_does_not(self) -> None:
+        from pathlib import Path
+
+        root = Path(__file__).parents[2]
+        asked = "SHANNON_LOG_FORMAT: ${SHANNON_LOG_FORMAT:-json}"
+
+        # The main process and the workers.
+        assert (root / "compose.prod.yaml").read_text("utf-8").count(asked) == 2
+        assert "SHANNON_LOG_FORMAT" not in (root / "docker-compose.yml").read_text("utf-8")
+        assert Settings().log_format == "text"
+
+
 class TestReadingSettingsOnce:
     """`get_settings` is what wiring calls, and it had never been called by anything else."""
 
