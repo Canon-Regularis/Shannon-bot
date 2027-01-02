@@ -11,6 +11,7 @@ import discord
 from discord import app_commands
 from discord.http import HTTPClient, Route
 
+from shannon import metrics
 from shannon.discord_bot.capture import (
     CapturedMessage,
     Said,
@@ -24,6 +25,7 @@ from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.responses import reply
 from shannon.discord_bot.slash import Installable
 from shannon.discord_bot.threads import UNREACHABLE
+from shannon.metrics import Connection
 
 logger = logging.getLogger(__name__)
 
@@ -218,6 +220,7 @@ class ShannonBot(discord.Client):
         A global sync rather than a per-guild one: this bot is invited to a server rather than built
         into one. A per-guild sync appears at once and is what to reach for while developing.
         """
+        metrics.recorder.discord_connected(False)
         for command in self._pending:
             self.tree.add_command(command)
         await self.tree.sync()
@@ -228,7 +231,7 @@ class ShannonBot(discord.Client):
         )
 
     async def on_ready(self) -> None:
-        self._connected = True
+        self._note_the_connection(Connection.OPENED)
         logger.info("connected to Discord as %s", self.user)
         if self._connected_hook is None:
             return
@@ -248,7 +251,7 @@ class ShannonBot(discord.Client):
 
         Watching only for READY would report a gateway that is up as down.
         """
-        self._connected = True
+        self._note_the_connection(Connection.RESUMED)
         logger.info("the connection to Discord came back")
 
     async def on_disconnect(self) -> None:
@@ -257,8 +260,15 @@ class ShannonBot(discord.Client):
         It is recorded because a gateway that has stopped answering leaves the task running and the
         cache filled, so the health check has no other way to know.
         """
-        self._connected = False
+        # Said again for every attempt to come back that fails, and it was lost once.
+        if self._connected:
+            self._note_the_connection(Connection.LOST)
         logger.info("lost the connection to Discord, waiting for it to come back")
+
+    def _note_the_connection(self, event: Connection) -> None:
+        self._connected = event is not Connection.LOST
+        metrics.recorder.discord_connection(event)
+        metrics.recorder.discord_connected(self._connected)
 
     def gateway_is_up(self) -> bool:
         """Whether Discord can be reached right now, for the health check to answer with.
