@@ -46,6 +46,7 @@ from shannon.services.transcripts.publish import TranscriptPublisher
 from tests.fakes.github import FakeGitHubClient
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
+from tests.support.numbers import Numbers
 from tests.support.waiting import until
 
 pytestmark = pytest.mark.integration
@@ -768,6 +769,7 @@ class TestWhenGitHubSaysNo:
         threads: FakeThreadGateway,
         db_session: AsyncSession,
         clock: list[datetime],
+        numbers: Numbers,
     ) -> None:
         """The people whose words were captured are the ones who need to know they were not
         published, and the thread is the only place they will see it."""
@@ -783,6 +785,10 @@ class TestWhenGitHubSaysNo:
         assert "could not be published to GitHub" in said
         db_session.expire_all()
         assert await waiting(db_session) == 0, "the batch was not dropped"
+        # The last of them gave up, which is not a retry.
+        assert numbers.counted("shannon_retries_total") == {
+            ("github_other", "transcript"): MOST_ATTEMPTS - 1
+        }
 
     async def test_the_notice_counts_only_what_was_dropped(
         self,

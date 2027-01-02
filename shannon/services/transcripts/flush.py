@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from shannon import metrics
 from shannon.db.stores.conversations import ConversationStore, PendingBatch
 from shannon.db.stores.logged_messages import LoggedMessageStore, mentioned_in
 from shannon.db.stores.user_links import UserLinkStore
@@ -26,7 +27,9 @@ from shannon.github.errors import (
     GitHubRefusedError,
     GitHubUnavailableError,
 )
+from shannon.metrics import Work
 from shannon.services.locating import locate_item
+from shannon.services.retrying import cause_of
 from shannon.services.stopping import StopSignal
 from shannon.services.transcripts.lines import Tagged, TranscriptLine
 from shannon.services.transcripts.publish import TranscriptPublisher
@@ -382,6 +385,7 @@ class TranscriptFlusher:
                 _why(error),
             )
         if failures < MOST_ATTEMPTS and not held_too_long:
+            metrics.recorder.retry(Work.TRANSCRIPT, cause_of(error))
             return
 
         # The people whose words were captured are the only ones who will see that they were
