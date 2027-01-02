@@ -26,6 +26,7 @@ from shannon.domain.enums import VerificationPurpose
 from tests.fakes.discord_objects import FakeInteraction, FakeMember, FakeResponse
 from tests.fakes.grants import FakeGrants
 from tests.support.commands import press
+from tests.support.numbers import Numbers
 from tests.unit.commands.conftest import (
     administrator,
     default_gate,
@@ -237,7 +238,9 @@ class TestAskingSomebodyElse:
 
         assert interaction.ephemerally == [True]
 
-    async def test_a_channel_it_cannot_post_in_says_which_permission(self) -> None:
+    async def test_a_channel_it_cannot_post_in_says_which_permission(
+        self, numbers: Numbers
+    ) -> None:
         """An ephemeral reply always lands and a public one needs Send Messages, so this is the
         one refusal this command answers for. Left to the tree's handler it would read as
         "Something went wrong here" and the person owed an explanation would get none."""
@@ -260,7 +263,7 @@ class TestAskingSomebodyElse:
                 **rest: object,
             ) -> None:
                 if not ephemeral:
-                    raise discord.HTTPException(MagicMock(status=403), "no")
+                    raise discord.Forbidden(MagicMock(status=403), "no")
                 await super().send_message(content, view=view, ephemeral=ephemeral, **rest)
 
         interaction.response = OnlyInPrivate()
@@ -269,6 +272,7 @@ class TestAskingSomebodyElse:
 
         assert interaction.said == CANNOT_POST
         assert interaction.ephemerally == [True]
+        assert numbers.counted("shannon_command_failures_total") == {("discord_permission",): 1}
 
 
 class TestGitHubNeverStandsInForAskingSomebodyElse:

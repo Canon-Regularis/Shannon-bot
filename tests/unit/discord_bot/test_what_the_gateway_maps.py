@@ -282,7 +282,9 @@ class TestDeletingAStrandedThread:
         with caplog.at_level("WARNING", logger="shannon.discord_bot.threads"):
             await DiscordThreadGateway(client_with(existing)).delete(thread_id=500)
 
-        assert caplog.messages == [
+        # The other line is the one every missing permission leaves (#218).
+        ours = [one.getMessage() for one in caplog.records if one.name.endswith(".threads")]
+        assert ours == [
             "could not remove the stranded thread 500: "
             f"Discord will not let the bot delete the thread: {error}"
         ]

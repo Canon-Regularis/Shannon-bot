@@ -19,6 +19,7 @@ from tests.fakes.discord_objects import (
     FakeRole,
 )
 from tests.support.commands import press
+from tests.support.numbers import Numbers
 from tests.unit.commands.conftest import default_gate, project_manager
 
 
@@ -236,7 +237,9 @@ class TestARunThatMovedNothing:
         assert "locked" not in interaction.reply
 
 
-async def test_a_relocation_that_failed_still_reports_the_mapping_as_written() -> None:
+async def test_a_relocation_that_failed_still_reports_the_mapping_as_written(
+    numbers: Numbers,
+) -> None:
     """The mapping is written before the threads are touched. Saying nothing about the half that
     worked is how somebody runs the command again and changes nothing."""
     relocation = StubRelocation(error=NotRegisteredError("This server has no repository yet."))
@@ -248,6 +251,8 @@ async def test_a_relocation_that_failed_still_reports_the_mapping_as_written() -
 
     assert interaction.said.startswith("Issues for Canon-Regularis/Shannon-bot will now appear")
     assert "were left where they are" in interaction.reply
+    # It words the error itself, so it counts it itself as well. Issue #218.
+    assert numbers.counted("shannon_command_failures_total") == {("refused",): 1}
 
 
 async def test_it_names_the_new_channel_and_the_kind_of_item() -> None:

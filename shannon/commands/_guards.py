@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from shannon.commands._cooldowns import Cooldown, NotYet
-from shannon.commands._replies import comes_right
+from shannon.commands._replies import comes_right, count_failure
 from shannon.discord_bot.invocation import Invocation
 from shannon.discord_bot.permissions import PermissionGate
 from shannon.discord_bot.responses import defer, owed, refused, reply
@@ -109,6 +109,7 @@ async def holds_the_tier(
         refusal = await route.refusal_for(guild_id=guild_id, discord_user_id=interaction.user.id)
     except GitHubError as unanswered:
         # Logged by the grant, which knows whose account it asked about and on what.
+        count_failure(unanswered)
         said = _joined(denial, COULD_NOT_ASK_GITHUB, aside)
         await reply(interaction, owed(said) if comes_right(unanswered) else refused(said))
         return False

@@ -23,8 +23,10 @@ from shannon.discord_bot.errors import (
     ThreadStartedWithoutPermissionError,
 )
 from shannon.discord_bot.layout import as_message
+from shannon.discord_bot.observing import counted, counts
 from shannon.discord_bot.panels import Panel
 from shannon.domain.text import in_one_line
+from shannon.metrics import ThreadOperation
 
 logger = logging.getLogger(__name__)
 
@@ -331,6 +333,7 @@ class DiscordThreadGateway:
         # the event loop keeps only a weak reference to a task. See `member`.
         self._lookups: set[asyncio.Task[discord.Member]] = set()
 
+    @counts(ThreadOperation.OPEN)
     async def create(
         self, *, channel_id: int, name: str, panel: Panel, notify: Notify = None
     ) -> ThreadHandle:
@@ -389,6 +392,7 @@ class DiscordThreadGateway:
             f"Channel {channel_id} is a {type(channel).__name__}, which cannot hold threads"
         )
 
+    @counts(ThreadOperation.UPDATE)
     async def update(
         self,
         *,
@@ -410,6 +414,7 @@ class DiscordThreadGateway:
 
         return ThreadHandle(thread_id=thread.id, message_id=resolved_message_id)
 
+    @counts(ThreadOperation.POST)
     async def post(self, *, thread_id: int, panel: Panel, notify: Notify = None) -> int:
         content, view = as_message(panel)
         thread = await self._thread(thread_id)
@@ -418,6 +423,7 @@ class DiscordThreadGateway:
             message = await _post(thread, content, view, notify)
         return message.id
 
+    @counts(ThreadOperation.POST_IN_CHANNEL)
     async def post_in_channel(self, *, channel_id: int, panel: Panel, notify: Notify = None) -> int:
         """Post wherever a command was run: a channel, or a thread in one. Issue #229.
 
@@ -442,6 +448,7 @@ class DiscordThreadGateway:
             message = await _post(channel, content, view, notify)
         return message.id
 
+    @counts(ThreadOperation.REVISE)
     async def revise(self, *, thread_id: int, message_id: int, panel: Panel) -> bool:
         """Rewrite one message in place, answering whether it was still there to rewrite.
 
@@ -477,6 +484,7 @@ class DiscordThreadGateway:
             await message.edit(content=content, embed=None, attachments=[], view=view)
         return True
 
+    @counts(ThreadOperation.SHUT)
     async def set_shut(self, *, thread_id: int, shut: bool) -> None:
         """Shut a thread, or give it back, doing nothing to one Discord says is that way already.
 
@@ -504,6 +512,7 @@ class DiscordThreadGateway:
             # the row went on saying shut. Manage Threads is needed for this and for the reopen.
             await thread.edit(archived=shut, locked=shut)
 
+    @counts(ThreadOperation.LOOK_UP)
     async def channel_of(self, *, thread_id: int) -> int | None:
         """Which channel a thread is actually in, or None if it is not there any more.
 
@@ -516,6 +525,7 @@ class DiscordThreadGateway:
             return None
         return thread.parent_id
 
+    @counts(ThreadOperation.LOOK_UP)
     async def is_archived(self, *, thread_id: int) -> bool:
         """Whether Discord has archived a thread, answering no for one that is not there.
 
@@ -529,6 +539,7 @@ class DiscordThreadGateway:
             return False
         return thread.archived
 
+    @counts(ThreadOperation.ARCHIVE)
     async def archive(self, *, thread_id: int) -> None:
         """Archive a thread and leave its lock as it is. Issue #185.
 
@@ -554,6 +565,7 @@ class DiscordThreadGateway:
         self._require_a_connection()
         return self._client.get_guild(guild_id) is not None
 
+    @counts(ThreadOperation.FIND_MEMBER)
     async def member(self, *, guild_id: int, user_id: int) -> discord.Member | None:
         """A member of a server as Discord has them now, or None if they are not in it.
 
@@ -616,9 +628,10 @@ class DiscordThreadGateway:
         sync that won has already done the useful work.
         """
         try:
-            thread = await self._thread(thread_id)
-            with _translated("delete the thread"):
-                await thread.delete()
+            with counted(ThreadOperation.DELETE, where=thread_id):
+                thread = await self._thread(thread_id)
+                with _translated("delete the thread"):
+                    await thread.delete()
         except DiscordGatewayError as error:
             logger.warning("could not remove the stranded thread %s: %s", thread_id, error)
 

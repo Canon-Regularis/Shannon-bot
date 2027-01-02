@@ -24,6 +24,7 @@ from shannon.discord_bot.client import ShannonBot, build_intents
 from shannon.discord_bot.responses import refused
 from tests.fakes.discord_objects import FakeAuthor, FakeChannel, FakeInteraction, a_message
 from tests.support.commands import backstop
+from tests.support.numbers import Numbers
 
 THREAD = 9001
 
@@ -193,6 +194,52 @@ class TestWhetherDiscordCanBeReached:
         await bot.on_resumed()
 
         assert bot.gateway_is_up() is True
+
+
+class TestWhatIsCountedAboutTheConnection:
+    """Issue #218."""
+
+    UP = "shannon_discord_connected"
+    EVENTS = "shannon_discord_connection_events_total"
+
+    async def test_a_bot_that_is_starting_is_not_connected_yet(
+        self, bot: ShannonBot, numbers: Numbers, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def fake_sync(*_: object, **__: object) -> list[object]:
+            return []
+
+        monkeypatch.setattr(bot.tree, "sync", fake_sync)
+
+        await bot.setup_hook()
+
+        assert numbers.of(self.UP) == 0
+        assert numbers.counted(self.EVENTS) == {}
+
+    async def test_it_follows_the_connection(self, bot: ShannonBot, numbers: Numbers) -> None:
+        seen: list[float | None] = []
+        _pretend_the_cache_is_filled(bot)
+
+        for happened in (bot.on_ready, bot.on_disconnect, bot.on_resumed):
+            await happened()
+            seen.append(numbers.of(self.UP))
+
+        assert seen == [1, 0, 1]
+        assert numbers.counted(self.EVENTS) == {("opened",): 1, ("lost",): 1, ("resumed",): 1}
+
+    async def test_one_that_stays_away_was_lost_once(
+        self, bot: ShannonBot, numbers: Numbers
+    ) -> None:
+        """discord.py says it again for every attempt to come back that fails, and for one that was
+        never up."""
+        await bot.on_disconnect()
+        assert numbers.counted(self.EVENTS) == {}
+        _pretend_the_cache_is_filled(bot)
+        await bot.on_ready()
+
+        for _ in range(3):
+            await bot.on_disconnect()
+
+        assert numbers.counted(self.EVENTS) == {("opened",): 1, ("lost",): 1}
 
 
 class FakeDiscord:

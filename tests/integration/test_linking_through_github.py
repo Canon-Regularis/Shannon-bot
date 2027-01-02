@@ -47,12 +47,15 @@ from tests.support.credentials import BOARD_KEY, OTHER_BOARD_KEY
 from tests.support.db import register_repository
 from tests.support.numbers import Numbers
 from tests.support.round_trip import (
+    BROWSER,
     DISCORD_APP,
     browser_on,
     discord_says,
     followed_in,
     round_trip,
+    signs_in,
     state_of,
+    to_discord,
     to_github,
 )
 
@@ -285,6 +288,7 @@ class TestWhatIsCounted:
     """Issue #218. Two requests to GitHub, over a client that is used to ask Discord things too."""
 
     REQUESTS = "shannon_github_requests_total"
+    AT_DISCORD = "shannon_discord_requests_total"
 
     async def test_a_sign_in_is_two_requests_and_discords_are_not_among_them(
         self, db_sessionmaker: async_sessionmaker[AsyncSession], numbers: Numbers
@@ -296,6 +300,44 @@ class TestWhatIsCounted:
             ("oauth_client", "sign_in", "ok"): 1,
             ("user", "sign_in", "ok"): 1,
         }
+        assert numbers.counted(self.AT_DISCORD) == {("member_sign_in", "ok"): 2}
+
+    async def test_a_sign_in_discord_turned_down_is_counted_there(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], numbers: Numbers
+    ) -> None:
+        async with verifying(db_sessionmaker, github_says()) as verification:
+            link = await verification.link_for(
+                guild_id=GUILD, discord_user_id=ALICE, purpose=VerificationPurpose.REGISTER
+            )
+            discord = await to_discord(verification, link)
+            with pytest.raises(VerificationError):
+                await verification.prove_on_discord(
+                    state=state_of(discord), code="made up", browser=BROWSER
+                )
+
+        assert numbers.counted(self.AT_DISCORD) == {("member_sign_in", "refused"): 1}
+
+    async def test_a_discord_that_does_not_answer_is_counted_too(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], numbers: Numbers
+    ) -> None:
+        def nobody_home(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("no route", request=request)
+
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(nobody_home)) as http,
+            verifying(db_sessionmaker, github_says()) as working,
+        ):
+            link = await working.link_for(
+                guild_id=GUILD, discord_user_id=ALICE, purpose=VerificationPurpose.REGISTER
+            )
+            discord = await to_discord(working, link)
+            working._http = http
+            with pytest.raises(VerificationError):
+                await working.prove_on_discord(
+                    state=state_of(discord), code=signs_in(ALICE), browser=BROWSER
+                )
+
+        assert numbers.counted(self.AT_DISCORD) == {("member_sign_in", "unreachable"): 1}
 
     @pytest.mark.parametrize(
         ("answer", "outcome"),

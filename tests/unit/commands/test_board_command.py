@@ -22,6 +22,7 @@ from discord import app_commands
 
 from shannon.commands._choices import MOST_CHARACTERS, MOST_CHOICES
 from shannon.commands._permissions import BOARD_ROLES, REGISTER_ROLES
+from shannon.commands._replies import reply_for
 from shannon.commands.board import (
     NOT_CONFIGURED,
     NOTHING_TO_WITHDRAW,
@@ -49,6 +50,7 @@ from shannon.services.boards import (
 )
 from tests.fakes.discord_objects import FakeInteraction, FakeMember
 from tests.support.commands import press, typed_into
+from tests.support.numbers import Numbers
 from tests.unit.commands.conftest import administrator, default_gate, developer, project_manager
 
 pytestmark = pytest.mark.unit
@@ -526,7 +528,9 @@ class TestLinkingABoardThatWillNotOpen:
         # completes a second sign-in without showing anything - so that is said apart.
         assert "Third-party access" in interaction.said
 
-    async def test_with_nobody_to_send_anywhere_the_reason_is_the_answer(self) -> None:
+    async def test_with_nobody_to_send_anywhere_the_reason_is_the_answer(
+        self, numbers: Numbers
+    ) -> None:
         built = Built(
             boards=StubBoards(error=BoardUnreadableError("acme has no board numbered 3")),
             can=False,
@@ -538,6 +542,24 @@ class TestLinkingABoardThatWillNotOpen:
         assert interaction.mark == REFUSED
         assert interaction.said == "acme has no board numbered 3"
         assert built.verification.issued_for == []
+        assert numbers.counted("shannon_command_failures_total") == {("refused",): 1}
+
+    async def test_an_error_in_making_the_link_is_the_one_that_is_counted(
+        self, numbers: Numbers, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        built = Built(boards=StubBoards(error=BoardUnreadableError("acme has no board numbered 3")))
+        interaction = FakeInteraction(user=administrator())
+
+        async def no_database(**_: object) -> str:
+            raise ConnectionError("the database is away")
+
+        monkeypatch.setattr(built.verification, "link_for", no_database)
+
+        with pytest.raises(ConnectionError) as escaped:
+            await press(built.sub("link"), interaction, "3")
+        reply_for(escaped.value)
+
+        assert numbers.counted("shannon_command_failures_total") == {("unexpected",): 1}
 
 
 class TestWhenLinkingIsRefused:

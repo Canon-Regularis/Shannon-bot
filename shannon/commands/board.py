@@ -39,7 +39,7 @@ from discord import app_commands
 from shannon.commands._choices import MOST_CHARACTERS, MOST_CHOICES, Suggesting
 from shannon.commands._guards import in_a_server, server_of
 from shannon.commands._permissions import BOARD_ROLES, REGISTER_ROLES
-from shannon.commands._replies import reply_for
+from shannon.commands._replies import count_failure, reply_for
 from shannon.discord_bot.invocation import DiscordInvocation, Invocation
 from shannon.discord_bot.permissions import PermissionGate
 from shannon.discord_bot.responses import defer, done, owed, refused, reply
@@ -300,6 +300,8 @@ def build_board_command(
             await _sign_in_to_link(
                 invocation, verification, guild_id, wanted, reason=unopenable.message
             )
+            # After it, because it does more than reply. An error in there is the one to count.
+            count_failure(unopenable)
             return
         except ShannonError as error:
             # Through the reply table like every other command's. This used to answer with the

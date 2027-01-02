@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import math
 
+from shannon import metrics
 from shannon.discord_bot.errors import (
     ChannelNotFoundError,
     DiscordGatewayError,
     DiscordPermissionError,
     DiscordUnreachableError,
 )
+from shannon.discord_bot.observing import cause_of_discords_own
 from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.responses import owed, refused
 from shannon.domain.errors import (
@@ -33,6 +35,7 @@ from shannon.github.errors import (
     GitHubRateLimitError,
     GitHubRefusedError,
 )
+from shannon.metrics import Cause
 from shannon.services.boards import (
     BoardMovedError,
     BoardNotLinkedError,
@@ -42,6 +45,7 @@ from shannon.services.boards import (
 from shannon.services.linking import InvalidGitHubTeamError, NoTeamsHereError
 from shannon.services.locating import NotAnItemThreadError
 from shannon.services.reminders.book import TooManyRemindersError
+from shannon.services.retrying import cause_of
 from shannon.services.sync.items import SyncFailedError
 from shannon.services.sync.one_at_a_time import ItemBusyError
 from shannon.services.transcripts.log import (
@@ -176,12 +180,43 @@ def comes_right(error: BaseException) -> bool:
 def reply_for(error: BaseException, *, noun: str = "item") -> Panel:
     """The refusal for an error, or the catch-all if it is not one we know about.
 
+    Counted here as well, since this is where nearly every command that failed comes past. One
+    that words an error some other way calls `count_failure` itself. Issue #218.
+
     Which of the two marks it carries is the split `comes_right` makes: an error that comes right
     on its own is something still owed rather than something refused, and telling those apart
     before either sentence is read is the whole point of the pair.
     """
+    count_failure(error)
     said = words_for(error, noun=noun)
     return owed(said) if comes_right(error) else refused(said)
+
+
+def count_failure(error: BaseException) -> None:
+    """Count a command that ended in an error, by what caused it, and count it once.
+
+    When the reply about an error cannot be sent either, that is a second error, and it comes past
+    here as well. Python keeps the first one on it.
+    """
+    error = _unwrapped(error)
+    before: BaseException | None = error
+    while before is not None:
+        if _COUNTED in vars(before):
+            return
+        before = before.__context__
+    vars(error)[_COUNTED] = True
+    metrics.recorder.command_failed(_cause(error))
+
+
+_COUNTED = "counted_as_a_failed_command"
+
+
+def _cause(error: BaseException) -> Cause:
+    cause = cause_of_discords_own(error) or cause_of(error)
+    if cause is not Cause.OTHER:
+        return cause
+    # Every error this project raises on purpose tells the person something they can act on.
+    return Cause.REFUSED if isinstance(error, ShannonError) else Cause.UNEXPECTED
 
 
 def words_for(error: BaseException, *, noun: str = "item") -> str:

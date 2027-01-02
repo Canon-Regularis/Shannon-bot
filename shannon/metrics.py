@@ -76,7 +76,7 @@ class Credential(StrEnum):
 
 
 class Outcome(StrEnum):
-    """How a request to GitHub ended.
+    """How a request to GitHub or Discord ended.
 
     `NOT_FOUND` is not a failure by itself. A 404 is the ordinary answer to several questions, such
     as whether somebody is a collaborator.
@@ -116,19 +116,103 @@ class Work(StrEnum):
 
 
 class Cause(StrEnum):
-    """Why it is being tried again."""
+    """Why work is being tried again, or why a slash command failed."""
 
     GITHUB_RATE_LIMIT = "github_rate_limit"
     GITHUB_AUTH = "github_auth"
     GITHUB_UNAVAILABLE = "github_unavailable"
     GITHUB_OTHER = "github_other"
+    DISCORD_PERMISSION = "discord_permission"
     DISCORD = "discord"
     TIMEOUT = "timeout"
     OTHER = "other"
+    # These two are for a command alone. Its answer told the person what to put right, or it was
+    # an error this bot has no words for.
+    REFUSED = "refused"
+    UNEXPECTED = "unexpected"
+
+
+class DiscordOperation(StrEnum):
+    """What a request to Discord is about."""
+
+    MESSAGE = "message"
+    # Threads too, which are channels to Discord.
+    CHANNEL = "channel"
+    MEMBER = "member"
+    SERVER = "server"
+    # Telling Discord which slash commands there are.
+    COMMANDS = "commands"
+    # Answering one that somebody ran.
+    REPLY = "reply"
+    # Finding and opening the one connection Discord sends events over.
+    GATEWAY = "gateway"
+    SIGN_IN = "sign_in"
+    # A person proving who they are to Discord, on the way to GitHub.
+    MEMBER_SIGN_IN = "member_sign_in"
+    OTHER = "other"
+
+
+class Wait(StrEnum):
+    """What made a request to Discord wait."""
+
+    # These two were not refused themselves: discord.py made them wait. This one used up a limit,
+    # and was kept after its answer until the limit was over.
+    HELD_BACK = "held_back"
+    # Not sent yet, behind a limit that another request met, or behind one that was only slow. The
+    # global limit stops every kind of request.
+    QUEUED = "queued"
+    # These were sent, and answered with a 429. The first is the limit of one kind of request.
+    ROUTE = "route"
+    SHARED = "shared"
+    GLOBAL = "global"
+    # Turned away in front of Discord, which is what too many refused requests lead to. Nothing
+    # waits here: discord.py gives up at once, and the time is the one that was asked for.
+    CLOUDFLARE = "cloudflare"
+
+
+class ThreadOperation(StrEnum):
+    """What the bot was doing to a thread or a channel, which can take several requests."""
+
+    OPEN = "open"
+    UPDATE = "update"
+    POST = "post"
+    POST_IN_CHANNEL = "post_in_channel"
+    REVISE = "revise"
+    # Giving a shut one back is the same operation the other way.
+    SHUT = "shut"
+    ARCHIVE = "archive"
+    DELETE = "delete"
+    LOOK_UP = "look_up"
+    FIND_MEMBER = "find_member"
+
+
+class Result(StrEnum):
+    """What became of it."""
+
+    OK = "ok"
+    # Also what Discord answers about a server the bot was removed from.
+    MISSING_PERMISSION = "missing_permission"
+    GONE = "gone"
+    REFUSED = "refused"
+    UNREACHABLE = "unreachable"
+    SIGNED_OUT = "signed_out"
+    CANCELLED = "cancelled"
+    OTHER = "other"
+
+
+class Connection(StrEnum):
+    """What happened to the one connection Discord sends events over."""
+
+    # A new session, at the start or after one that could not be taken up again.
+    OPENED = "opened"
+    RESUMED = "resumed"
+    LOST = "lost"
 
 
 # In seconds. GitHub is given ten for each part of a request, and a delivery is stopped after sixty.
 _DURATIONS = (0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 60.0)
+# The name of a thread may change twice in ten minutes, so a wait for Discord can be that long.
+_WAITS = (1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0, 600.0, 3600.0)
 
 
 def _never_raises[**P](
@@ -255,6 +339,57 @@ class Recorder:
             registry=self.registry,
         )
 
+        self._discord_requests = Counter(
+            "shannon_discord_requests_total",
+            "Requests sent to Discord, by what they were about and how they ended.",
+            ["operation", "outcome"],
+            registry=self.registry,
+        )
+        self._discord_durations = Histogram(
+            "shannon_discord_request_duration_seconds",
+            "How long Discord took to answer, or how long it was waited for.",
+            ["operation"],
+            buckets=_DURATIONS,
+            registry=self.registry,
+        )
+        self._discord_waits = Histogram(
+            "shannon_discord_rate_limit_wait_seconds",
+            "How long requests to Discord waited, or were told to wait, by what caused it.",
+            ["kind"],
+            buckets=_WAITS,
+            registry=self.registry,
+        )
+        self._thread_operations = Counter(
+            "shannon_discord_thread_operations_total",
+            "What was done to threads and channels in Discord, and what became of it.",
+            ["operation", "result"],
+            registry=self.registry,
+        )
+        # At 0 from the start, for the reason the limits above are.
+        for operation in ThreadOperation:
+            self._thread_operations.labels(operation, Result.MISSING_PERMISSION)
+        # Not on the page until `discord_connected` puts them there. A worker process has no such
+        # connection, and a 0 from it would read as one that is down.
+        self._connected = Gauge(
+            "shannon_discord_connected",
+            "Whether Discord's connection for events is up. Absent from a process without one.",
+            registry=None,
+        )
+        self._connection_events = Counter(
+            "shannon_discord_connection_events_total",
+            "How often that connection was opened, taken up again, and lost.",
+            ["event"],
+            registry=None,
+        )
+        self._has_a_connection = False
+
+        self._command_failures = Counter(
+            "shannon_command_failures_total",
+            "Slash commands that ended in an error, by what caused it.",
+            ["cause"],
+            registry=self.registry,
+        )
+
     def page(self) -> bytes:
         """Every number, as Prometheus reads them."""
         return generate_latest(self.registry)
@@ -295,6 +430,40 @@ class Recorder:
     @_never_raises
     def retry(self, work: Work, cause: Cause) -> None:
         self._retries.labels(work, cause).inc()
+
+    @_never_raises
+    def discord_request(
+        self, operation: DiscordOperation, outcome: Outcome, *, seconds: float
+    ) -> None:
+        self._discord_requests.labels(operation, outcome).inc()
+        self._discord_durations.labels(operation).observe(seconds)
+
+    @_never_raises
+    def discord_waited(self, kind: Wait, *, seconds: float) -> None:
+        self._discord_waits.labels(kind).observe(seconds)
+
+    @_never_raises
+    def thread_operation(self, operation: ThreadOperation, result: Result) -> None:
+        self._thread_operations.labels(operation, result).inc()
+
+    @_never_raises
+    def discord_connected(self, up: bool) -> None:
+        """Said by the one process that connects, from before it first has."""
+        if not self._has_a_connection:
+            self._has_a_connection = True
+            for event in Connection:
+                self._connection_events.labels(event)
+            self.registry.register(self._connected)
+            self.registry.register(self._connection_events)
+        self._connected.set(up)
+
+    @_never_raises
+    def discord_connection(self, event: Connection) -> None:
+        self._connection_events.labels(event).inc()
+
+    @_never_raises
+    def command_failed(self, cause: Cause) -> None:
+        self._command_failures.labels(cause).inc()
 
 
 # This process's own. Read through the module (`metrics.recorder`), so a test can put a fresh one

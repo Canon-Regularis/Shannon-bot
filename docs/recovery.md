@@ -198,6 +198,7 @@ docker compose -f compose.prod.yaml exec prometheus promtool query instant http:
 | `GitHubBudgetNearlySpent` | Less than a tenth of an hourly budget has been left for 10 minutes | See [scenario F](#f-github-or-discord-outage) |
 | `GitHubBlocked` | GitHub asked for a wait, and it is still running after 5 minutes | See [scenario F](#f-github-or-discord-outage) |
 | `GitHubLimitsKeepComing` | GitHub has gone on asking for short waits for half an hour | See [scenario F](#f-github-or-discord-outage) |
+| `DiscordPermissionMissing` | Discord refused the bot three times or more in three hours | See [Discord refuses the bot](#discord-refuses-the-bot) |
 | `ShannonNumbersMissing` | The main process has not answered for 5 minutes | Look at `/health` and the log. Until it answers, the other alerts see only the worker processes, if there are any |
 
 **Deploy and roll back**, as described in [scripts/README.md](../scripts/README.md):
@@ -823,6 +824,57 @@ unhealthy (`bot: false`) for the whole outage, and the hourly check opens an iss
    **Reminders that came due in an outage longer than about 2 hours are lost.** The sender tries a
    reminder every 5 minutes, 24 times, then drops it, and `SHANNON_WORKER_MAX_ATTEMPTS` does not
    change that. Tell the people in each server.
+
+#### Discord refuses the bot
+
+A permission was taken away in one channel or a whole server, or the bot was removed from the
+server.
+
+- **A permission is missing:** a refused delivery is not tried again. A draft card is, each time the
+  bot reads its board, so one card can raise the count alone.
+- **The bot is not in the server:** a delivery is tried again for about 2 hours **[auto]**.
+
+1. **[manual]** Find where. Each line names the channel or the thread, and what was being done:
+
+   ```sh
+   docker compose -f compose.prod.yaml logs --no-log-prefix app worker | grep "missing a permission in Discord"
+   ```
+
+2. **[manual]** Find the server. In `psql` ([section 3](#3-how-to-reach-things)), this gives
+   the repository and the address in Discord of a channel or thread the bot keeps for it:
+
+   ```sql
+   SELECT r.repo_name, 'https://discord.com/channels/' || r.discord_guild_id || '/' || c.id AS place
+   FROM repositories r
+   JOIN (SELECT repository_id, discord_channel_id AS id FROM channel_mappings
+         UNION SELECT repository_id, discord_thread_id FROM tracked_items) c
+     ON c.repository_id = r.id
+   WHERE c.id = <that id>;
+   ```
+
+   No row means a reminder (`post_in_channel` in the line), which goes off wherever `/remind` was
+   run, or a thread the bot no longer uses. Write `<#that id>` in a message in each server: only the
+   right one shows a name for it.
+
+3. **[manual]** Give the bot's role the permissions in
+   [INSTALLATION.md](../INSTALLATION.md#6-invite-the-bot-to-your-server), and look for a channel
+   setting that takes one away again. If the bot was removed by mistake, invite it again within
+   about 2 hours, and the waiting deliveries go through by themselves. If it was removed on purpose,
+   there is nothing to repair.
+4. **[manual]** Run `/refresh` in that server. It brings the threads of open pull requests and
+   issues up to date. For a finished one, run `/regenerate` in its thread.
+5. **[manual]** Replay the comments that were refused, for up to 3 days. GitHub shows their
+   deliveries as successful, so take the ids from the queue checks in
+   [section 9](#9-after-any-recovery), and press *Redeliver* on those
+   ([section 8](#8-replaying-missed-deliveries)).
+6. **[manual]** Look at the draft cards. One that was archived, restored or deleted meanwhile keeps
+   its thread as it was, so lock or open that thread by hand. One that was only moved or edited
+   puts its thread right by itself. If `SHANNON_BOARD_MAY_SET_STATUS` is on, look at the cards of
+   pull requests and issues too: one that was moved meanwhile has to be moved again on the board.
+
+The alert ends by itself three hours after the refusals do.
+
+#### GitHub limits the bot, or is down
 
 **GitHub is limiting the bot.** Deliveries, boards and transcripts that need GitHub are put off
 until the wait is over, then carry on **[auto]**. None is lost in a wait of up to an hour, which is

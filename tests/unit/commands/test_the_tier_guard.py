@@ -39,6 +39,7 @@ from shannon.github.errors import (
 )
 from tests.fakes.discord_objects import FakeInteraction, FakeMember
 from tests.fakes.grants import FakeGrants
+from tests.support.numbers import Numbers
 from tests.unit.commands.conftest import (
     administrator,
     default_gate,
@@ -226,13 +227,19 @@ class TestGitHubCouldNotBeAsked:
             f"{default_gate().denial('pr', SYNC_ROLES)} {COULD_NOT_ASK_GITHUB}"
         )
 
-    async def test_a_rate_limit_is_amber_because_it_comes_right(self) -> None:
+    async def test_a_rate_limit_is_amber_because_it_comes_right(self, numbers: Numbers) -> None:
         interaction = ran_by()
         spent = GitHubRateLimitError("rate limited", retry_after=60)
 
         assert await guarded(interaction, gate_with(FakeGrants(error=spent))) is False
         assert interaction.mark == OWED
         assert interaction.said.startswith(default_gate().denial("pr", SYNC_ROLES))
+        assert numbers.counted("shannon_command_failures_total") == {("github_rate_limit",): 1}
+
+    async def test_a_refusal_with_an_answer_behind_it_is_no_failure(self, numbers: Numbers) -> None:
+        assert await guarded(ran_by(), gate_with(FakeGrants(READ_ONLY))) is False
+
+        assert numbers.counted("shannon_command_failures_total") == {}
 
     async def test_it_is_a_private_followup_and_keeps_the_aside(self) -> None:
         interaction = ran_by()

@@ -10146,3 +10146,27 @@ feature end to end rather than assuming a predecessor the file never recorded.
 - **Tests.** A private repository renamed, transferred, and both, through the real client and the
   real tokens against a stand-in for GitHub that answers 404 to the wrong account; and a redirect
   with no address, to another host and without an end.
+
+## Numbers about Discord, and an alert when it refuses the bot
+
+- **Nobody could see that Discord was refusing or slowing the bot.** A permission taken away in one
+  channel stopped its threads, and the only sign was a line in the log. When a limit is reached,
+  discord.py waits by itself, and there was no line at all. This finishes #218.
+- **Each process now also counts its work with Discord at `/metrics`:** the requests, what for, how
+  each ended and how long it took; how long limits made it wait; what was done to threads and
+  channels and what became of it; and the slash commands that failed, and why. The main process also
+  says whether it is connected, and how often the connection was lost.
+- **The numbers name nobody here either.** An address at Discord can hold a token that answers a
+  slash command, so only the kind of request is kept from it.
+- **Each time a missing permission stops something in a thread or a channel, the log has one line
+  for it**, with the channel or the thread. A wait of 10 seconds or more that discord.py makes by
+  itself leaves one too.
+- **A new alert, `DiscordPermissionMissing`.** It fires when Discord refuses the bot three times or
+  more in three hours. Like the others, it is seen on the server and sent to nobody yet (#219).
+- **For whoever deploys it.** No migration and nothing to set. The bot needs no new permission. If
+  the alerts are on, a deploy brings the new one. What to do about it is in
+  [docs/recovery.md](docs/recovery.md#discord-refuses-the-bot).
+- **Tests.** The real discord.py client against a stand-in for Discord that refuses, limits, stalls
+  and goes away, read back from the real page; each thing done to a thread, allowed and refused; a
+  marked token that must not appear on the page or in the log; a recorder that always fails; and the
+  alert against hours of numbers, through a restart.

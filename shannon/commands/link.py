@@ -33,6 +33,7 @@ from discord import app_commands
 
 from shannon.commands._guards import server_of
 from shannon.commands._permissions import REGISTER_ROLES
+from shannon.commands._replies import count_failure
 from shannon.commands._words import SIGN_IN_SETTINGS
 from shannon.discord_bot.errors import DiscordGatewayError
 from shannon.discord_bot.invocation import DiscordInvocation, Invocation
@@ -156,4 +157,5 @@ async def _ask_them(invocation: Invocation, member_id: int, gate: PermissionGate
         # one refusal this command has to answer for. Left to the tree's handler it would read
         # as "Something went wrong here", and the person owed an explanation would get none.
         logger.warning("could not ask %s to link in the channel: %s", member_id, refusal)
+        count_failure(refusal)
         await reply(invocation, refused(CANNOT_POST))

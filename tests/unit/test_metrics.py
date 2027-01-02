@@ -14,11 +14,16 @@ import pytest
 from shannon import metrics
 from shannon.metrics import (
     Cause,
+    Connection,
     Credential,
+    DiscordOperation,
     Limit,
     Operation,
     Outcome,
     Recorder,
+    Result,
+    ThreadOperation,
+    Wait,
     Work,
 )
 from tests.support.numbers import Numbers
@@ -58,6 +63,19 @@ def everything(recorder: Recorder) -> None:
     for work in Work:
         for cause in Cause:
             recorder.retry(work, cause)
+    for asked in DiscordOperation:
+        for outcome in Outcome:
+            recorder.discord_request(asked, outcome, seconds=0.2)
+    for wait in Wait:
+        recorder.discord_waited(wait, seconds=2)
+    for done in ThreadOperation:
+        for result in Result:
+            recorder.thread_operation(done, result)
+    recorder.discord_connected(True)
+    for event in Connection:
+        recorder.discord_connection(event)
+    for cause in Cause:
+        recorder.command_failed(cause)
 
 
 class TestThePage:
@@ -74,17 +92,26 @@ class TestThePage:
             LEFT,
             OF,
             "shannon_retries_total",
+            "shannon_discord_requests_total",
+            "shannon_discord_request_duration_seconds",
+            "shannon_discord_rate_limit_wait_seconds",
+            "shannon_discord_thread_operations_total",
+            "shannon_discord_connected",
+            "shannon_discord_connection_events_total",
+            "shannon_command_failures_total",
         }
 
     def test_every_value_of_a_label_is_one_this_project_wrote_down(self, numbers: Numbers) -> None:
         """A label with any other value in it could hold a name or an id."""
-        allowed: dict[str, type[StrEnum]] = {
-            "operation": Operation,
-            "credential": Credential,
-            "outcome": Outcome,
-            "kind": Limit,
-            "work": Work,
-            "cause": Cause,
+        allowed: dict[str, tuple[type[StrEnum], ...]] = {
+            "operation": (Operation, DiscordOperation, ThreadOperation),
+            "credential": (Credential,),
+            "outcome": (Outcome,),
+            "kind": (Limit, Wait),
+            "work": (Work,),
+            "cause": (Cause,),
+            "result": (Result,),
+            "event": (Connection,),
         }
         everything(numbers.recorder)
 
@@ -92,13 +119,14 @@ class TestThePage:
             if name.startswith("shannon_"):
                 for labels in lines:
                     for label, value in labels:
-                        assert label == "le" or value in set(allowed[label]), (name, label, value)
+                        known = {one for kind in allowed.get(label, ()) for one in kind}
+                        assert label == "le" or value in known, (name, label, value)
 
     def test_it_holds_no_more_lines_than_a_small_server_can_keep(self, numbers: Numbers) -> None:
         """Every combination at once, which never happens. It is the most there can ever be."""
         everything(numbers.recorder)
 
-        assert sum(len(lines) for lines in numbers.samples.values()) < 1_000
+        assert sum(len(lines) for lines in numbers.samples.values()) < 1_500
 
     def test_two_recorders_share_nothing(self) -> None:
         one, other = Numbers(Recorder()), Numbers(Recorder())
@@ -107,6 +135,29 @@ class TestThePage:
 
         assert one.counted("shannon_retries_total") == {("other", "board"): 1}
         assert other.counted("shannon_retries_total") == {}
+
+
+class TestTheConnectionToDiscord:
+    UP = "shannon_discord_connected"
+    EVENTS = "shannon_discord_connection_events_total"
+
+    def test_a_process_without_one_says_nothing_about_it(self, numbers: Numbers) -> None:
+        """A worker's 0 would read as a connection that is down."""
+        assert self.UP not in numbers.text
+        assert self.EVENTS not in numbers.text
+
+    def test_one_that_is_not_up_yet_is_0_and_has_lost_nothing(self, numbers: Numbers) -> None:
+        numbers.recorder.discord_connected(False)
+
+        assert numbers.of(self.UP) == 0
+        assert numbers.of(self.EVENTS, event="lost") == 0
+
+    def test_it_can_go_up_and_down(self, numbers: Numbers) -> None:
+        for up in (False, True, False, True):
+            numbers.recorder.discord_connected(up)
+
+        assert numbers.of(self.UP) == 1
+        assert numbers.recorder.failed == set()
 
 
 class TestWhatIsLeftOfABudget:

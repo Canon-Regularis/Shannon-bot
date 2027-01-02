@@ -1,0 +1,28 @@
+# When Discord keeps refusing what the bot does to threads and channels. Issue #218.
+#
+# The limit below is a first guess. Issue #219 sets it from what the numbers turn out to be.
+#
+# There is no rule about the connection to Discord. `/health` reports one that is down, and the
+# hourly check opens an issue about it.
+
+groups:
+  - name: discord
+    rules:
+      # Three hours, because a delivery refused for a missing permission is not tried again, and a
+      # quiet server has few events. One or two refusals can be somebody changing the roles just
+      # then. Some work does reach three alone: a draft card is tried again at each look at its
+      # board, and so is a delivery for a server the bot was removed from, for about two hours.
+      - alert: DiscordPermissionMissing
+        # A number worked out over a window is rarely a whole one, so this is three or more.
+        expr: |
+          sum(
+            increase(shannon_discord_thread_operations_total{result="missing_permission"}[3h])
+          ) > 2.5
+        for: 5m
+        annotations:
+          summary: >-
+            Discord refused the bot about {{ $value | printf "%.0f" }} times in three hours because
+            a permission is missing
+          description: >-
+            Search the log for "missing a permission in Discord". The lines name the channel or the
+            thread and what was being done. Most of what was refused is not tried again.
