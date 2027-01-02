@@ -10128,3 +10128,21 @@ feature end to end rather than assuming a predecessor the file never recorded.
   both kinds of limit, read back from the real page; marked names and tokens that must not appear
   there; a recorder that always fails; the alert rules against hours of numbers; and the real deploy
   script with a monitoring image that cannot be pulled.
+
+## `/register` takes the old link of a repository
+
+- **The old link of a renamed or transferred repository was refused.** The reply said the App was not
+  installed on it, when it was. GitHub answers an old link by naming the new address, and the bot
+  read that as a no (#371).
+- **The bot now follows it, on GitHub's own address only.** The repository is registered under its
+  current name.
+- **After a transfer, the new owner counts.** The installation is saved under that account, and the
+  bot reads the repository with that account's access.
+- **An unclear answer is no longer a no.** When GitHub names no installation and does not say there
+  is none, the reply is that GitHub could not be reached, and the command can be run again.
+- **The reply names the repository as the link does until somebody is shown to administer it.** So
+  nobody else learns where a private repository went, also when GitHub fails partway.
+- **For whoever deploys it.** No migration and nothing to set.
+- **Tests.** A private repository renamed, transferred, and both, through the real client and the
+  real tokens against a stand-in for GitHub that answers 404 to the wrong account; and a redirect
+  with no address, to another host and without an end.
