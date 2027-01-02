@@ -709,10 +709,13 @@ has_workers() {
 # names, so an older file leaves them running, on the build being replaced. And a rollback keeps
 # the newer file, which would start them on an old image that has no such command, to fail and
 # restart for ever.
+#
+# Without the optional Prometheus, whatever .env says. Compose pulls every missing image before it
+# starts anything, so one that could not be pulled would keep the bot down. See start_monitoring.
 start_build() {
   local ids
   if has_workers "$1"; then
-    compose up -d
+    COMPOSE_PROFILES="" compose up -d
     return
   fi
   ids="$(docker ps -aq --filter "label=com.docker.compose.project=shannon" \
@@ -724,7 +727,27 @@ start_build() {
     { docker stop $ids && docker rm $ids; } >/dev/null ||
       info "could not remove them all; see 'docker ps'"
   fi
-  SHANNON_WORKERS=0 compose up -d
+  COMPOSE_PROFILES="" SHANNON_WORKERS=0 compose up -d
+}
+
+# Bring up the optional Prometheus (#218), if .env turns it on and this commit has one. Once the bot
+# is up, and never a reason to call a deploy failed: nothing the bot does needs it.
+#
+# Recreated each time, as caddy is. Going back to a commit from before it deletes monitoring/, and a
+# container left running would hold on to the deleted directory and never see another change.
+start_monitoring() {
+  local profiles
+  profiles="$(sed -n "s/^COMPOSE_PROFILES=//p" "$ENV_FILE" | tail -n 1 |
+    sed "s/[[:space:]]#.*//; s/[[:space:]\"']//g")"
+  case ",$profiles," in
+    *,monitoring,*) ;;
+    *) return 0 ;;
+  esac
+  grep "^  prometheus:" "$COMPOSE_FILE" >/dev/null || return 0
+  say "Starting the monitoring"
+  compose up -d --no-deps --force-recreate prometheus ||
+    info "Prometheus did not start, so no alert is being checked. The bot is not affected. Try:
+        docker compose -f $COMPOSE_FILE up -d --no-deps --force-recreate prometheus"
 }
 
 # Wait for every worker of commit $1 to be up, on that commit's image and healthy. Leaves how many
@@ -1409,6 +1432,7 @@ deployed() {
     proxy=1
   fi
   check_workers "$TARGET_COMMIT"
+  start_monitoring
   release_run "$VERIFIED"
   if [ "$proxy" -eq 1 ]; then
     say "Deployed $TARGET_COMMIT"
