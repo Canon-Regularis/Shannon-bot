@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import MagicMock
 
+import aiohttp
 import discord
 import pytest
 from discord import app_commands
@@ -32,6 +33,9 @@ from shannon.services.reminders.book import TooManyRemindersError
 from shannon.services.sync.one_at_a_time import ItemBusyError
 from tests.fakes.discord_objects import FakeInteraction, FakeResponse
 from tests.support.commands import backstop
+from tests.support.numbers import Numbers
+
+COMMAND_FAILURES = "shannon_command_failures_total"
 
 
 def wrapped(error: Exception) -> app_commands.CommandInvokeError:
@@ -302,6 +306,83 @@ class TestTheBackstop:
             await backstop(bot, FakeInteraction(), wrapped(RuntimeError("boom")))
 
         assert "the slash command (unknown) failed" in caplog.text
+
+
+class TestWhatIsCounted:
+    """Issue #218. A command that failed, by what caused it."""
+
+    @pytest.mark.parametrize(
+        ("error", "cause"),
+        [
+            (GitHubRateLimitError("slow down"), "github_rate_limit"),
+            (GitHubAuthError("no"), "github_auth"),
+            (GitHubUnavailableError("timed out"), "github_unavailable"),
+            (GitHubNotFoundError("gone"), "github_other"),
+            (DiscordPermissionError("no"), "discord_permission"),
+            (ThreadStartedWithoutPermissionError("no", thread_id=1), "discord_permission"),
+            (DiscordGatewayError("no"), "discord"),
+            # discord.py's own, which answering a command raises.
+            (discord.NotFound(MagicMock(status=404), "unknown interaction"), "discord"),
+            (discord.Forbidden(MagicMock(status=403), "no"), "discord_permission"),
+            (aiohttp.ClientConnectionError("gone"), "discord"),
+            (NotRegisteredError("Run /register first."), "refused"),
+            (RuntimeError("a bug"), "unexpected"),
+        ],
+        ids=lambda value: type(value).__name__ if isinstance(value, Exception) else value,
+    )
+    async def test_one_that_escaped_is_counted_once(
+        self, numbers: Numbers, error: Exception, cause: str
+    ) -> None:
+        await backstop(ShannonBot(explain_error=reply_for), FakeInteraction(), wrapped(error))
+
+        assert numbers.counted(COMMAND_FAILURES) == {(cause,): 1}
+
+    async def test_one_whose_reply_did_not_arrive_still_failed(self, numbers: Numbers) -> None:
+        interaction = FakeInteraction()
+        interaction.response = GoneResponse()
+
+        await backstop(
+            ShannonBot(explain_error=reply_for), interaction, wrapped(RuntimeError("boom"))
+        )
+
+        assert numbers.counted(COMMAND_FAILURES) == {("unexpected",): 1}
+
+    async def test_an_option_that_cannot_be_read_is_for_the_person_to_put_right(
+        self, numbers: Numbers
+    ) -> None:
+        """Somebody who has left the server, for an option that takes a member. Not wrapped."""
+        error = app_commands.TransformerError(
+            "7", discord.AppCommandOptionType.user, MagicMock(name="transformer")
+        )
+
+        await backstop(ShannonBot(explain_error=reply_for), FakeInteraction(), error)
+
+        assert numbers.counted(COMMAND_FAILURES) == {("refused",): 1}
+
+    async def test_a_command_whose_reply_about_it_fails_too_is_one_failure(
+        self, numbers: Numbers
+    ) -> None:
+        """The reply's error leaves the command, and the handler for everything else gets it."""
+        interaction = FakeInteraction()
+        interaction.response = GoneResponse()
+
+        async def command() -> None:
+            try:
+                raise GitHubRateLimitError("slow down")
+            except GitHubRateLimitError as error:
+                await reply(interaction, reply_for(error))
+
+        with pytest.raises(discord.NotFound) as escaped:
+            await command()
+        await backstop(ShannonBot(explain_error=reply_for), interaction, wrapped(escaped.value))
+
+        assert numbers.counted(COMMAND_FAILURES) == {("github_rate_limit",): 1}
+
+    def test_only_reading_the_words_or_the_colour_counts_nothing(self, numbers: Numbers) -> None:
+        words_for(RuntimeError("boom"))
+        comes_right(RuntimeError("boom"))
+
+        assert numbers.counted(COMMAND_FAILURES) == {}
 
 
 class GoneResponse(FakeResponse):

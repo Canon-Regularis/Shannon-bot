@@ -36,7 +36,7 @@ from shannon.discord_bot.errors import (
     SignedOutError,
     ThreadNotFoundError,
 )
-from shannon.metrics import DiscordOperation, Outcome, Result, ThreadOperation, Wait
+from shannon.metrics import Cause, DiscordOperation, Outcome, Result, ThreadOperation, Wait
 
 logger = logging.getLogger(__name__)
 
@@ -320,3 +320,18 @@ _RESULTS: tuple[tuple[type[DiscordGatewayError], Result], ...] = (
     (ThreadNotFoundError, Result.GONE),
     (DiscordUnreachableError, Result.UNREACHABLE),
 )
+
+
+def cause_of_discords_own(error: BaseException) -> Cause | None:
+    """Why a command failed on an error of discord.py's that nothing here translated, if it did.
+
+    Answering a command raises these: the three seconds for it were over, or the connection was
+    gone. Read here, because nothing in `commands/` but a callback names discord.py (#207).
+    """
+    if isinstance(error, discord.Forbidden):
+        return Cause.DISCORD_PERMISSION
+    # aiohttp is only used to talk to Discord.
+    if isinstance(error, discord.HTTPException | aiohttp.ClientError):
+        return Cause.DISCORD
+    # An option somebody filled in with what it does not take, such as a member who has left.
+    return Cause.REFUSED if isinstance(error, discord.app_commands.TransformerError) else None

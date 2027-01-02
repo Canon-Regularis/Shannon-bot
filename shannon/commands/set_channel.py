@@ -8,7 +8,7 @@ from discord import app_commands
 
 from shannon.commands._guards import in_a_server
 from shannon.commands._permissions import REGISTER_ROLES
-from shannon.commands._replies import reply_for, words_for
+from shannon.commands._replies import count_failure, reply_for, words_for
 from shannon.discord_bot.invocation import DiscordInvocation
 from shannon.discord_bot.permissions import PermissionGate
 from shannon.discord_bot.responses import defer, done, owed, refused, reply
@@ -107,6 +107,7 @@ def build_set_channel_command(
             )
         except ShannonError as error:
             logger.warning("/set_channel could not move the threads: %s", error.logged)
+            count_failure(error)
             await reply(
                 invocation,
                 owed(

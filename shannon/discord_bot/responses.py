@@ -8,7 +8,7 @@ from datetime import timedelta
 import discord
 from discord import ui
 
-from shannon.discord_bot.errors import DiscordGatewayError
+from shannon.discord_bot.errors import DiscordGatewayError, DiscordPermissionError
 from shannon.discord_bot.invocation import Invocation
 from shannon.discord_bot.layout import as_message
 from shannon.discord_bot.panels import Accent, Block, BlockKind, Panel
@@ -110,6 +110,8 @@ async def in_the_channel(interaction: Invocation, message: str) -> None:
     """
     try:
         await interaction.response.send_message(fit_characters(message), ephemeral=False)
+    except discord.Forbidden as refusal:
+        raise DiscordPermissionError(in_one_line(refusal)) from refusal
     except discord.HTTPException as refusal:
         raise DiscordGatewayError(in_one_line(refusal)) from refusal
 
