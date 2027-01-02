@@ -18,6 +18,7 @@ from urllib.parse import quote
 import httpx
 
 from shannon.domain.json import is_json_list, is_json_object
+from shannon.github.answers import outcome_of, retry_after
 from shannon.github.app_auth import app_configured, app_jwt
 from shannon.github.errors import (
     GitHubAuthError,
@@ -31,10 +32,9 @@ from shannon.github.transport import (
     cut_off,
     github_headers,
     holding,
-    is_rate_limited,
-    retry_after,
     unreachable,
 )
+from shannon.metrics import Outcome
 
 logger = logging.getLogger(__name__)
 
@@ -428,7 +428,7 @@ def _app_refusal(response: httpx.Response, *, asking: str, do: str, refused: str
     App's key while GitHub was down (#271).
     """
     status = response.status_code
-    if status == 429 or is_rate_limited(response):
+    if outcome_of(response) is Outcome.RATE_LIMITED:
         return GitHubRateLimitError(
             f"GitHub is rate limiting {asking}", retry_after=retry_after(response)
         )

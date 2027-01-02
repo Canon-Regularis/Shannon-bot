@@ -15,7 +15,7 @@ import pathlib
 GITHUB = pathlib.Path(__file__).resolve().parents[3] / "shannon" / "github"
 
 # What `github` may reach inside this project. Everything else is a layer above it or the database.
-_ALLOWED = ("shannon.config", "shannon.domain", "shannon.github")
+_ALLOWED = ("shannon.config", "shannon.domain", "shannon.github", "shannon.metrics")
 
 
 def _refused(module: str) -> bool:
@@ -33,6 +33,8 @@ def _imported(node: ast.AST) -> list[str]:
     if isinstance(node, ast.Import):
         return [alias.name for alias in node.names]
     if isinstance(node, ast.ImportFrom):
+        if node.module == "shannon":
+            return [f"shannon.{alias.name}" for alias in node.names]
         return ["." * node.level + (node.module or "")]
     return []
 
