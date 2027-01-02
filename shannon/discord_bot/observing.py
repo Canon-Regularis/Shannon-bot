@@ -15,17 +15,28 @@ import functools
 import logging
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Coroutine, Generator, Mapping
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from types import SimpleNamespace
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 import aiohttp
+import discord
 from discord.http import HTTPClient, Route
 
 from shannon import metrics
-from shannon.metrics import DiscordOperation, Outcome, Wait
+from shannon.discord_bot.errors import (
+    ChannelNotFoundError,
+    DiscordGatewayError,
+    DiscordPermissionError,
+    DiscordUnreachableError,
+    SignedOutError,
+    ThreadNotFoundError,
+)
+from shannon.metrics import DiscordOperation, Outcome, Result, ThreadOperation, Wait
 
 logger = logging.getLogger(__name__)
 
@@ -244,3 +255,68 @@ def _seconds(said: str) -> float:
     except ValueError:
         return 0.0
     return max(seconds, 0.0) if math.isfinite(seconds) else 0.0
+
+
+@contextmanager
+def counted(operation: ThreadOperation, *, where: object) -> Generator[None]:
+    """Count one thing done to a thread or a channel, and pass on whatever comes out of it."""
+    try:
+        yield
+    except BaseException as error:
+        result = result_of(error)
+        metrics.recorder.thread_operation(operation, result)
+        if result is Result.MISSING_PERMISSION:
+            # Some callers say something else about it, or nothing. This is what leads from an
+            # alert to the place where the permission is missing.
+            logger.warning(
+                "missing a permission in Discord, or not in that server any more "
+                "(%s, in channel or thread %s): %s",
+                operation,
+                where,
+                error,
+            )
+        raise
+    metrics.recorder.thread_operation(operation, Result.OK)
+
+
+def counts[F: Callable[..., Coroutine[Any, Any, object]]](
+    operation: ThreadOperation,
+) -> Callable[[F], F]:
+    """`counted` around a whole method, which names its thread or its channel by keyword."""
+
+    def around(method: F) -> F:
+        @functools.wraps(method)
+        async def noted(*args: object, **kwargs: object) -> object:
+            where = kwargs.get("thread_id", kwargs.get("channel_id"))
+            with counted(operation, where=where):
+                return await method(*args, **kwargs)
+
+        return cast("F", noted)
+
+    return around
+
+
+def result_of(error: BaseException) -> Result:
+    """What an error says became of it."""
+    if isinstance(error, asyncio.CancelledError):
+        return Result.CANCELLED
+    for kind, result in _RESULTS:
+        if isinstance(error, kind):
+            return result
+    if not isinstance(error, DiscordGatewayError):
+        return Result.OTHER
+    # The general error is raised for a refusal, for a connection that is down, and around another
+    # of these for a thread left empty. What it was raised from tells them apart.
+    reason = error.__cause__
+    if isinstance(reason, DiscordGatewayError):
+        return result_of(reason)
+    return Result.REFUSED if isinstance(reason, discord.HTTPException) else Result.UNREACHABLE
+
+
+_RESULTS: tuple[tuple[type[DiscordGatewayError], Result], ...] = (
+    (DiscordPermissionError, Result.MISSING_PERMISSION),
+    (SignedOutError, Result.SIGNED_OUT),
+    (ChannelNotFoundError, Result.GONE),
+    (ThreadNotFoundError, Result.GONE),
+    (DiscordUnreachableError, Result.UNREACHABLE),
+)

@@ -9,11 +9,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
+from unittest.mock import MagicMock
 
 import aiohttp
 import discord
+import prometheus_client
 import pytest
 from discord.http import Route
 from discord.webhook.async_ import AsyncWebhookAdapter, interaction_response_params
@@ -21,13 +23,23 @@ from discord.webhook.async_ import AsyncWebhookAdapter, interaction_response_par
 from shannon.discord_bot import observing
 from shannon.discord_bot.client import ShannonBot
 from shannon.discord_bot.errors import (
+    ChannelNotFoundError,
+    DiscordGatewayError,
+    DiscordPermissionError,
     SignedOutError,
+    ThreadNotFoundError,
+    ThreadStartedEmptyError,
+    ThreadStartedSignedOutError,
+    ThreadStartedWithoutPermissionError,
 )
-from shannon.discord_bot.observing import operation_of, outcome_of, without_an_answer
+from shannon.discord_bot.observing import operation_of, outcome_of, result_of, without_an_answer
+from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.responses import refused
-from shannon.discord_bot.rest_client import SignedInClient
-from shannon.metrics import DiscordOperation, Outcome
+from shannon.discord_bot.rest_client import RestThreadGateway, SignedInClient
+from shannon.metrics import DiscordOperation, Outcome, Result
 from tests.support.discord_api import (
+    FORUM,
+    GUILD,
     TOKEN,
     DiscordApi,
     answering,
@@ -40,9 +52,11 @@ REQUESTS = "shannon_discord_requests_total"
 TIMED = "shannon_discord_request_duration_seconds_count"
 WAITS = "shannon_discord_rate_limit_wait_seconds_count"
 WAITED = "shannon_discord_rate_limit_wait_seconds_sum"
+OPERATIONS = "shannon_discord_thread_operations_total"
 
 CHANNEL = 99
 THREAD = 500
+PANEL = Panel.of_text("**octocat** closed this")
 PROMPTLY = 5
 
 
@@ -63,6 +77,11 @@ async def client(api: DiscordApi) -> AsyncIterator[SignedInClient]:
     await client.close()
     await asyncio.wait({running})
     running.exception()
+
+
+@pytest.fixture
+def gateway(client: SignedInClient) -> RestThreadGateway:
+    return RestThreadGateway(client)
 
 
 @pytest.fixture
@@ -478,3 +497,156 @@ class TestARequestThatIsHeldBack:
                 await read(client)
 
         assert numbers.counted(WAITS) == {("route",): 1}
+
+
+Act = Callable[[RestThreadGateway], Awaitable[object]]
+
+ACTS: dict[str, Act] = {
+    "open": lambda g: g.create(channel_id=CHANNEL, name="new", panel=PANEL),
+    "update": lambda g: g.update(thread_id=THREAD, message_id=None, name="n", panel=PANEL),
+    "post": lambda g: g.post(thread_id=THREAD, panel=PANEL),
+    "post_in_channel": lambda g: g.post_in_channel(channel_id=THREAD, panel=PANEL),
+    "revise": lambda g: g.revise(thread_id=THREAD, message_id=1, panel=PANEL),
+    "shut": lambda g: g.set_shut(thread_id=THREAD, shut=True),
+    "archive": lambda g: g.archive(thread_id=THREAD),
+    "delete": lambda g: g.delete(thread_id=THREAD),
+    "look_up": lambda g: g.is_archived(thread_id=THREAD),
+}
+
+
+class TestWhatIsDoneToAThread:
+    @pytest.mark.parametrize("operation", ACTS)
+    async def test_each_that_works(
+        self, gateway: RestThreadGateway, numbers: Numbers, operation: str
+    ) -> None:
+        await ACTS[operation](gateway)
+
+        assert numbers.counted(OPERATIONS) == {(operation, "ok"): 1}
+
+    @pytest.mark.parametrize("operation", ACTS)
+    async def test_each_that_a_missing_permission_stops(
+        self,
+        api: DiscordApi,
+        gateway: RestThreadGateway,
+        numbers: Numbers,
+        caplog: pytest.LogCaptureFixture,
+        operation: str,
+    ) -> None:
+        """And each leaves the line the alert sends somebody to, with the place in it. Not every
+        caller says so: `delete` says something else, and a bot that was removed something else
+        again."""
+        where = CHANNEL if operation == "open" else THREAD
+        api.refuses[f"channels/{where}"] = 403
+
+        with suppress(DiscordPermissionError):
+            await ACTS[operation](gateway)
+
+        assert numbers.counted(OPERATIONS) == {(operation, "missing_permission"): 1}
+        (line,) = [one for one in caplog.messages if one.startswith("missing a permission")]
+        assert line.startswith(
+            "missing a permission in Discord, or not in that server any more "
+            f"({operation}, in channel or thread {where}): Discord will not let the bot"
+        )
+
+    async def test_asking_where_a_thread_is_counts_as_looking_it_up(
+        self, gateway: RestThreadGateway, numbers: Numbers
+    ) -> None:
+        assert await gateway.channel_of(thread_id=THREAD) == CHANNEL
+
+        assert numbers.counted(OPERATIONS) == {("look_up", "ok"): 1}
+
+    async def test_a_thread_opened_in_a_forum_is_one_as_well(
+        self, api: DiscordApi, gateway: RestThreadGateway, numbers: Numbers
+    ) -> None:
+        api.channel(98, kind=FORUM)
+
+        await gateway.create(channel_id=98, name="new", panel=PANEL)
+
+        assert numbers.counted(OPERATIONS) == {("open", "ok"): 1}
+
+    async def test_looking_for_a_member_is_counted(
+        self, gateway: RestThreadGateway, numbers: Numbers
+    ) -> None:
+        """A client with no connection knows no servers, so this is the answer here every time."""
+        with pytest.raises(DiscordGatewayError):
+            await gateway.member(guild_id=GUILD, user_id=7)
+
+        assert numbers.counted(OPERATIONS) == {("find_member", "unreachable"): 1}
+
+    async def test_a_thread_that_is_gone(
+        self, gateway: RestThreadGateway, numbers: Numbers
+    ) -> None:
+        with pytest.raises(ThreadNotFoundError):
+            await gateway.post(thread_id=404, panel=PANEL)
+
+        assert numbers.counted(OPERATIONS) == {("post", "gone"): 1}
+
+    async def test_a_discord_that_cannot_be_reached(
+        self, api: DiscordApi, gateway: RestThreadGateway, numbers: Numbers
+    ) -> None:
+        await api.server.close()
+
+        with pytest.raises(DiscordGatewayError):
+            await gateway.post(thread_id=THREAD, panel=PANEL)
+
+        assert numbers.counted(OPERATIONS) == {("post", "unreachable"): 1}
+
+
+def _from(error: BaseException, reason: BaseException) -> BaseException:
+    error.__cause__ = reason
+    return error
+
+
+_REFUSED = discord.HTTPException(MagicMock(status=400), "no")
+
+
+@pytest.mark.parametrize(
+    ("error", "result"),
+    [
+        (ChannelNotFoundError("gone"), Result.GONE),
+        (SignedOutError("reset"), Result.SIGNED_OUT),
+        (_from(DiscordGatewayError("no"), _REFUSED), Result.REFUSED),
+        (_from(DiscordGatewayError("no answer"), TimeoutError()), Result.UNREACHABLE),
+        (DiscordGatewayError("the gateway is not connected"), Result.UNREACHABLE),
+        # A thread that was opened and left empty: what stopped the message in it.
+        (
+            _from(
+                ThreadStartedEmptyError("no", thread_id=1),
+                _from(DiscordGatewayError("no"), _REFUSED),
+            ),
+            Result.REFUSED,
+        ),
+        (ThreadStartedWithoutPermissionError("no", thread_id=1), Result.MISSING_PERMISSION),
+        (ThreadStartedSignedOutError("reset", thread_id=1), Result.SIGNED_OUT),
+        (asyncio.CancelledError(), Result.CANCELLED),
+        (AttributeError("a bug"), Result.OTHER),
+    ],
+    ids=lambda value: type(value).__name__ if isinstance(value, BaseException) else value,
+)
+def test_an_error_says_what_became_of_it(error: BaseException, result: Result) -> None:
+    assert result_of(error) is result
+
+
+class TestNumbersThatCannotBeKept:
+    @pytest.fixture(autouse=True)
+    def broken(self, numbers: Numbers, monkeypatch: pytest.MonkeyPatch) -> None:
+        def fails(*args: object, **kwargs: object) -> None:
+            raise RuntimeError("no room")
+
+        for kind in (prometheus_client.Counter, prometheus_client.Histogram):
+            monkeypatch.setattr(kind, "labels", fails)
+
+    async def test_the_work_is_done_all_the_same(
+        self, api: DiscordApi, gateway: RestThreadGateway, no_sleep: list[float]
+    ) -> None:
+        api.first[f"channels/{THREAD}"] = [limited(1)]
+
+        assert await gateway.post(thread_id=THREAD, panel=PANEL)
+
+    async def test_an_error_in_it_is_still_the_error(
+        self, api: DiscordApi, gateway: RestThreadGateway
+    ) -> None:
+        api.refuses[f"channels/{THREAD}"] = 403
+
+        with pytest.raises(DiscordPermissionError):
+            await gateway.post(thread_id=THREAD, panel=PANEL)
