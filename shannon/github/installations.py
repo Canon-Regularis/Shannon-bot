@@ -30,9 +30,11 @@ from shannon.github.mapping import parse_timestamp
 from shannon.github.observing import observed
 from shannon.github.responses import json_object
 from shannon.github.transport import (
+    MAX_REDIRECTS,
     github_headers,
     holding,
     in_the_time_left,
+    redirect_target,
     unreachable,
 )
 from shannon.metrics import Credential, Operation, Outcome
@@ -314,7 +316,13 @@ class InstallationTokens:
         A repository nobody has registered has no row, and no row means ask GitHub rather than
         not installed. A JWT, because there is no token until this has answered. GitHub 404s both
         for a repository that does not exist and for one the App was never installed on, and
-        separating the two would say whether a private repository exists.
+        separating the two would say whether a private repository exists. Only that 404 answers
+        None for an App that is set up: anything else that names no installation raises, because
+        "not installed" sends somebody off to install what may well be there.
+
+        A renamed or transferred repository is answered with a 301 to where it is now, and that is
+        followed (#371). By hand, because the client this is handed is shared with the sign-in
+        requests, which must follow nothing.
 
         Whether it is suspended comes back too, read off the same answer, because whoever writes
         this down would otherwise have to guess: answering with the id alone is how `/register`
@@ -324,15 +332,19 @@ class InstallationTokens:
         if not jwt:
             return None
 
-        response = await self._request(
-            "GET",
-            f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/installation",
-            jwt,
-            operation=Operation.APP,
-        )
-        if response.status_code == 404:
+        path = f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/installation"
+        response = await self._request("GET", path, jwt, operation=Operation.APP)
+        for _ in range(MAX_REDIRECTS):
+            if not response.is_redirect:
+                break
+            # The address asked for first is the one named if this cannot be followed.
+            onward = redirect_target(response, path)
+            response = await self._request("GET", onward, jwt, operation=Operation.APP)
+
+        status = response.status_code
+        if status == 404:
             return None
-        if response.status_code >= 400:
+        if status >= 400:
             raise _app_refusal(
                 response,
                 asking=f"the installation lookup for {owner}/{name}",
@@ -340,7 +352,14 @@ class InstallationTokens:
                 refused=f"to say whether the app is installed on {owner}/{name}",
             )
 
-        return _described(json_object(response))
+        found = _described(json_object(response))
+        if found is None:
+            # A redirect still standing after those hops lands here too.
+            raise GitHubUnavailableError(
+                f"GitHub did not say which installation covers {owner}/{name} ({status})",
+                status=status,
+            )
+        return found
 
     async def app_slug(self) -> str:
         """The App's own slug, for building the "install me" link, read once and kept.

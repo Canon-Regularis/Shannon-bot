@@ -38,7 +38,7 @@ from shannon.metrics import Credential, Operation, Outcome
 from tests.support import github_payloads as payloads
 from tests.support.numbers import Numbers
 from tests.unit.github.test_client import FakeTokens, transport_with
-from tests.unit.github.test_installation_tokens import FakeDirectory
+from tests.unit.github.test_installation_tokens import FakeDirectory, installed
 from tests.unit.github.test_project_boards import a_board
 
 REQUESTS = "shannon_github_requests_total"
@@ -256,6 +256,19 @@ class TestTheApp:
             ("anonymous", "item_read", "ok"): 1,
         }
         assert numbers.counted(LIMITS) == {("app", "secondary"): 1}
+
+    async def test_looking_for_a_repository_that_moved_is_two_requests(
+        self, numbers: Numbers
+    ) -> None:
+        moved = httpx.Response(301, headers={"location": "/repositories/1/installation"})
+        found = httpx.Response(200, json=installed("acme"))
+
+        await self.tokens(giving(moved, found)).installed_on("acme", "old")
+
+        assert numbers.counted(REQUESTS) == {
+            ("app", "app", "redirected"): 1,
+            ("app", "app", "ok"): 1,
+        }
 
     async def test_a_token_refused_is_an_auth_failure(self, numbers: Numbers) -> None:
         with pytest.raises(GitHubAuthError):

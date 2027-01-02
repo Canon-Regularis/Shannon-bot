@@ -124,6 +124,19 @@ class TestClosingTheContainer:
         # The connection itself, since the token-less view closes nothing and would pass for it.
         assert (app_http.is_closed, transport._client.is_closed) == (True, True)
 
+    async def test_signing_in_follows_no_redirect(self) -> None:
+        """Issue #371. The lookup that does follow one shares this client, and follows it by hand
+        so that a sign-in goes on sending its secret to the one address it was given."""
+        container = container_with(DisposableEngine(), FakeGitHubClient())
+        app_http = container.also_opened[0]
+        assert isinstance(app_http, httpx.AsyncClient)
+
+        assert container.verification is not None
+        assert container.verification._http is app_http
+        assert app_http.follow_redirects is False
+
+        await container.aclose()
+
 
 class TestWhatItWiresUp:
     async def test_every_command_the_bot_installs_is_built(self) -> None:
