@@ -84,6 +84,8 @@ class FakeGitHubClient:
         self.pull_requests = pull_requests or {}
         self.issues = issues or {}
         self.repository_calls: list[str] = []
+        # Whose installation each of those was read with.
+        self.repositories_read_as: list[str] = []
         # A pair of events for a test that needs to stop a caller here. The real client makes a
         # network round trip at this point, which is the window two overlapping commands
         # interleave in, and a test that waits out a guess at how long that takes is a test that
@@ -195,9 +197,12 @@ class FakeGitHubClient:
         # Raised by this read alone, for the reason `review_comment_error` gives.
         self.stack_error: Exception | None = None
 
-    async def get_repository(self, owner: str, name: str) -> RepositorySnapshot:
+    async def get_repository(
+        self, owner: str, name: str, *, account: str = ""
+    ) -> RepositorySnapshot:
         full_name = f"{owner}/{name}"
         self.repository_calls.append(full_name)
+        self.repositories_read_as.append(account or owner)
         if self.error is not None:
             raise self.error
         try:

@@ -1309,6 +1309,21 @@ class TestWhichCredentialACallCarries:
 
         assert seen == ["Bearer ghs_acme", "Bearer ghs_other"]
 
+    async def test_a_repository_can_be_read_as_the_account_it_is_under_now(self) -> None:
+        """Issue #371. An old link names whoever had it before a transfer, whose token cannot see
+        it any more."""
+        seen: list[tuple[str, str | None]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((request.url.path, request.headers.get("Authorization")))
+            return httpx.Response(200, content=json.dumps(payloads.repository()))
+
+        tokens = FakeTokens(acme="ghs_acme", hubot="ghs_hubot")
+        async with client_with(handler, tokens=tokens) as client:
+            await client.get_repository("acme", "widget", account="hubot")
+
+        assert seen == [("/repos/acme/widget", "Bearer ghs_hubot")]
+
     async def test_a_write_carries_one_too(self) -> None:
         """A write with no explicit credential carries the account's, as a read does, and a write
         with no credential is refused on a private repository."""

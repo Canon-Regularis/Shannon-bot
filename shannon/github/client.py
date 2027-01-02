@@ -72,7 +72,9 @@ def _an_issue(payload: object, repository: RepositorySnapshot) -> IssueSnapshot 
 class LooksUpRepository(Protocol):
     """Resolving a repository by owner and name, which is all the link commands need."""
 
-    async def get_repository(self, owner: str, name: str) -> RepositorySnapshot: ...
+    async def get_repository(
+        self, owner: str, name: str, *, account: str = ""
+    ) -> RepositorySnapshot: ...
 
 
 class ListsOpenItems(LooksUpRepository, Protocol):
@@ -304,8 +306,18 @@ class HttpGitHubClient:
     async def __aexit__(self, *_: object) -> None:
         await self.aclose()
 
-    async def get_repository(self, owner: str, name: str) -> RepositorySnapshot:
-        payload = await self._get(_repository(owner, name), owner, operation=Operation.REPOSITORY)
+    async def get_repository(
+        self, owner: str, name: str, *, account: str = ""
+    ) -> RepositorySnapshot:
+        """One repository, under the name GitHub gives it now.
+
+        `account` is whose installation to read it with, where that is not `owner`. An old link
+        names whoever had the repository before a transfer, and a private one is only readable as
+        the account it is under now (#371).
+        """
+        payload = await self._get(
+            _repository(owner, name), account or owner, operation=Operation.REPOSITORY
+        )
         snapshot = mapping.repository(payload)
         if snapshot is None:
             raise GitHubUnavailableError(

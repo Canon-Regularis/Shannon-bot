@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -18,6 +20,7 @@ from shannon.domain.errors import (
 )
 from shannon.domain.models import RepositorySnapshot
 from shannon.github import people
+from shannon.github.errors import GitHubError, GitHubRefusedError, GitHubUnavailableError
 from shannon.github.installations import Installation
 from shannon.github.urls import parse_repository_url
 
@@ -36,7 +39,9 @@ class ReadsRepositories(Protocol):
     this path also needs.
     """
 
-    async def get_repository(self, owner: str, name: str) -> RepositorySnapshot: ...
+    async def get_repository(
+        self, owner: str, name: str, *, account: str = ""
+    ) -> RepositorySnapshot: ...
 
     async def permission_for(self, owner: str, name: str, login: str) -> str: ...
 
@@ -85,23 +90,38 @@ class RepositoryRegistrationService:
         checked before the repository is read: read first, a private repository answers 404 and
         the person goes and checks a link that was perfectly correct.
 
+        The link may name a repository that has since been renamed or transferred (#371). GitHub
+        sends such a link on, so everything after the lookup goes by the account and the name the
+        repository has now. What is said before somebody is shown to administer it names it as the
+        link does instead: where a private repository went is not for anybody else to learn.
+
         `login` must be one GitHub vouched for a moment ago rather than one out of `user_links`,
         for the reason `/unregister` gives: anybody with the Admin role in the server can put
         what they like in there. Issue #135.
         """
         ref = parse_repository_url(link)
         installation = await self._installation_for(ref.owner, ref.name)
-        await self._remember(installation, ref.owner)
+        await self._remember(installation)
         if installation is not None and installation.suspended:
             # Said here, after the suspension is written down and before anything asks GitHub as
             # the App: a suspended installation mints no token, so every question after this one
             # would fail and the member would be told something untrue about why (#268).
             raise NotInstalledError(
-                f"The GitHub App's installation on {ref.owner} is suspended, so this bot can read "
-                "nothing there. Run /register again once it has been unsuspended on GitHub."
+                f"The GitHub App's installation covering {ref.owner}/{ref.name} is suspended, so "
+                "this bot can read nothing there. Run /register again once it has been unsuspended "
+                "on GitHub."
             )
-        await self._refuse_anybody_who_does_not_administer_it(ref.owner, ref.name, login)
-        snapshot = await self._github.get_repository(ref.owner, ref.name)
+        # Read before the permission is asked about, for the name it has now. Asked by the old one
+        # under the new account, GitHub answers 404 for a repository renamed and then transferred,
+        # and that reads as somebody who administers nothing.
+        called = f"{ref.owner}/{ref.name}"
+        with _failing_as(called):
+            snapshot = await self._github.get_repository(
+                ref.owner,
+                ref.name,
+                account=installation.account_login if installation is not None else "",
+            )
+            await self._refuse_anybody_who_does_not_administer(snapshot, login, called=called)
 
         async with self._sessionmaker() as session, session.begin():
             repositories = RepositoryStore(session)
@@ -155,7 +175,7 @@ class RepositoryRegistrationService:
         )
         return result
 
-    async def _remember(self, installation: Installation | None, owner: str) -> None:
+    async def _remember(self, installation: Installation | None) -> None:
         """Write the installation down before anything asks GitHub a question as this bot.
 
         Before, and in its own transaction, because every token-bearing call below resolves its
@@ -169,19 +189,22 @@ class RepositoryRegistrationService:
         for a fresh owner would refuse somebody who does administer it.
 
         Whether it is suspended is written as GitHub said it, rather than left to the store's
-        default. Passing nothing used to clear a suspension the map already held (#268).
+        default. Passing nothing used to clear a suspension the map already held (#268). The
+        account is GitHub's too, rather than the one in the link: after a transfer the link names
+        somebody this installation does not cover (#371).
         """
         if installation is None:
             return
         async with self._sessionmaker() as session, session.begin():
             await InstallationStore(session).remember(
                 installation_id=installation.installation_id,
-                account_login=owner,
+                account_login=installation.account_login,
+                account_id=installation.account_id,
                 suspended=installation.suspended,
             )
 
-    async def _refuse_anybody_who_does_not_administer_it(
-        self, owner: str, name: str, login: str
+    async def _refuse_anybody_who_does_not_administer(
+        self, repository: RepositorySnapshot, login: str, *, called: str
     ) -> None:
         """Whether GitHub says this account administers the repository about to be bound.
 
@@ -192,15 +215,20 @@ class RepositoryRegistrationService:
         Asked of GitHub every time rather than recorded, which is what makes the answer worth
         anything: a proof says who somebody is, and what they may do is re-derived. `permission_for`
         answers `none` to a 404, so an account GitHub has never heard of fails closed.
+
+        `called` is what the person called the repository, and the refusal calls it that.
         """
-        permission = await self._github.permission_for(owner, name, login)
+        permission = await self._github.permission_for(repository.owner, repository.name, login)
         if permission == people.ADMIN:
             return
         logger.info(
-            "refusing to register %s/%s for github:%s, who has %r", owner, name, login, permission
+            "refusing to register %s for github:%s, who has %r",
+            repository.full_name,
+            login,
+            permission,
         )
         raise NotProvenError(
-            f"You are signed in as {login}, who does not have admin on {owner}/{name}. Only "
+            f"You are signed in as {login}, who does not have admin on {called}. Only "
             "somebody who can administer the repository can mirror it into a Discord server."
         )
 
@@ -220,3 +248,19 @@ class RepositoryRegistrationService:
             f"/register again.{where}",
             logged="this bot cannot see the repository in the link.",
         )
+
+
+@contextmanager
+def _failing_as(called: str) -> Generator[None]:
+    """Say that GitHub failed about `called`, and keep what it was really asked for the log.
+
+    The two whose own words a reply repeats, and those words carry the address that was asked or
+    the account a token was wanted for. Both are where the repository is now, which the person
+    running the command may have no right to know (#371). The rest are replied to in fixed words.
+    """
+    try:
+        yield
+    except (GitHubUnavailableError, GitHubRefusedError) as error:
+        raise GitHubError(
+            f"It would not answer about {called}. Try again in a moment.", logged=error.logged
+        ) from error

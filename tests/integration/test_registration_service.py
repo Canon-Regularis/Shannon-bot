@@ -381,9 +381,18 @@ class FakeInstallations:
     """Stands in for the token minter, answering only what registration asks of it."""
 
     def __init__(
-        self, *, installation: int | None = 42, suspended: bool = False, slug: str = "shannon-bot"
+        self,
+        *,
+        installation: int | None = 42,
+        suspended: bool = False,
+        slug: str = "shannon-bot",
+        now_under: str = "",
+        account_id: int | None = None,
     ) -> None:
         self.installation = installation
+        # Whose the repository is now, where that is not the owner asked about.
+        self.now_under = now_under
+        self.account_id = account_id
         self.suspended = suspended
         self.slug = slug
         self.asked: list[tuple[str, str]] = []
@@ -394,8 +403,8 @@ class FakeInstallations:
             return None
         return Installation(
             installation_id=self.installation,
-            account_login=owner,
-            account_id=None,
+            account_login=self.now_under or owner,
+            account_id=self.account_id,
             suspended=self.suspended,
         )
 
@@ -613,6 +622,113 @@ class TestWhatGitHubSaysAboutASuspension:
         )
 
         assert await self._suspended_here(db_session) is False
+
+
+class TestALinkToWhereTheRepositoryUsedToBe:
+    """Issue #371. GitHub sends the old link of a renamed or transferred repository on to where it
+    is now, in a browser and here. What is saved and asked after that has to be about the account
+    and the name it has now: the link names somebody its installation does not cover.
+    """
+
+    OLD_LINK = "https://github.com/acme/old"
+
+    def _github(self, now: str) -> FakeGitHubClient:
+        owner, name = now.split("/")
+        here = RepositorySnapshot(
+            github_repo_id=5, owner=owner, name=name, html_url=f"https://github.com/{now}"
+        )
+        return FakeGitHubClient(repositories={"acme/old": here})
+
+    async def test_a_renamed_one_is_registered_under_its_new_name(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], db_session: AsyncSession
+    ) -> None:
+        github = self._github("acme/new")
+
+        result = await RepositoryRegistrationService(
+            db_sessionmaker, github, FakeInstallations()
+        ).register(guild_id=1, channel_id=99, login=OCTOCAT, link=self.OLD_LINK)
+
+        assert result.full_name == "acme/new"
+        assert github.permission_calls == [("acme/new", OCTOCAT)]
+        stored = await RepositoryStore(db_session).get_by_guild(1)
+        assert stored is not None
+        assert stored.repo_name == "acme/new"
+
+    @pytest.mark.parametrize("now", ["hubot/old", "hubot/new"])
+    async def test_a_transferred_one_is_saved_and_asked_about_under_its_new_owner(
+        self,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        db_session: AsyncSession,
+        now: str,
+    ) -> None:
+        """The second was renamed first, so the new owner and the old name were never an address
+        together."""
+        github = self._github(now)
+
+        result = await RepositoryRegistrationService(
+            db_sessionmaker, github, FakeInstallations(now_under="hubot", account_id=9)
+        ).register(guild_id=1, channel_id=99, login=OCTOCAT, link=self.OLD_LINK)
+
+        assert result.full_name == now
+        assert github.repositories_read_as == ["hubot"]
+        assert github.permission_calls == [(now, OCTOCAT)]
+        installations = InstallationStore(db_session)
+        found = await installations.for_owner("hubot")
+        assert found is not None
+        assert (found.installation_id, found.account_id) == (42, 9)
+        assert await installations.for_owner("acme") is None
+
+    async def test_the_owner_it_left_keeps_an_installation_of_its_own(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], db_session: AsyncSession
+    ) -> None:
+        """Both accounts have the App. Saving the new owner's installation under the old owner
+        took the row of each away: one by its login and one by its id."""
+        async with db_sessionmaker() as session, session.begin():
+            await InstallationStore(session).remember(installation_id=41, account_login="acme")
+            await InstallationStore(session).remember(installation_id=42, account_login="hubot")
+
+        await RepositoryRegistrationService(
+            db_sessionmaker, self._github("hubot/old"), FakeInstallations(now_under="hubot")
+        ).register(guild_id=1, channel_id=99, login=OCTOCAT, link=self.OLD_LINK)
+
+        found = [await InstallationStore(db_session).for_owner(o) for o in ("acme", "hubot")]
+        assert [row.installation_id if row else None for row in found] == [41, 42]
+
+    async def test_a_suspension_is_saved_under_the_new_owner_and_names_the_link(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], db_session: AsyncSession
+    ) -> None:
+        """Nobody has shown they administer it at this point, so the reply does not say where a
+        repository that may be private went."""
+        service = RepositoryRegistrationService(
+            db_sessionmaker,
+            self._github("hubot/new"),
+            FakeInstallations(now_under="hubot", suspended=True),
+        )
+
+        with pytest.raises(NotInstalledError, match="is suspended") as refusal:
+            await service.register(guild_id=1, channel_id=99, login=OCTOCAT, link=self.OLD_LINK)
+
+        assert "acme/old" in refusal.value.message
+        assert "hubot" not in refusal.value.message
+        found = await InstallationStore(db_session).for_owner("hubot")
+        assert found is not None
+        assert found.suspended is True
+
+    async def test_somebody_who_does_not_administer_it_is_not_told_where_it_went(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], db_session: AsyncSession
+    ) -> None:
+        github = self._github("hubot/new")
+        github.permissions["stranger"] = "none"
+        service = RepositoryRegistrationService(
+            db_sessionmaker, github, FakeInstallations(now_under="hubot")
+        )
+
+        with pytest.raises(NotProvenError) as refusal:
+            await service.register(guild_id=1, channel_id=99, login="stranger", link=self.OLD_LINK)
+
+        assert "acme/old" in refusal.value.message
+        assert "hubot" not in refusal.value.message
+        assert await RepositoryStore(db_session).get_by_guild(1) is None
 
 
 class TestOnlySomebodyWhoAdministersItMayBindIt:
