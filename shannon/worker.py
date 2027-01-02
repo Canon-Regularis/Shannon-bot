@@ -24,7 +24,7 @@ from shannon.runtime.worker_lifespan import build_worker_lifespan
 
 
 def build_worker_app(settings: Settings | None = None) -> FastAPI:
-    """Assemble the worker behind an ASGI app that answers `/health` and nothing else.
+    """Assemble the worker behind an ASGI app that answers `/health` and `/metrics`, and no more.
 
     Refuses to without a Discord token. The main process can do without one, for trying things
     out; a worker would take every delivery and have nowhere to post it.

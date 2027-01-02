@@ -6,7 +6,7 @@ from contextlib import AbstractAsyncContextManager
 from fastapi import FastAPI
 
 from shannon.api.dependencies import EventIntake
-from shannon.api.routes import health, oauth, webhooks
+from shannon.api.routes import health, metrics, oauth, webhooks
 from shannon.config import Settings, get_settings
 from shannon.github.webhooks.router import EventRouter
 from shannon.services.delivery.queue import DeliveryInbox
@@ -17,7 +17,7 @@ def create_worker_app(
     settings: Settings,
     lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]],
 ) -> FastAPI:
-    """The app of a process that only works through the queue: `/health`, and no other address.
+    """The app of a process that only works through the queue: `/health` and `/metrics`, no more.
 
     Issue #215. No webhooks, because the proxy sends those to the main process; no sign-in pages,
     for the same reason; and no description of itself.
@@ -35,6 +35,7 @@ def create_worker_app(
     # Set by the lifespan once the worker exists, as in `create_app`.
     app.state.liveness = None
     app.include_router(health.router)
+    app.include_router(metrics.router)
     return app
 
 
@@ -67,5 +68,6 @@ def create_app(
     app.state.verification = None
     app.include_router(webhooks.router)
     app.include_router(health.router)
+    app.include_router(metrics.router)
     app.include_router(oauth.router)
     return app
