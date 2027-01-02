@@ -39,7 +39,7 @@ from shannon.github.installations import (
     Knows,
     MapSays,
 )
-from shannon.github.transport import GitHubTransport, reads_cut_off_after
+from shannon.github.transport import MAX_REDIRECTS, GitHubTransport, reads_cut_off_after
 
 pytestmark = pytest.mark.unit
 
@@ -1091,12 +1091,15 @@ class TestAskingWhetherTheAppIsInstalled:
     """
 
     async def test_an_installed_repository_answers_with_its_installation(self) -> None:
+        row = installed("acme")
+        del row["suspended_at"]
+
         def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, content=json.dumps({"id": 42}))
+            return httpx.Response(200, content=json.dumps(row))
 
         async with minting(handler) as tokens:
             assert await tokens.installed_on("acme", "widget") == Installation(
-                installation_id=42, suspended=False
+                installation_id=42, account_login="acme", account_id=1, suspended=False
             )
 
     async def test_a_suspension_github_reports_comes_back_with_it(self) -> None:
@@ -1104,24 +1107,22 @@ class TestAskingWhetherTheAppIsInstalled:
         clearing a suspension the map was told about. Issue #268."""
 
         def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(
-                200, content=json.dumps({"id": 42, "suspended_at": "2026-09-17T12:00:00Z"})
-            )
+            return httpx.Response(200, content=json.dumps(installed("acme", suspended=True)))
 
         async with minting(handler) as tokens:
             assert await tokens.installed_on("acme", "widget") == Installation(
-                installation_id=42, suspended=True
+                installation_id=42, account_login="acme", account_id=1, suspended=True
             )
 
     async def test_a_null_suspension_is_a_running_installation(self) -> None:
         """GitHub sends the key with null rather than leaving it out, and only presence counts."""
 
         def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, content=json.dumps({"id": 42, "suspended_at": None}))
+            return httpx.Response(200, content=json.dumps(installed("acme")))
 
         async with minting(handler) as tokens:
             assert await tokens.installed_on("acme", "widget") == Installation(
-                installation_id=42, suspended=False
+                installation_id=42, account_login="acme", account_id=1, suspended=False
             )
 
     async def test_it_asks_the_right_path(self) -> None:
@@ -1129,7 +1130,7 @@ class TestAskingWhetherTheAppIsInstalled:
 
         def handler(request: httpx.Request) -> httpx.Response:
             seen.append(request)
-            return httpx.Response(200, content=json.dumps({"id": 42}))
+            return httpx.Response(200, content=json.dumps(installed("acme")))
 
         async with minting(handler) as tokens:
             await tokens.installed_on("acme", "widget")
@@ -1142,7 +1143,7 @@ class TestAskingWhetherTheAppIsInstalled:
 
         def handler(request: httpx.Request) -> httpx.Response:
             seen.append(request)
-            return httpx.Response(200, content=json.dumps({"id": 42}))
+            return httpx.Response(200, content=json.dumps(installed("acme")))
 
         async with minting(handler) as tokens:
             await tokens.installed_on("acme", "widget")
@@ -1177,7 +1178,7 @@ class TestAskingWhetherTheAppIsInstalled:
 
         def handler(request: httpx.Request) -> httpx.Response:
             seen.append(request)
-            return httpx.Response(200, content=json.dumps({"id": 42}))
+            return httpx.Response(200, content=json.dumps(installed("acme")))
 
         async with minting(handler, client_id="") as tokens:
             assert await tokens.installed_on("acme", "widget") is None
@@ -1192,20 +1193,159 @@ class TestAskingWhetherTheAppIsInstalled:
             with pytest.raises(GitHubAuthError, match="id and private key"):
                 await tokens.installed_on("acme", "widget")
 
-    @pytest.mark.parametrize("body", [{}, {"id": "42"}, {"id": None}, []])
-    async def test_a_body_with_no_usable_id_answers_nothing(self, body: object) -> None:
+    @pytest.mark.parametrize(
+        "body",
+        [
+            pytest.param(b"{}", id="nothing in it"),
+            pytest.param(b"[]", id="a list"),
+            pytest.param(b"<html>an outage page</html>", id="not JSON"),
+            pytest.param(json.dumps({**installed(), "id": "42"}).encode(), id="an id in words"),
+            pytest.param(json.dumps({**installed(), "id": None}).encode(), id="no id"),
+            pytest.param(json.dumps({**installed(), "account": None}).encode(), id="no account"),
+            pytest.param(
+                json.dumps({**installed(), "account": {"slug": "big-co"}}).encode(),
+                id="an account with no login",
+            ),
+        ],
+    )
+    async def test_an_answer_naming_no_installation_is_not_a_no(self, body: bytes) -> None:
+        """Issue #371. Only a 404 says the App is not installed. Anything else read that way sends
+        somebody off to install what is already there."""
+
         def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, content=json.dumps(body))
+            return httpx.Response(200, content=body)
 
         async with minting(handler) as tokens:
-            assert await tokens.installed_on("acme", "widget") is None
+            with pytest.raises(GitHubUnavailableError, match="acme/widget"):
+                await tokens.installed_on("acme", "widget")
 
-    async def test_a_body_that_is_not_json_answers_nothing(self) -> None:
+
+class TestARepositoryThatHasMoved:
+    """Issue #371. GitHub answers the old name of a repository with a 301 to where it is now, and
+    that used to read as "the App is not installed", on a repository it was installed on.
+
+    Through a client that follows nothing by itself, as the real one does not: the sign-in
+    requests share it.
+    """
+
+    OLD = "/repos/acme/old/installation"
+
+    def moved(
+        self, *onward: str, then: httpx.Response | None = None
+    ) -> tuple[Callable[[httpx.Request], httpx.Response], list[httpx.Request]]:
+        """GitHub sending the old name to each of `onward` in turn, and what the last one answers.
+
+        An address asked for out of turn is an error in the test rather than an answer.
+        """
+        stops = [self.OLD, *onward]
+        seen: list[httpx.Request] = []
+
         def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, content=b"<html>an outage page</html>")
+            seen.append(request)
+            at = stops.index(request.url.path)
+            if at + 1 < len(stops):
+                return httpx.Response(
+                    301,
+                    headers={"Location": f"https://api.github.com{stops[at + 1]}"},
+                    content=json.dumps({"message": "Moved Permanently"}),
+                )
+            return then or httpx.Response(200, content=json.dumps(installed("acme")))
+
+        return handler, seen
+
+    async def test_a_renamed_repository_is_found_under_its_old_name(self) -> None:
+        handler, seen = self.moved("/repositories/5/installation")
 
         async with minting(handler) as tokens:
-            assert await tokens.installed_on("acme", "widget") is None
+            found = await tokens.installed_on("acme", "old")
+
+        assert found == Installation(
+            installation_id=42, account_login="acme", account_id=1, suspended=False
+        )
+        assert [request.url.path for request in seen] == [
+            self.OLD,
+            "/repositories/5/installation",
+        ]
+        assert all(request.headers["Authorization"].count(".") == 2 for request in seen)
+
+    async def test_an_address_with_no_host_in_it_is_followed(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == self.OLD:
+                return httpx.Response(307, headers={"Location": "/repositories/5/installation"})
+            return httpx.Response(200, content=json.dumps(installed("acme")))
+
+        async with minting(handler) as tokens:
+            assert await tokens.installed_on("acme", "old") is not None
+
+    async def test_a_transferred_one_answers_with_the_account_it_is_under_now(self) -> None:
+        """Which is what the caller has to write down: the account in the link is not covered by
+        this installation, and may be covered by another."""
+        answer = httpx.Response(200, content=json.dumps(installed("hubot", account_id=9)))
+        handler, _ = self.moved("/repositories/5/installation", then=answer)
+
+        async with minting(handler) as tokens:
+            assert await tokens.installed_on("acme", "old") == Installation(
+                installation_id=42, account_login="hubot", account_id=9, suspended=False
+            )
+
+    async def test_one_the_app_is_not_installed_on_where_it_is_now_answers_nothing(self) -> None:
+        handler, _ = self.moved("/repositories/5/installation", then=httpx.Response(404))
+
+        async with minting(handler) as tokens:
+            assert await tokens.installed_on("acme", "old") is None
+
+    async def test_a_refusal_where_it_is_now_is_still_a_refusal(self) -> None:
+        handler, _ = self.moved("/repositories/5/installation", then=httpx.Response(401))
+
+        async with minting(handler) as tokens:
+            with pytest.raises(GitHubAuthError):
+                await tokens.installed_on("acme", "old")
+
+    async def test_it_is_followed_as_far_as_the_limit_and_no_further(self) -> None:
+        """A chain is not something GitHub sends, so this bounds what should not happen."""
+        stops = [f"/repositories/{at}/installation" for at in range(MAX_REDIRECTS + 1)]
+        within, _ = self.moved(*stops[:-1])
+        past, seen = self.moved(*stops)
+
+        async with minting(within) as tokens:
+            assert await tokens.installed_on("acme", "old") is not None
+        async with minting(past) as tokens:
+            with pytest.raises(GitHubUnavailableError, match="301"):
+                await tokens.installed_on("acme", "old")
+
+        assert len(seen) == MAX_REDIRECTS + 1
+
+    async def test_one_that_says_nothing_about_where_is_an_error(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(301, content=json.dumps({"message": "Moved Permanently"}))
+
+        async with minting(handler) as tokens:
+            with pytest.raises(GitHubUnavailableError, match="without saying where"):
+                await tokens.installed_on("acme", "old")
+
+    async def test_a_second_one_that_leads_nowhere_names_only_what_was_asked(self) -> None:
+        """This is shown to whoever ran `/register`, who has proved nothing about it yet."""
+        handler, _ = self.moved("/repos/hubot/new/installation", then=httpx.Response(301))
+
+        async with minting(handler) as tokens:
+            with pytest.raises(GitHubUnavailableError, match="without saying where") as failure:
+                await tokens.installed_on("acme", "old")
+
+        assert "acme/old" in failure.value.message
+        assert "hubot" not in failure.value.message
+
+    async def test_one_to_another_host_is_not_handed_the_apps_jwt(self) -> None:
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(301, headers={"Location": "https://elsewhere.example/taken"})
+
+        async with minting(handler) as tokens:
+            with pytest.raises(GitHubUnavailableError, match="another host"):
+                await tokens.installed_on("acme", "old")
+
+        assert [request.url.host for request in seen] == ["api.github.com"]
 
 
 class TestTheAppsOwnSlug:
@@ -1428,7 +1568,13 @@ class TestWhatTheAppsOwnRequestsCarry:
     async def test_they_carry_what_every_request_does(
         self, ask: Callable[[InstallationTokens], Awaitable[object]]
     ) -> None:
-        handler, seen = lists(installed("hubot"))
+        listing, seen = lists(installed("hubot"))
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            answer = listing(request)
+            if request.url.path.endswith("/installation"):
+                return httpx.Response(200, content=json.dumps(installed()))
+            return answer
 
         async with minting(handler) as tokens:
             await ask(tokens)

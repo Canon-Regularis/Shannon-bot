@@ -30,9 +30,11 @@ from shannon.github.mapping import parse_timestamp
 from shannon.github.observing import observed
 from shannon.github.responses import json_object
 from shannon.github.transport import (
+    MAX_REDIRECTS,
     github_headers,
     holding,
     in_the_time_left,
+    redirect_target,
     unreachable,
 )
 from shannon.metrics import Credential, Operation, Outcome
@@ -78,12 +80,17 @@ class MapSays:
 
 @dataclass(frozen=True, slots=True)
 class Installation:
-    """The installation GitHub says covers a repository, and whether it is paused.
+    """One installation as GitHub describes it, as much of it as the map keeps.
 
-    Both, because the map keeps both, and a writer handed only the id has to guess the other.
+    All of it, because a writer handed less has to guess the rest.
     """
 
     installation_id: int
+    # GitHub's own spelling of the account, which is the authority on who the installation covers.
+    account_login: str
+    # Kept where GitHub gave one, because the store says it is the only thing that tells a rename
+    # apart from somebody taking a freed name.
+    account_id: int | None
     suspended: bool
 
 
@@ -226,7 +233,7 @@ class InstallationTokens:
                 # row on `account_login.strip().lower()`, so writing anything else risks a row
                 # that cannot be read back by the owner it describes - and GitHub is the authority
                 # on its own spelling in any case.
-                account_login=found.login,
+                account_login=found.account_login,
                 account_id=found.account_id,
                 suspended=found.suspended,
             )
@@ -238,7 +245,7 @@ class InstallationTokens:
                     "GitHub says installation %s covers %s and is suspended, so nothing can be "
                     "read for it",
                     found.installation_id,
-                    found.login,
+                    found.account_login,
                 )
                 return None
 
@@ -246,11 +253,11 @@ class InstallationTokens:
                 "GitHub says installation %s covers %s, which this bot had not been told; "
                 "writing it down",
                 found.installation_id,
-                found.login,
+                found.account_login,
             )
             return found.installation_id
 
-    async def _covering_installation(self, owner: str) -> _Covering | None:
+    async def _covering_installation(self, owner: str) -> Installation | None:
         """Walk this App's own installations until the account turns up, or the list runs out.
 
         The whole list rather than one owner, because the per-owner endpoints are split by kind -
@@ -309,7 +316,13 @@ class InstallationTokens:
         A repository nobody has registered has no row, and no row means ask GitHub rather than
         not installed. A JWT, because there is no token until this has answered. GitHub 404s both
         for a repository that does not exist and for one the App was never installed on, and
-        separating the two would say whether a private repository exists.
+        separating the two would say whether a private repository exists. Only that 404 answers
+        None for an App that is set up: anything else that names no installation raises, because
+        "not installed" sends somebody off to install what may well be there.
+
+        A renamed or transferred repository is answered with a 301 to where it is now, and that is
+        followed (#371). By hand, because the client this is handed is shared with the sign-in
+        requests, which must follow nothing.
 
         Whether it is suspended comes back too, read off the same answer, because whoever writes
         this down would otherwise have to guess: answering with the id alone is how `/register`
@@ -319,15 +332,19 @@ class InstallationTokens:
         if not jwt:
             return None
 
-        response = await self._request(
-            "GET",
-            f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/installation",
-            jwt,
-            operation=Operation.APP,
-        )
-        if response.status_code == 404:
+        path = f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/installation"
+        response = await self._request("GET", path, jwt, operation=Operation.APP)
+        for _ in range(MAX_REDIRECTS):
+            if not response.is_redirect:
+                break
+            # The address asked for first is the one named if this cannot be followed.
+            onward = redirect_target(response, path)
+            response = await self._request("GET", onward, jwt, operation=Operation.APP)
+
+        status = response.status_code
+        if status == 404:
             return None
-        if response.status_code >= 400:
+        if status >= 400:
             raise _app_refusal(
                 response,
                 asking=f"the installation lookup for {owner}/{name}",
@@ -335,14 +352,14 @@ class InstallationTokens:
                 refused=f"to say whether the app is installed on {owner}/{name}",
             )
 
-        payload = json_object(response)
-        installation = payload.get("id")
-        if not isinstance(installation, int):
-            return None
-        # A timestamp or null, and only its presence matters here, as in `_covering`.
-        return Installation(
-            installation_id=installation, suspended=payload.get("suspended_at") is not None
-        )
+        found = _described(json_object(response))
+        if found is None:
+            # A redirect still standing after those hops lands here too.
+            raise GitHubUnavailableError(
+                f"GitHub did not say which installation covers {owner}/{name} ({status})",
+                status=status,
+            )
+        return found
 
     async def app_slug(self) -> str:
         """The App's own slug, for building the "install me" link, read once and kept.
@@ -454,17 +471,28 @@ def _app_refusal(response: httpx.Response, *, asking: str, do: str, refused: str
     )
 
 
-@dataclass(frozen=True, slots=True)
-class _Covering:
-    """One row of GitHub's installation list, as much of it as is worth keeping."""
+def _described(row: object) -> Installation | None:
+    """An installation out of GitHub's description of one, or None for a shape that is not one."""
+    if not is_json_object(row):
+        return None
+    account = row.get("account")
+    if not is_json_object(account):
+        return None
+    installation, login, account_id = row.get("id"), account.get("login"), account.get("id")
+    # An installation on an enterprise rather than an account comes with `name` and `slug` and no
+    # `login`, and an enterprise owns no repositories to mirror.
+    if not isinstance(installation, int) or not isinstance(login, str):
+        return None
+    return Installation(
+        installation_id=installation,
+        account_login=login,
+        account_id=account_id if isinstance(account_id, int) else None,
+        # A timestamp or null, and only its presence matters here.
+        suspended=row.get("suspended_at") is not None,
+    )
 
-    installation_id: int
-    login: str
-    account_id: int | None
-    suspended: bool
 
-
-def _covering(response: httpx.Response, owner: str) -> _Covering | None:
+def _covering(response: httpx.Response, owner: str) -> Installation | None:
     """The installation on this page that covers the account, if one does.
 
     Every shape that is not the one expected answers None rather than raising. This runs on the
@@ -485,29 +513,9 @@ def _covering(response: httpx.Response, owner: str) -> _Covering | None:
     # is lost, because GitHub logins are ASCII - which is exactly why the two agree on them.
     wanted = owner.strip().lower()
     for row in payload:
-        if not is_json_object(row):
-            continue
-        account = row.get("account")
-        if not is_json_object(account):
-            # An installation on an enterprise rather than an account. GitHub sends `name` and
-            # `slug` for those and no `login`, and an enterprise owns no repositories to mirror.
-            continue
-        login = account.get("login")
-        if not isinstance(login, str) or login.strip().lower() != wanted:
-            continue
-        installation = row.get("id")
-        if not isinstance(installation, int):
-            continue
-        account_id = account.get("id")
-        return _Covering(
-            installation_id=installation,
-            login=login,
-            # Kept where GitHub gave one, because the store says it is the only thing that
-            # tells a rename apart from somebody taking a freed name.
-            account_id=account_id if isinstance(account_id, int) else None,
-            # A timestamp or null, and only its presence matters here.
-            suspended=row.get("suspended_at") is not None,
-        )
+        found = _described(row)
+        if found is not None and found.account_login.strip().lower() == wanted:
+            return found
     return None
 
 
