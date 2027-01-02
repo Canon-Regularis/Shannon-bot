@@ -1091,12 +1091,15 @@ class TestAskingWhetherTheAppIsInstalled:
     """
 
     async def test_an_installed_repository_answers_with_its_installation(self) -> None:
+        row = installed("acme")
+        del row["suspended_at"]
+
         def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, content=json.dumps({"id": 42}))
+            return httpx.Response(200, content=json.dumps(row))
 
         async with minting(handler) as tokens:
             assert await tokens.installed_on("acme", "widget") == Installation(
-                installation_id=42, suspended=False
+                installation_id=42, account_login="acme", account_id=1, suspended=False
             )
 
     async def test_a_suspension_github_reports_comes_back_with_it(self) -> None:
@@ -1104,24 +1107,22 @@ class TestAskingWhetherTheAppIsInstalled:
         clearing a suspension the map was told about. Issue #268."""
 
         def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(
-                200, content=json.dumps({"id": 42, "suspended_at": "2026-09-17T12:00:00Z"})
-            )
+            return httpx.Response(200, content=json.dumps(installed("acme", suspended=True)))
 
         async with minting(handler) as tokens:
             assert await tokens.installed_on("acme", "widget") == Installation(
-                installation_id=42, suspended=True
+                installation_id=42, account_login="acme", account_id=1, suspended=True
             )
 
     async def test_a_null_suspension_is_a_running_installation(self) -> None:
         """GitHub sends the key with null rather than leaving it out, and only presence counts."""
 
         def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, content=json.dumps({"id": 42, "suspended_at": None}))
+            return httpx.Response(200, content=json.dumps(installed("acme")))
 
         async with minting(handler) as tokens:
             assert await tokens.installed_on("acme", "widget") == Installation(
-                installation_id=42, suspended=False
+                installation_id=42, account_login="acme", account_id=1, suspended=False
             )
 
     async def test_it_asks_the_right_path(self) -> None:
@@ -1129,7 +1130,7 @@ class TestAskingWhetherTheAppIsInstalled:
 
         def handler(request: httpx.Request) -> httpx.Response:
             seen.append(request)
-            return httpx.Response(200, content=json.dumps({"id": 42}))
+            return httpx.Response(200, content=json.dumps(installed("acme")))
 
         async with minting(handler) as tokens:
             await tokens.installed_on("acme", "widget")
@@ -1142,7 +1143,7 @@ class TestAskingWhetherTheAppIsInstalled:
 
         def handler(request: httpx.Request) -> httpx.Response:
             seen.append(request)
-            return httpx.Response(200, content=json.dumps({"id": 42}))
+            return httpx.Response(200, content=json.dumps(installed("acme")))
 
         async with minting(handler) as tokens:
             await tokens.installed_on("acme", "widget")
@@ -1177,7 +1178,7 @@ class TestAskingWhetherTheAppIsInstalled:
 
         def handler(request: httpx.Request) -> httpx.Response:
             seen.append(request)
-            return httpx.Response(200, content=json.dumps({"id": 42}))
+            return httpx.Response(200, content=json.dumps(installed("acme")))
 
         async with minting(handler, client_id="") as tokens:
             assert await tokens.installed_on("acme", "widget") is None

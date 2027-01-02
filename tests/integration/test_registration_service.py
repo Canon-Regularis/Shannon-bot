@@ -392,7 +392,12 @@ class FakeInstallations:
         self.asked.append((owner, name))
         if self.installation is None:
             return None
-        return Installation(installation_id=self.installation, suspended=self.suspended)
+        return Installation(
+            installation_id=self.installation,
+            account_login=owner,
+            account_id=None,
+            suspended=self.suspended,
+        )
 
     async def app_slug(self) -> str:
         return self.slug
