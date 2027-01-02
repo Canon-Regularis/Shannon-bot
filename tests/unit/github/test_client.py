@@ -31,6 +31,7 @@ from shannon.github.transport import (
     SuppliesTokens,
     github_headers,
 )
+from shannon.metrics import Operation
 from tests.support import github_payloads as payloads
 
 
@@ -615,7 +616,12 @@ class TestPagingThroughAList:
         _, handler = self._pages([{"id": 1}], [{"id": 2}], [{"id": 3}])
 
         async with transport_with(handler) as transport:
-            pages = [page async for page in transport.get_pages("/items", per_page=100)]
+            pages = [
+                page
+                async for page in transport.get_pages(
+                    "/items", operation=Operation.ITEM_READ, per_page=100
+                )
+            ]
 
         assert pages == [[{"id": 1}], [{"id": 2}], [{"id": 3}]]
 
@@ -625,7 +631,12 @@ class TestPagingThroughAList:
         seen, handler = self._pages([{"id": 1}], [{"id": 2}])
 
         async with transport_with(handler) as transport:
-            [page async for page in transport.get_pages("/items", per_page=100)]
+            [
+                page
+                async for page in transport.get_pages(
+                    "/items", operation=Operation.ITEM_READ, per_page=100
+                )
+            ]
 
         assert seen[0] == {"per_page": "100"}
         assert "per_page" not in seen[1]
@@ -634,7 +645,9 @@ class TestPagingThroughAList:
         seen, handler = self._pages([{"id": 1}])
 
         async with transport_with(handler) as transport:
-            pages = [page async for page in transport.get_pages("/items")]
+            pages = [
+                page async for page in transport.get_pages("/items", operation=Operation.ITEM_READ)
+            ]
 
         assert len(pages) == 1
         assert len(seen) == 1
@@ -645,12 +658,18 @@ class TestPagingThroughAList:
 
         async with transport_with(handler) as transport:
             with pytest.raises(GitHubUnavailableError, match="non-JSON"):
-                [page async for page in transport.get_pages("/items")]
+                [
+                    page
+                    async for page in transport.get_pages("/items", operation=Operation.ITEM_READ)
+                ]
 
     async def test_a_refused_page_is_reported(self) -> None:
         async with transport_with(responds(403, {"message": "Forbidden"})) as transport:
             with pytest.raises(GitHubAuthError):
-                [page async for page in transport.get_pages("/items")]
+                [
+                    page
+                    async for page in transport.get_pages("/items", operation=Operation.ITEM_READ)
+                ]
 
     async def test_a_page_that_never_arrives_is_reported(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
@@ -658,7 +677,10 @@ class TestPagingThroughAList:
 
         async with transport_with(handler) as transport:
             with pytest.raises(GitHubUnavailableError, match="Could not reach GitHub"):
-                [page async for page in transport.get_pages("/items")]
+                [
+                    page
+                    async for page in transport.get_pages("/items", operation=Operation.ITEM_READ)
+                ]
 
     async def test_a_cursor_that_points_at_itself_does_not_read_for_ever(self) -> None:
         """The cursor is opaque, so there is nothing to inspect that would tell a real next page
@@ -674,7 +696,9 @@ class TestPagingThroughAList:
             )
 
         async with transport_with(handler) as transport:
-            pages = [page async for page in transport.get_pages("/items")]
+            pages = [
+                page async for page in transport.get_pages("/items", operation=Operation.ITEM_READ)
+            ]
 
         assert len(pages) == MAX_PAGES
         assert len(seen) == MAX_PAGES
@@ -706,7 +730,12 @@ class TestPagingThroughAList:
         """
         async with transport_with(self._of_length(MAX_PAGES)) as transport:
             with caplog.at_level("WARNING"):
-                pages = [page async for page in transport.get_pages("/items", page=1)]
+                pages = [
+                    page
+                    async for page in transport.get_pages(
+                        "/items", operation=Operation.ITEM_READ, page=1
+                    )
+                ]
 
         assert len(pages) == MAX_PAGES, "it did not read the whole list"
         assert "stopped following" not in caplog.text
@@ -716,7 +745,12 @@ class TestPagingThroughAList:
     ) -> None:
         async with transport_with(self._of_length(MAX_PAGES + 1)) as transport:
             with caplog.at_level("WARNING"):
-                pages = [page async for page in transport.get_pages("/items", page=1)]
+                pages = [
+                    page
+                    async for page in transport.get_pages(
+                        "/items", operation=Operation.ITEM_READ, page=1
+                    )
+                ]
 
         assert len(pages) == MAX_PAGES
         assert "stopped following" in caplog.text
@@ -726,7 +760,12 @@ class TestPagingThroughAList:
     ) -> None:
         async with transport_with(self._of_length(3)) as transport:
             with caplog.at_level("WARNING"):
-                pages = [page async for page in transport.get_pages("/items", page=1)]
+                pages = [
+                    page
+                    async for page in transport.get_pages(
+                        "/items", operation=Operation.ITEM_READ, page=1
+                    )
+                ]
 
         assert len(pages) == 3
         assert caplog.text == ""
@@ -759,7 +798,7 @@ class TestAskingWhetherAListChanged:
         seen, handler = self._answers(200, [{"id": 1}], {"ETag": '"abc"'})
 
         async with transport_with(handler) as transport:
-            await transport.get_pages_since("/items", per_page=100)
+            await transport.get_pages_since("/items", operation=Operation.ITEM_READ, per_page=100)
 
         assert "If-None-Match" not in seen[0].headers
 
@@ -768,7 +807,9 @@ class TestAskingWhetherAListChanged:
         seen, handler = self._answers(200, [{"id": 1}], {"ETag": '"new"'})
 
         async with transport_with(handler) as transport:
-            await transport.get_pages_since("/items", etag='"held"', per_page=100)
+            await transport.get_pages_since(
+                "/items", operation=Operation.ITEM_READ, etag='"held"', per_page=100
+            )
 
         assert seen[0].headers["If-None-Match"] == '"held"'
 
@@ -780,7 +821,9 @@ class TestAskingWhetherAListChanged:
         _, handler = self._answers(304)
 
         async with transport_with(handler) as transport:
-            read = await transport.get_pages_since("/items", etag='"held"')
+            read = await transport.get_pages_since(
+                "/items", operation=Operation.ITEM_READ, etag='"held"'
+            )
 
         assert read.pages is None
         assert read.etag == '"held"', "the validator it answered to is still the one to send"
@@ -793,7 +836,9 @@ class TestAskingWhetherAListChanged:
         seen, handler = self._answers(304)
 
         async with transport_with(handler) as transport:
-            read = await transport.get_pages_since("/items", etag='"held"')
+            read = await transport.get_pages_since(
+                "/items", operation=Operation.ITEM_READ, etag='"held"'
+            )
 
         assert read.pages is None
         assert len(seen) == 1, "it followed the 304 somewhere"
@@ -807,9 +852,13 @@ class TestAskingWhetherAListChanged:
         _, empty = self._answers(200, [], {"ETag": '"e"'})
 
         async with transport_with(unchanged) as transport:
-            nothing_changed = await transport.get_pages_since("/items", etag='"held"')
+            nothing_changed = await transport.get_pages_since(
+                "/items", operation=Operation.ITEM_READ, etag='"held"'
+            )
         async with transport_with(empty) as transport:
-            nothing_there = await transport.get_pages_since("/items", etag='"held"')
+            nothing_there = await transport.get_pages_since(
+                "/items", operation=Operation.ITEM_READ, etag='"held"'
+            )
 
         assert nothing_changed.pages is None
         assert nothing_there.pages == ([],)
@@ -818,7 +867,9 @@ class TestAskingWhetherAListChanged:
         _, handler = self._answers(200, [{"id": 1}], {"ETag": '"fresh"'})
 
         async with transport_with(handler) as transport:
-            read = await transport.get_pages_since("/items", etag='"stale"')
+            read = await transport.get_pages_since(
+                "/items", operation=Operation.ITEM_READ, etag='"stale"'
+            )
 
         assert read.pages == ([{"id": 1}],)
         assert read.etag == '"fresh"'
@@ -828,7 +879,7 @@ class TestAskingWhetherAListChanged:
         _, handler = self._answers(200, [{"id": 1}])
 
         async with transport_with(handler) as transport:
-            read = await transport.get_pages_since("/items")
+            read = await transport.get_pages_since("/items", operation=Operation.ITEM_READ)
 
         assert read.etag is None
 
@@ -849,7 +900,9 @@ class TestAskingWhetherAListChanged:
             return httpx.Response(200, content=json.dumps(pages[index]), headers=headers)
 
         async with transport_with(handler) as transport:
-            read = await transport.get_pages_since("/items", per_page=100)
+            read = await transport.get_pages_since(
+                "/items", operation=Operation.ITEM_READ, per_page=100
+            )
 
         assert read.pages == tuple(pages), "it did not read the whole list"
         assert read.etag is None, "it kept a validator covering one page of three"
@@ -871,7 +924,7 @@ class TestAskingWhetherAListChanged:
             return httpx.Response(200, content=json.dumps([index]), headers=links)
 
         async with transport_with(handler) as transport:
-            await transport.get_pages_since("/items", per_page=100)
+            await transport.get_pages_since("/items", operation=Operation.ITEM_READ, per_page=100)
 
         assert seen[0].url.params.get("per_page") == "100"
         assert "per_page" not in seen[1].url.params
@@ -882,7 +935,7 @@ class TestAskingWhetherAListChanged:
 
         async with transport_with(handler) as transport:
             with pytest.raises(GitHubUnavailableError, match="non-JSON"):
-                await transport.get_pages_since("/items")
+                await transport.get_pages_since("/items", operation=Operation.ITEM_READ)
 
     async def test_a_later_page_that_will_not_parse_is_reported(self) -> None:
         """The second read has its own decode, so it needs its own test: a first page that parsed
@@ -902,12 +955,12 @@ class TestAskingWhetherAListChanged:
 
         async with transport_with(handler) as transport:
             with pytest.raises(GitHubUnavailableError, match="non-JSON"):
-                await transport.get_pages_since("/items")
+                await transport.get_pages_since("/items", operation=Operation.ITEM_READ)
 
     async def test_a_refusal_is_reported(self) -> None:
         async with transport_with(responds(403, {"message": "Forbidden"})) as transport:
             with pytest.raises(GitHubAuthError):
-                await transport.get_pages_since("/items")
+                await transport.get_pages_since("/items", operation=Operation.ITEM_READ)
 
     async def test_a_refusal_on_a_later_page_is_reported(self) -> None:
         calls = {"n": 0}
@@ -924,7 +977,7 @@ class TestAskingWhetherAListChanged:
 
         async with transport_with(handler) as transport:
             with pytest.raises(GitHubAuthError):
-                await transport.get_pages_since("/items")
+                await transport.get_pages_since("/items", operation=Operation.ITEM_READ)
 
     async def test_a_list_that_never_arrives_is_reported(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
@@ -932,7 +985,7 @@ class TestAskingWhetherAListChanged:
 
         async with transport_with(handler) as transport:
             with pytest.raises(GitHubUnavailableError, match="Could not reach GitHub"):
-                await transport.get_pages_since("/items")
+                await transport.get_pages_since("/items", operation=Operation.ITEM_READ)
 
     async def test_a_cursor_that_points_at_itself_does_not_read_for_ever(
         self, caplog: pytest.LogCaptureFixture
@@ -950,7 +1003,7 @@ class TestAskingWhetherAListChanged:
 
         async with transport_with(handler) as transport:
             with caplog.at_level("WARNING"):
-                read = await transport.get_pages_since("/items")
+                read = await transport.get_pages_since("/items", operation=Operation.ITEM_READ)
 
         assert read.pages is not None
         assert len(read.pages) == MAX_PAGES
@@ -973,7 +1026,7 @@ class TestAskingWhetherAListChanged:
 
         async with transport_with(handler) as transport:
             with caplog.at_level("WARNING"):
-                read = await transport.get_pages_since("/items")
+                read = await transport.get_pages_since("/items", operation=Operation.ITEM_READ)
 
         assert read.pages is not None
         assert len(read.pages) == MAX_PAGES, "it did not read the whole list"
@@ -985,7 +1038,10 @@ class TestFetchingAnyJson:
 
     async def test_a_list_body_comes_back_as_a_list(self) -> None:
         async with transport_with(responds(200, [{"id": 1}, {"id": 2}])) as transport:
-            assert await transport.get_json("/fields") == [{"id": 1}, {"id": 2}]
+            assert await transport.get_json("/fields", operation=Operation.ITEM_READ) == [
+                {"id": 1},
+                {"id": 2},
+            ]
 
     async def test_parameters_are_sent(self) -> None:
         seen: list[dict[str, str]] = []
@@ -995,7 +1051,9 @@ class TestFetchingAnyJson:
             return httpx.Response(200, content="[]")
 
         async with transport_with(handler) as transport:
-            await transport.get_json("/items", per_page=100, fields="1,2")
+            await transport.get_json(
+                "/items", operation=Operation.ITEM_READ, per_page=100, fields="1,2"
+            )
 
         assert seen == [{"per_page": "100", "fields": "1,2"}]
 
@@ -1005,12 +1063,12 @@ class TestFetchingAnyJson:
 
         async with transport_with(handler) as transport:
             with pytest.raises(GitHubUnavailableError, match="non-JSON"):
-                await transport.get_json("/fields")
+                await transport.get_json("/fields", operation=Operation.ITEM_READ)
 
     async def test_a_refusal_is_reported(self) -> None:
         async with transport_with(responds(404, {"message": "Not Found"})) as transport:
             with pytest.raises(GitHubNotFoundError):
-                await transport.get_json("/fields")
+                await transport.get_json("/fields", operation=Operation.ITEM_READ)
 
     async def test_a_body_that_never_arrives_is_reported(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
@@ -1018,7 +1076,7 @@ class TestFetchingAnyJson:
 
         async with transport_with(handler) as transport:
             with pytest.raises(GitHubUnavailableError, match="Could not reach GitHub"):
-                await transport.get_json("/fields")
+                await transport.get_json("/fields", operation=Operation.ITEM_READ)
 
 
 class FakeTokens:
@@ -1052,8 +1110,14 @@ class TestATokenThatCannotBeMinted:
     @pytest.mark.parametrize(
         "read",
         [
-            pytest.param(lambda t: t.get_json("/items", owner="acme"), id="get_json"),
-            pytest.param(lambda t: t.get_pages_since("/items", owner="acme"), id="get_pages_since"),
+            pytest.param(
+                lambda t: t.get_json("/items", operation=Operation.ITEM_READ, owner="acme"),
+                id="get_json",
+            ),
+            pytest.param(
+                lambda t: t.get_pages_since("/items", operation=Operation.ITEM_READ, owner="acme"),
+                id="get_pages_since",
+            ),
             pytest.param(
                 lambda t: HttpGitHubClient(transport=t).list_commits_on_path(
                     "acme", "widget", sha="a" * 40, file_path="x.py"
@@ -1110,7 +1174,9 @@ class TestWhichCredentialACallCarries:
             return httpx.Response(200, content=json.dumps([]))
 
         async with transport_with(handler) as transport:
-            await transport.get_json("/items", owner="acme", token="gho_a_person")
+            await transport.get_json(
+                "/items", operation=Operation.ITEM_READ, owner="acme", token="gho_a_person"
+            )
 
         assert seen == ["Bearer gho_a_person"]
 
@@ -1124,7 +1190,9 @@ class TestWhichCredentialACallCarries:
             return httpx.Response(200, content=json.dumps([]))
 
         async with transport_with(handler, tokens=FakeTokens(acme="ghs_installation")) as transport:
-            await transport.get_json("/items", owner="acme", token="gho_a_person")
+            await transport.get_json(
+                "/items", operation=Operation.ITEM_READ, owner="acme", token="gho_a_person"
+            )
 
         assert seen == ["Bearer gho_a_person"], "the installation token won, so a board would 403"
 
@@ -1154,7 +1222,9 @@ class TestWhichCredentialACallCarries:
         async with transport_with(handler, tokens=tokens) as transport:
             [
                 page
-                async for page in transport.get_pages("/items", owner="acme", token="gho_chooser")
+                async for page in transport.get_pages(
+                    "/items", operation=Operation.ITEM_READ, owner="acme", token="gho_chooser"
+                )
             ]
 
         assert seen == ["Bearer gho_chooser", "Bearer gho_chooser"]
@@ -1169,7 +1239,7 @@ class TestWhichCredentialACallCarries:
             return httpx.Response(200, content=json.dumps([]))
 
         async with transport_with(handler, tokens=FakeTokens(acme="ghs_installation")) as transport:
-            await transport.get_json("/items", owner="acme")
+            await transport.get_json("/items", operation=Operation.ITEM_READ, owner="acme")
 
         assert seen == ["Bearer ghs_installation"]
 
@@ -1184,7 +1254,11 @@ class TestWhichCredentialACallCarries:
 
         async with transport_with(handler) as transport:
             await transport.patch_json(
-                "/items/1", owner="acme", token="gho_the_mover", json={"fields": []}
+                "/items/1",
+                operation=Operation.BOARD_WRITE,
+                owner="acme",
+                token="gho_the_mover",
+                json={"fields": []},
             )
 
         assert seen == ["Bearer gho_the_mover"]
@@ -1203,7 +1277,7 @@ class TestWhichCredentialACallCarries:
         async with transport_with(handler, tokens=tokens) as transport:
             with pytest.raises(GitHubAuthError):
                 await transport.without_tokens().patch_json(
-                    "/items/1", owner="acme", json={"fields": []}
+                    "/items/1", operation=Operation.BOARD_WRITE, owner="acme", json={"fields": []}
                 )
 
         assert seen == [None], "a board write went out as the App installation"
@@ -3057,6 +3131,7 @@ class TestWritingToAProjectBoard:
         async with transport_with(handler) as transport:
             await transport.patch_json(
                 "/users/monalisa/projectsV2/6/items/99",
+                operation=Operation.BOARD_WRITE,
                 owner="monalisa",
                 json={"fields": [{"id": 39518, "value": "opt-done"}]},
             )
@@ -3078,7 +3153,10 @@ class TestWritingToAProjectBoard:
         async with transport_with(handler) as transport:
             with pytest.raises(GitHubRefusedError, match="Could not resolve to a node"):
                 await transport.patch_json(
-                    "/users/monalisa/projectsV2/6/items/99", owner="monalisa", json={}
+                    "/users/monalisa/projectsV2/6/items/99",
+                    operation=Operation.BOARD_WRITE,
+                    owner="monalisa",
+                    json={},
                 )
 
 

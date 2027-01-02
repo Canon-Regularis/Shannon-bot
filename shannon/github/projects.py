@@ -38,6 +38,7 @@ from shannon.github.errors import (
     NoStatusFieldError,
 )
 from shannon.github.paging import PagedRead
+from shannon.metrics import Operation
 
 logger = logging.getLogger(__name__)
 
@@ -284,7 +285,7 @@ class WritesJson(Protocol):
     """
 
     async def patch_json(
-        self, path: str, *, owner: str, token: str = "", json: JsonObject
+        self, path: str, *, operation: Operation, owner: str, token: str = "", json: JsonObject
     ) -> None: ...
 
 
@@ -296,17 +297,30 @@ class ReadsJson(Protocol):
     """
 
     async def get_json(
-        self, path: str, *, owner: str = "", token: str = "", **params: str | int
+        self,
+        path: str,
+        *,
+        operation: Operation,
+        owner: str = "",
+        token: str = "",
+        **params: str | int,
     ) -> object: ...
 
     def get_pages(
-        self, path: str, *, owner: str = "", token: str = "", **params: str | int
+        self,
+        path: str,
+        *,
+        operation: Operation,
+        owner: str = "",
+        token: str = "",
+        **params: str | int,
     ) -> AsyncIterator[object]: ...
 
     async def get_pages_since(
         self,
         path: str,
         *,
+        operation: Operation,
         etag: str | None = None,
         owner: str = "",
         token: str = "",
@@ -394,6 +408,7 @@ class HttpProjectBoards:
         listings: list[ProjectListing] = []
         async for body in self._client.get_pages(
             f"/{kind}/{quote(owner, safe='')}/projectsV2",
+            operation=Operation.BOARD_READ,
             owner=owner,
             token=token,
             per_page=PAGE_SIZE,
@@ -420,7 +435,9 @@ class HttpProjectBoards:
         """
         try:
             board = await self._board_path(owner, project_number, token)
-            body = await self._client.get_json(board, owner=owner, token=token)
+            body = await self._client.get_json(
+                board, operation=Operation.BOARD_READ, owner=owner, token=token
+            )
         except UNREADABLE as unopenable:
             # Logged before it is folded, because folding is what costs the evidence. The reply
             # lists what to check and cannot say WHICH, so without this line the one hard fact -
@@ -510,6 +527,7 @@ class HttpProjectBoards:
         # having moved it, whoever had actually dragged anything.
         await self._writer.patch_json(
             f"{board}/items/{card_id}",
+            operation=Operation.BOARD_WRITE,
             owner=owner,
             token=as_,
             json={"fields": [{"id": select.field_id, "value": option.option_id}]},
@@ -571,7 +589,12 @@ class HttpProjectBoards:
 
         key = (owner, project_number)
         read = await self._client.get_pages_since(
-            f"{board}/items", etag=self._validator(key), owner=owner, token=token, **params
+            f"{board}/items",
+            operation=Operation.BOARD_READ,
+            etag=self._validator(key),
+            owner=owner,
+            token=token,
+            **params,
         )
         if read.pages is None:
             # GitHub said nothing changed, so the cards parsed last time ARE this read's answer.
@@ -626,7 +649,9 @@ class HttpProjectBoards:
         token = await self._read_as(owner, project_number)
         board = await self._board_path(owner, project_number, token)
         try:
-            body = await self._client.get_json(f"{board}/items/{card_id}", owner=owner, token=token)
+            body = await self._client.get_json(
+                f"{board}/items/{card_id}", operation=Operation.BOARD_READ, owner=owner, token=token
+            )
         except GitHubNotFoundError:
             return None
         card = parse_item(body, project_number)
@@ -725,7 +750,7 @@ class HttpProjectBoards:
             return self._kinds[owner]
 
         body = await self._client.get_json(
-            f"/users/{quote(owner, safe='')}", owner=owner, token=token
+            f"/users/{quote(owner, safe='')}", operation=Operation.PEOPLE, owner=owner, token=token
         )
         account: JsonObject = body if is_json_object(body) else {}
         kind = account.get("type")
@@ -835,7 +860,9 @@ class HttpProjectBoards:
         if key in self._fields:
             return self._fields[key]
 
-        body = await self._client.get_json(f"{board}/fields", owner=owner, token=token)
+        body = await self._client.get_json(
+            f"{board}/fields", operation=Operation.BOARD_READ, owner=owner, token=token
+        )
         rows = body if is_json_list(body) else []
         # Each field's id beside its row, narrowed here once: every reader below takes it from
         # this rather than proving again that it is an int, issue #271. Last row wins for a

@@ -10102,3 +10102,29 @@ feature end to end rather than assuming a predecessor the file never recorded.
   end; a large delivery, a probe and a crash on one real connection; every secret in the settings
   and every kind of token, in both formats, as text, argument and chained error; and a Discord
   message the database refuses in three ways.
+
+## Numbers about GitHub, and alerts when it limits the bot
+
+- **Nobody could see that GitHub was limiting the bot.** The only sign was a line in the log, and
+  for some calls there was none (#218).
+- **Each process now keeps numbers at `/metrics`:** how many requests went to GitHub, what for, how
+  each ended and how long it took; what is left of the hourly budget; how often GitHub asked for a
+  wait and until when; and how often a delivery, a board or a transcript was put off, and why.
+- **The numbers name nobody.** No repository, login, id or address is in them. Caddy does not serve
+  the page, so it cannot be read from outside a server.
+- **Every limit leaves one line in the log**, with what was being asked for and the delivery it
+  happened in. That is how to get from an alert to the cause.
+- **Alert rules, and an optional Prometheus that checks them.** They fire when a budget is nearly
+  spent, when one wait goes on for 5 minutes, when short waits keep coming for half an hour, and
+  when the main process cannot be read. An alert is seen on the server. Nobody gets a message yet
+  (#219).
+- **The monitoring cannot keep the bot down.** A deploy starts the bot first and the monitoring
+  afterwards, and only reports it if that fails.
+- **The same for Discord comes next**, as the second part of #218.
+- **For whoever deploys it.** No migration and nothing to set. To turn the alerts on, check `free
+  -m`, then put `COMPOSE_PROFILES=monitoring` in `.env`. On a laptop, port 8000 serves the page to
+  whoever can reach it.
+- **Tests.** The real client against a stand-in for GitHub, through each way a request can end and
+  both kinds of limit, read back from the real page; marked names and tokens that must not appear
+  there; a recorder that always fails; the alert rules against hours of numbers; and the real deploy
+  script with a monitoring image that cannot be pulled.

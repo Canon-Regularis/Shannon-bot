@@ -203,8 +203,9 @@ The laptop stack builds the image from your checkout and runs it on port 8000, w
 3. Check it: `curl http://localhost:8000/health`.
 4. Stop it with `docker compose down`. The database stays in its volume for next time.
 
-Without Caddy in front, the tunnel also serves `/docs`, `/redoc` and `/openapi.json` to anyone
-who has the address. Use this only to try the bot out.
+Without Caddy in front, the tunnel also serves `/docs`, `/redoc`, `/openapi.json` and `/metrics` to
+anyone who has the address. The last shows how busy the bot is, and no names. Use this only to try
+the bot out.
 
 ## 6. Invite the bot to your server
 

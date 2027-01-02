@@ -24,7 +24,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 
 import shannon.main
-from shannon.api.access_log import ACCESS_LOGGER, StripOAuthQuery
+from shannon.api.access_log import ACCESS_LOGGER, DropReadsOfTheNumbers, StripOAuthQuery
 from shannon.config import Settings
 from shannon.container import Container
 from shannon.db.session import POOL_TIMEOUT_SECONDS
@@ -298,7 +298,10 @@ class TestStartingTheProcess:
         """`configure_logging` sets the libraries' own, which every other test here shares."""
         names = (None, "discord", "httpcore", "httpx", "pydantic_settings", "uvicorn")
         before = {name: logging.getLogger(name).level for name in names}
+        access = logging.getLogger(ACCESS_LOGGER)
+        filters = list(access.filters)
         yield
+        access.filters = filters
         for name, level in before.items():
             logging.getLogger(name).setLevel(level)
 
@@ -314,6 +317,19 @@ class TestStartingTheProcess:
         configure_logging(Settings(log_level="warning"))
 
         assert configured["level"] == "WARNING"
+
+    @pytest.mark.usefixtures("levels_put_back")
+    def test_reads_of_the_numbers_are_left_out_of_the_access_log(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Here rather than in `run`, because both kinds of process come through here (#218)."""
+        monkeypatch.setattr("shannon.main.logging.basicConfig", lambda **_: None)
+        access = logging.getLogger(ACCESS_LOGGER)
+        access.filters = []
+
+        configure_logging(Settings())
+
+        assert [type(installed) for installed in access.filters] == [DropReadsOfTheNumbers]
 
     @pytest.mark.usefixtures("levels_put_back")
     @pytest.mark.parametrize(("asked", "made"), [("json", JsonFormatter), ("text", TextFormatter)])

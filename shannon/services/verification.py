@@ -62,9 +62,12 @@ from shannon.discord_bot.roles import CommandRole
 from shannon.domain.board import ChosenBoard, board_owner
 from shannon.domain.enums import VerificationPurpose
 from shannon.domain.errors import ShannonError
+from shannon.github.answers import outcome_of
 from shannon.github.errors import GitHubError
+from shannon.github.observing import observed
 from shannon.github.responses import json_object
 from shannon.github.transport import DEFAULT_BASE_URL, github_headers
+from shannon.metrics import Credential, Operation, Outcome
 from shannon.services.boards import BoardLink
 
 logger = logging.getLogger(__name__)
@@ -878,7 +881,7 @@ class GitHubIdentityVerification:
         spent by now, and the page should tell the person to try again.
         """
         try:
-            response = await self._http.post(
+            sent = self._http.post(
                 f"{self._oauth_url}/login/oauth/access_token",
                 data={
                     "client_id": client.client_id,
@@ -887,6 +890,9 @@ class GitHubIdentityVerification:
                     "redirect_uri": self.callback_url(),
                 },
                 headers={"Accept": "application/json"},
+            )
+            response = await observed(
+                Operation.SIGN_IN, Credential.OAUTH_CLIENT, sent, outcome=_how_the_exchange_ended
             )
         except httpx.HTTPError as unreachable:
             _github_unreachable(unreachable)
@@ -969,10 +975,11 @@ class GitHubIdentityVerification:
     async def _whoami(self, token: str) -> tuple[str, int]:
         try:
             # Joined, not written as "/user": the words test reads that literal as a slash command.
-            response = await self._http.get(
+            sent = self._http.get(
                 "/".join((self._api_url, "user")),
                 headers={**github_headers(), "Authorization": f"Bearer {token}"},
             )
+            response = await observed(Operation.SIGN_IN, Credential.USER, sent)
         except httpx.HTTPError as unreachable:
             _github_unreachable(unreachable)
             raise VerificationError(GITHUB_SILENT) from unreachable
@@ -982,6 +989,13 @@ class GitHubIdentityVerification:
         if not isinstance(login, str) or not login or not isinstance(github_user_id, int):
             raise VerificationError(GITHUB_SILENT)
         return login, github_user_id
+
+
+def _how_the_exchange_ended(response: httpx.Response) -> Outcome:
+    """GitHub turns a code down with a 200, and says so in the body."""
+    ended = outcome_of(response)
+    refused = ended is Outcome.OK and json_object(response).get("error")
+    return Outcome.REFUSED if refused else ended
 
 
 def _github_unreachable(unreachable: httpx.HTTPError) -> None:

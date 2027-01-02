@@ -31,6 +31,7 @@ from shannon.github.projects import (
     HttpProjectBoards,
     parse_item,
 )
+from shannon.metrics import Operation
 from tests.fakes.board_credentials import FakeBoardCredentials
 
 PROJECT = 3
@@ -96,7 +97,7 @@ class FakeJson:
         self.etag = etag
         self.asked_with: list[str | None] = []
 
-    async def get_json(self, path: str, **params: Any) -> Any:
+    async def get_json(self, path: str, *, operation: Operation, **params: Any) -> Any:
         self.calls.append((path, params))
         if path.endswith("/fields"):
             return self.bodies.get("fields", [])
@@ -113,7 +114,9 @@ class FakeJson:
         # every board was read under before there was a choice.
         return self.bodies.get("account", {"type": "User"})
 
-    async def get_pages(self, path: str, **params: Any) -> AsyncIterator[Any]:
+    async def get_pages(
+        self, path: str, *, operation: Operation, **params: Any
+    ) -> AsyncIterator[Any]:
         self.calls.append((path, params))
         if path.endswith("/projectsV2"):
             yield self.bodies.get("boards", [])
@@ -122,7 +125,13 @@ class FakeJson:
             yield page
 
     async def get_pages_since(
-        self, path: str, *, etag: str | None = None, owner: str = "", **params: Any
+        self,
+        path: str,
+        *,
+        operation: Operation,
+        etag: str | None = None,
+        owner: str = "",
+        **params: Any,
     ) -> PagedRead:
         """The conditional read, modelled closely enough to be worth testing against.
 
@@ -424,20 +433,20 @@ class CardPathFails(FakeJson):
         super().__init__(**bodies)
         self.error = error
 
-    async def get_json(self, path: str, **params: Any) -> Any:
+    async def get_json(self, path: str, *, operation: Operation, **params: Any) -> Any:
         if "/items/" in path:
             self.calls.append((path, params))
             raise self.error
-        return await super().get_json(path, **params)
+        return await super().get_json(path, operation=operation, **params)
 
 
 class AccountLookupFails(FakeJson):
     """A client whose account lookup answers 404, before any card is asked about."""
 
-    async def get_json(self, path: str, **params: Any) -> Any:
+    async def get_json(self, path: str, *, operation: Operation, **params: Any) -> Any:
         if path.startswith("/users/") and "/projectsV2" not in path:
             raise GitHubNotFoundError("no such account")
-        return await super().get_json(path, **params)
+        return await super().get_json(path, operation=operation, **params)
 
 
 class TestReadingOneCardOnItsOwn:
@@ -1342,7 +1351,9 @@ class FakeWriter:
         # a card moved by somebody and a card moved by one shared account on their behalf.
         self.sent_as: list[str] = []
 
-    async def patch_json(self, path: str, *, owner: str, token: str = "", json: Any) -> None:
+    async def patch_json(
+        self, path: str, *, operation: Operation, owner: str, token: str = "", json: Any
+    ) -> None:
         self.sent.append((path, owner, json))
         self.sent_as.append(token)
         if self.error is not None:
@@ -1925,16 +1936,24 @@ class TestOpeningABoardThatRefuses:
             # it is the other place a person's credential is first spent.
             self.at = at
 
-        async def get_json(self, path: str, **params: Any) -> Any:
+        async def get_json(self, path: str, *, operation: Operation, **params: Any) -> Any:
             if path.endswith(self.at):
                 raise self.error
             return {"type": "User"}
 
-        async def get_pages(self, path: str, **params: Any) -> AsyncIterator[Any]:
+        async def get_pages(
+            self, path: str, *, operation: Operation, **params: Any
+        ) -> AsyncIterator[Any]:
             yield []
 
         async def get_pages_since(
-            self, path: str, *, etag: str | None = None, owner: str = "", **params: Any
+            self,
+            path: str,
+            *,
+            operation: Operation,
+            etag: str | None = None,
+            owner: str = "",
+            **params: Any,
         ) -> PagedRead:
             """Answers rather than raises, deliberately.
 

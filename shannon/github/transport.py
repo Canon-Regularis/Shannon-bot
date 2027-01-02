@@ -17,16 +17,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import time
-from collections.abc import AsyncGenerator, AsyncIterator, Generator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Generator, Mapping
 from contextvars import ContextVar
-from email.utils import parsedate_to_datetime
 from typing import Protocol
 
 import httpx
 
-from shannon.domain.json import JsonObject, is_json_object
-from shannon.domain.text import in_one_line
+from shannon.domain.json import JsonObject
+from shannon.github.answers import outcome_of, retry_after, words_of
 from shannon.github.errors import (
     GitHubAuthError,
     GitHubNotFoundError,
@@ -34,7 +32,9 @@ from shannon.github.errors import (
     GitHubRefusedError,
     GitHubUnavailableError,
 )
+from shannon.github.observing import observed
 from shannon.github.paging import PagedRead
+from shannon.metrics import Credential, Operation, Outcome
 
 logger = logging.getLogger(__name__)
 
@@ -50,15 +50,6 @@ MAX_PAGES = 50
 # name in one hop rather than a chain, so this is a bound on something that should not happen
 # rather than room to work in.
 MAX_WRITE_REDIRECTS = 3
-
-# How long to wait out a secondary rate limit that names itself only in its message. Issue #271.
-# GitHub's documentation on REST rate limits says that with neither `retry-after` nor a spent
-# counter to go on, an integration should wait at least one minute before trying again.
-SECONDARY_LIMIT_WAIT_SECONDS = 60
-
-# The words a secondary limit's message carries, matched in lower case. The second is what GitHub
-# called the same limit before it was renamed, and still answers with on some endpoints.
-_SECONDARY_LIMIT_WORDS = ("secondary rate limit", "abuse detection")
 
 
 class SuppliesTokens(Protocol):
@@ -109,6 +100,11 @@ async def cut_off() -> AsyncGenerator[None]:
             yield
     except TimeoutError as exc:
         raise GitHubUnavailableError("GitHub did not answer in the time this read had") from exc
+
+
+async def in_the_time_left(answer: Awaitable[httpx.Response]) -> httpx.Response:
+    async with cut_off():
+        return await answer
 
 
 @contextlib.asynccontextmanager
@@ -163,19 +159,28 @@ class GitHubTransport:
         await self.aclose()
 
     async def get_json(
-        self, path: str, *, owner: str = "", token: str = "", **params: str | int
+        self,
+        path: str,
+        *,
+        operation: Operation,
+        owner: str = "",
+        token: str = "",
+        **params: str | int,
     ) -> object:
         """Whatever GitHub answers at a path, list or object alike.
 
         The project endpoints are parsed by a module that checks every field it touches, so
         this hands the body over as it came.
         """
-        return await self.read_json(path, query=params or None, owner=owner, token=token)
+        return await self.read_json(
+            path, operation=operation, query=params or None, owner=owner, token=token
+        )
 
     async def read_json(
         self,
         path: str,
         *,
+        operation: Operation,
         query: Mapping[str, str | int] | None = None,
         owner: str = "",
         token: str = "",
@@ -192,13 +197,24 @@ class GitHubTransport:
         one read forward does not move them all. Issue #289.
         """
         response = await self._fetch(
-            path, owner=owner, token=token, params=query, extra_headers=headers
+            path,
+            operation=operation,
+            owner=owner,
+            token=token,
+            params=query,
+            extra_headers=headers,
         )
         _raise_for_status(response, path)
         return _json_body(response, path)
 
     async def get_pages(
-        self, path: str, *, owner: str = "", token: str = "", **params: str | int
+        self,
+        path: str,
+        *,
+        operation: Operation,
+        owner: str = "",
+        token: str = "",
+        **params: str | int,
     ) -> AsyncIterator[object]:
         """Every page of a list endpoint, following GitHub's own Link header.
 
@@ -214,7 +230,9 @@ class GitHubTransport:
         for _ in range(MAX_PAGES):
             if url is None:
                 return
-            response = await self._fetch(url, owner=owner, token=token, params=params or None)
+            response = await self._fetch(
+                url, operation=operation, owner=owner, token=token, params=params or None
+            )
             _raise_for_status(response, path)
             yield _json_body(response, path)
 
@@ -239,6 +257,7 @@ class GitHubTransport:
         self,
         path: str,
         *,
+        operation: Operation,
         etag: str | None = None,
         owner: str = "",
         token: str = "",
@@ -262,6 +281,7 @@ class GitHubTransport:
         """
         response = await self._fetch(
             path,
+            operation=operation,
             owner=owner,
             token=token,
             params=params or None,
@@ -286,7 +306,7 @@ class GitHubTransport:
         for _ in range(MAX_PAGES - 1):
             if url is None:
                 break
-            response = await self._fetch(url, owner=owner, token=token)
+            response = await self._fetch(url, operation=operation, owner=owner, token=token)
             _raise_for_status(response, path)
             pages.append(_json_body(response, path))
             url = _next_url(response)
@@ -301,7 +321,9 @@ class GitHubTransport:
         # a validator that covers one page of several covers nothing. See `PagedRead`.
         return PagedRead(etag=None if paged else validator, pages=tuple(pages))
 
-    async def patch_json(self, path: str, *, owner: str, token: str = "", json: JsonObject) -> None:
+    async def patch_json(
+        self, path: str, *, operation: Operation, owner: str, token: str = "", json: JsonObject
+    ) -> None:
         """Send JSON at a path with PATCH, for the one caller that writes to a board.
 
         Over `send` like every other write here, which is what gets the three things a naive
@@ -312,7 +334,7 @@ class GitHubTransport:
 
         The board's writer is `without_tokens`, so the credential is the one it is handed or none.
         """
-        await self.send("PATCH", path, owner, token=token, json=json)
+        await self.send("PATCH", path, owner, operation=operation, token=token, json=json)
 
     def without_tokens(self) -> GitHubTransport:
         """This transport's connection, carrying no credential but the one each call is handed.
@@ -332,6 +354,7 @@ class GitHubTransport:
         owner: str = "",
         token: str = "",
         *,
+        operation: Operation,
         json: JsonObject | None = None,
     ) -> None:
         """A write, whose answer is only ever whether it worked.
@@ -343,17 +366,20 @@ class GitHubTransport:
         `repositories.repo_name` until an item webhook arrives.
         """
         try:
-            headers = await self._authorization(owner, token)
-            response = await self._client.request(
-                method, path, follow_redirects=False, headers=headers, json=json
-            )
+            credential, headers = await self._authorization(owner, token)
+
+            def request(to: str) -> Awaitable[httpx.Response]:
+                sent = self._client.request(
+                    method, to, follow_redirects=False, headers=headers, json=json
+                )
+                return observed(operation, credential, sent)
+
+            response = await request(path)
             for _ in range(MAX_WRITE_REDIRECTS):
                 if not response.is_redirect:
                     break
                 path = _redirect_target(response, path)
-                response = await self._client.request(
-                    method, path, follow_redirects=False, headers=headers, json=json
-                )
+                response = await request(path)
         except httpx.HTTPError as exc:
             raise unreachable(exc) from exc
 
@@ -365,6 +391,7 @@ class GitHubTransport:
         self,
         url: str,
         *,
+        operation: Operation,
         owner: str,
         token: str,
         params: Mapping[str, str | int] | None = None,
@@ -378,14 +405,18 @@ class GitHubTransport:
         catches `GitHubError`, while every other read filed the same failure as an outage.
         """
         try:
-            headers = {**await self._authorization(owner, token), **(extra_headers or {})}
-            async with cut_off():
-                return await self._client.get(url, params=params, headers=headers)
+            # Before the request is timed: a token minted here is a request of its own.
+            credential, authorization = await self._authorization(owner, token)
+            headers = {**authorization, **(extra_headers or {})}
+            sent = self._client.get(url, params=params, headers=headers)
+            return await observed(operation, credential, in_the_time_left(sent))
         except httpx.HTTPError as exc:
             raise unreachable(exc) from exc
 
-    async def _authorization(self, owner: str, token: str = "") -> dict[str, str]:
-        """The credential for calls about one account, or nothing at all.
+    async def _authorization(
+        self, owner: str, token: str = ""
+    ) -> tuple[Credential, dict[str, str]]:
+        """The credential for calls about one account, or nothing at all, and what kind it is.
 
         Nothing rather than an empty bearer: `Bearer ` is malformed and GitHub answers 401,
         where no header at all is anonymous and public endpoints answer. An empty owner means
@@ -399,11 +430,13 @@ class GitHubTransport:
         still asks `token_for`, which answers with an installation and knows nothing about people.
         """
         if token:
-            return {"Authorization": f"Bearer {token}"}
+            return Credential.USER, {"Authorization": f"Bearer {token}"}
         if self._tokens is None or not owner:
-            return {}
+            return Credential.ANONYMOUS, {}
         resolved = await self._tokens.token_for(owner)
-        return {"Authorization": f"Bearer {resolved}"} if resolved else {}
+        if not resolved:
+            return Credential.ANONYMOUS, {}
+        return Credential.INSTALLATION, {"Authorization": f"Bearer {resolved}"}
 
 
 def github_headers() -> dict[str, str]:
@@ -419,82 +452,23 @@ def github_headers() -> dict[str, str]:
     }
 
 
-def is_rate_limited(response: httpx.Response) -> bool:
-    """Whether a 403 is GitHub asking for a wait rather than refusing outright.
-
-    Two limits, answering differently. The primary one is the hourly budget and says so in the
-    counter. The secondary one is about how fast requests arrive, spends no budget, and marks
-    itself by asking for a wait or, failing that, only in its message, with the counter beside it
-    often nowhere near zero. So reading the counter alone misses the limit this bot actually trips,
-    which is the poller moving cards: filed as a refusal it loses the wait, and carrying on at the
-    ordinary interval is how GitHub's documentation says an integration gets banned. A 429 is
-    already a rate limit whatever else it carries, and the caller handles it.
-    """
-    if response.status_code != 403:
-        return False
-    if response.headers.get("x-ratelimit-remaining") == "0":
-        return True
-    return "retry-after" in response.headers or _names_a_secondary_limit(response)
-
-
-def retry_after(response: httpx.Response) -> int | None:
-    """Seconds to wait before trying again.
-
-    The two headers are different kinds of number. `retry-after` is already a delay;
-    `x-ratelimit-reset` is the epoch second the window reopens, so it is turned into a delay
-    against GitHub's own `date` header, which is the clock it was measured on.
-
-    A secondary limit that says so only in its message waits `SECONDARY_LIMIT_WAIT_SECONDS`, and
-    never the reset. Issue #271: that header counts down the PRIMARY hourly window, so taking it
-    here would stop the poller for up to an hour over a limit GitHub says clears in one minute.
-    """
-    delay = response.headers.get("retry-after")
-    if delay and delay.isdigit():
-        return int(delay)
-    if _waits_out_a_secondary_limit(response):
-        return SECONDARY_LIMIT_WAIT_SECONDS
-
-    reset = response.headers.get("x-ratelimit-reset")
-    if reset and reset.isdigit():
-        return max(0, int(reset) - _served_at(response))
-    return None
-
-
-def _waits_out_a_secondary_limit(response: httpx.Response) -> bool:
-    """Whether this is the one rate limit with neither header to measure its wait by.
-
-    A 403 or a 429, since GitHub answers a secondary limit with either. One with a `retry-after`
-    or a spent counter keeps the wait it was given.
-    """
-    return (
-        response.status_code in {403, 429}
-        and response.headers.get("x-ratelimit-remaining") != "0"
-        and "retry-after" not in response.headers
-        and _names_a_secondary_limit(response)
-    )
-
-
-def _names_a_secondary_limit(response: httpx.Response) -> bool:
-    said = _message(response)
-    return said is not None and any(words in said.lower() for words in _SECONDARY_LIMIT_WORDS)
-
-
 def _raise_for_status(response: httpx.Response, path: str) -> None:
-    if response.is_success:
+    outcome = outcome_of(response)
+    if outcome is Outcome.OK:
         return
 
     status = response.status_code
-    if status == 404:
+    if outcome is Outcome.NOT_FOUND:
         raise GitHubNotFoundError(f"GitHub has nothing at {path}")
-    if status == 429 or is_rate_limited(response):
+    if outcome is Outcome.RATE_LIMITED:
         raise GitHubRateLimitError("GitHub rate limit reached", retry_after=retry_after(response))
-    if status in {401, 403}:
+    if outcome in {Outcome.UNAUTHORIZED, Outcome.FORBIDDEN}:
         raise GitHubAuthError(f"GitHub refused the request for {path} ({status})")
     # Above the catch-all, because a 422 is the opposite of what the catch-all means. GitHub read
     # the request and declined it, so retrying sends the same refusal back, and it is nearly always
     # the caller's to fix: a reviewer who is not a collaborator, the item's own author, somebody
     # already asked. Under the catch-all all of those read as "GitHub could not be reached".
-    if status == 422:
+    if outcome is Outcome.REFUSED:
         raise GitHubRefusedError(_refusal(response, path))
     raise GitHubUnavailableError(f"GitHub returned {status} for {path}", status=status)
 
@@ -505,22 +479,7 @@ def _refusal(response: httpx.Response, path: str) -> str:
     Read rather than replaced: the reasons are specific, numerous and GitHub's to change. A body
     that is not the expected shape falls back to naming the path.
     """
-    return _message(response) or f"GitHub refused the request for {path}"
-
-
-def _message(response: httpx.Response) -> str | None:
-    """The `message` GitHub puts on an answer it is not happy with, where it put one as text.
-
-    Tolerant of any body at all, because it is read from answers that are already failures: a
-    proxy's HTML page or an object with no message is no words rather than a second failure.
-    """
-    try:
-        payload = response.json()
-    except ValueError:
-        return None
-
-    said = payload.get("message") if is_json_object(payload) else None
-    return in_one_line(said) or None if isinstance(said, str) else None
+    return words_of(response) or f"GitHub refused the request for {path}"
 
 
 def _redirect_target(response: httpx.Response, path: str) -> str:
@@ -564,11 +523,3 @@ def unreachable(exc: httpx.HTTPError) -> GitHubUnavailableError:
 def _next_url(response: httpx.Response) -> str | None:
     """The next page GitHub's Link header points at, or None on the last page."""
     return response.links.get("next", {}).get("url")
-
-
-def _served_at(response: httpx.Response) -> int:
-    served = response.headers.get("date")
-    if served:
-        with contextlib.suppress(TypeError, ValueError):
-            return int(parsedate_to_datetime(served).timestamp())
-    return int(time.time())

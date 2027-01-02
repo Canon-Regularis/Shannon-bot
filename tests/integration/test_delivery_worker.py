@@ -7,19 +7,26 @@ from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
+import prometheus_client
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from shannon.db.models import WebhookEvent
 from shannon.discord_bot.errors import (
+    DiscordGatewayError,
     DiscordPermissionError,
     DiscordUnreachableError,
     SignedOutError,
 )
 from shannon.domain.enums import DeliveryStatus
 from shannon.domain.json import JsonObject
-from shannon.github.errors import GitHubRateLimitError
+from shannon.github.errors import (
+    GitHubAuthError,
+    GitHubNotFoundError,
+    GitHubRateLimitError,
+    GitHubUnavailableError,
+)
 from shannon.github.webhooks.events import EventHandler, WebhookOutcome
 from shannon.github.webhooks.router import EventRouter
 from shannon.services.delivery.queue import Delivery, WebhookDeliveryQueue
@@ -27,6 +34,7 @@ from shannon.services.delivery.worker import DeliveryWorker, SpentLinks, WorkerS
 from tests.fakes.handlers import RecordingHandler
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
+from tests.support.numbers import Numbers
 from tests.support.signing import post
 from tests.support.stack import DeliveryClient, deliver, registered_stack
 from tests.support.waiting import until
@@ -219,6 +227,77 @@ class TestARateLimitIsWaitedOut:
         assert event.next_attempt_at is not None
         waited = (event.next_attempt_at - before).total_seconds()
         assert waits - 2 <= waited <= waits + 30
+
+
+class TestWhatIsCountedAsARetry:
+    """Issue #218. Said where the wait is decided, which is the only place one is."""
+
+    RETRIES = "shannon_retries_total"
+
+    def failing(self, error: Exception) -> EventHandler:
+        async def fails(
+            action: str, payload: Mapping[str, Any], arrived: int | None = None
+        ) -> WebhookOutcome:
+            raise error
+
+        return fails
+
+    @pytest.mark.parametrize(
+        ("error", "cause"),
+        [
+            (GitHubRateLimitError("slow down", retry_after=60), "github_rate_limit"),
+            (GitHubAuthError("no"), "github_auth"),
+            (GitHubUnavailableError("down", status=502), "github_unavailable"),
+            (GitHubUnavailableError("no answer at all"), "github_unavailable"),
+            (GitHubUnavailableError("gone", status=410), "github_other"),
+            (GitHubNotFoundError("nothing there"), "github_other"),
+            (DiscordGatewayError("down"), "discord"),
+            (TimeoutError(), "timeout"),
+            (RuntimeError("a bug"), "other"),
+        ],
+    )
+    async def test_it_says_what_stopped_the_delivery(
+        self, queue: WebhookDeliveryQueue, numbers: Numbers, error: Exception, cause: str
+    ) -> None:
+        await enqueue(queue, "delivery-a")
+
+        await build_worker(queue, self.failing(error)).run_once()
+
+        assert numbers.counted(self.RETRIES) == {(cause, "delivery"): 1}
+
+    async def test_giving_up_is_not_one(
+        self, queue: WebhookDeliveryQueue, numbers: Numbers
+    ) -> None:
+        worker = build_worker(
+            queue, Exploding(failures=99), max_attempts=3, first_backoff=timedelta(seconds=-1)
+        )
+        await enqueue(queue, "delivery-a")
+
+        for _ in range(5):
+            await worker.run_once()
+
+        assert numbers.counted(self.RETRIES) == {("other", "delivery"): 2}
+
+    async def test_a_count_that_cannot_be_kept_does_not_undo_the_retry(
+        self,
+        queue: WebhookDeliveryQueue,
+        db_session: AsyncSession,
+        numbers: Numbers,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An error here would read as an outcome that was not written down. The delivery would be
+        handed back with no attempt counted, and done again at every poll."""
+
+        def fails(*_: object, **__: object) -> None:
+            raise RuntimeError("the library is broken")
+
+        monkeypatch.setattr(prometheus_client.Counter, "labels", fails)
+        await enqueue(queue, "delivery-a")
+
+        assert await build_worker(queue, Exploding(failures=99)).run_once() == 1
+
+        event = await stored(db_session, "delivery-a")
+        assert (event.status, event.attempts) == (DeliveryStatus.PENDING, 1)
 
 
 async def test_attempts_running_out_gives_up_with_the_reason_recorded(

@@ -108,8 +108,8 @@ def read(name, default=""):
 
 
 def setting(name, default=""):
-    # As compose reads one: the environment first, then .env.
-    if os.environ.get(name):
+    # As compose reads one: the environment first, then .env. One set there to nothing is set.
+    if name in os.environ:
         return os.environ[name]
     for line in Path(".env").read_text().splitlines():
         if line.startswith(name + "="):
@@ -189,6 +189,17 @@ if verb == "run":
     sys.exit(0 if migrate(image_commit()) else 1)
 if verb == "up":
     if "caddy" in rest:
+        sys.exit(0)
+    named = "prometheus" in rest
+    if named or "monitoring" in setting("COMPOSE_PROFILES").split(","):
+        # Every missing image is pulled before anything is started, so one failure stops it all.
+        if (state / "monitoring_unpullable").exists():
+            print("failed to resolve reference prom/prometheus", file=sys.stderr)
+            sys.exit(18)
+        # One that runs already is left as it is, its deleted directory and all, unless told not to.
+        if not (state / "monitoring").exists() or "--force-recreate" in rest:
+            (state / "monitoring").write_text("new")
+    if named:
         sys.exit(0)
     commit = image_commit()
     if (state / "discord_drops").exists():
@@ -613,6 +624,32 @@ class Box:
         """Write `SHANNON_WORKERS` into `.env`, as the person who runs the box does."""
         with (self.stack / ".env").open("a") as env:
             env.write(f"SHANNON_WORKERS={count}\n")
+
+    def with_monitoring(self, *, on: str | None = None) -> str:
+        """A commit in the clone only: `on` (C by default), whose stack file has a Prometheus
+        beside the workers, as the real one does."""
+        return self._with_file(
+            "compose.prod.yaml",
+            b"services:\n  worker:\n  prometheus:\n",
+            on or self.commits.plain,
+            "monitoring",
+        )
+
+    def profiles(self, named: str) -> None:
+        """Write `COMPOSE_PROFILES` into `.env`, as the person who runs the box does."""
+        with (self.stack / ".env").open("a") as env:
+            env.write(f"COMPOSE_PROFILES={named}\n")
+
+    def monitoring_cannot_be_pulled(self) -> None:
+        (self.state / "monitoring_unpullable").touch()
+
+    def monitoring_already_runs(self) -> None:
+        (self.state / "monitoring").write_text("old")
+
+    def monitoring_runs(self, *, made: str = "new") -> bool:
+        """Whether one is up, which this deploy made (`new`) or only left running (`old`)."""
+        up = self.state / "monitoring"
+        return up.exists() and up.read_text() == made
 
     def workers_running(self, commit: str, count: int) -> None:
         """Make `count` workers of `commit`'s build the ones that are up."""

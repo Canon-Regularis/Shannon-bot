@@ -35,6 +35,7 @@ from shannon.github.errors import (
 )
 from shannon.github.paging import PagedRead
 from shannon.github.transport import GitHubTransport, SuppliesTokens
+from shannon.metrics import Operation
 from tests.support import github_payloads as payloads
 from tests.unit.github.test_client import FakeTokens
 
@@ -253,7 +254,11 @@ class TestAConditionalPagedRead:
 
         async with the_real_transport(handler, tokens=FakeTokens(acme="ghs_acme")) as transport:
             read = await transport.get_pages_since(
-                "/users/acme/projectsV2/1/items", etag='W/"one"', owner="acme", per_page=50
+                "/users/acme/projectsV2/1/items",
+                operation=Operation.ITEM_READ,
+                etag='W/"one"',
+                owner="acme",
+                per_page=50,
             )
 
         assert read == PagedRead(etag=None, pages=([1], [2]))
@@ -273,7 +278,9 @@ class TestAConditionalPagedRead:
         tokens = FakeTokens(acme="ghs_acme")
 
         async with the_real_transport(handler, tokens=tokens) as transport:
-            await transport.get_pages_since("/items", owner="acme", token="gho_person")
+            await transport.get_pages_since(
+                "/items", operation=Operation.ITEM_READ, owner="acme", token="gho_person"
+            )
 
         assert headers_of(seen[0]) == {**EVERY_REQUEST, "authorization": "Bearer gho_person"}
         assert tokens.asked == []
@@ -283,7 +290,7 @@ class TestAConditionalPagedRead:
             return httpx.Response(200, content=json.dumps([1]), headers={"ETag": 'W/"two"'})
 
         async with the_real_transport(handler) as transport:
-            read = await transport.get_pages_since("/items")
+            read = await transport.get_pages_since("/items", operation=Operation.ITEM_READ)
 
         assert read == PagedRead(etag='W/"two"', pages=([1],))
 
@@ -292,7 +299,9 @@ class TestAConditionalPagedRead:
             return httpx.Response(304)
 
         async with the_real_transport(handler) as transport:
-            read = await transport.get_pages_since("/items", etag='W/"one"')
+            read = await transport.get_pages_since(
+                "/items", operation=Operation.ITEM_READ, etag='W/"one"'
+            )
 
         assert read == PagedRead(etag='W/"one"', pages=None)
 
@@ -304,7 +313,12 @@ Call = Callable[[GitHubTransport], Awaitable[object]]
 
 
 async def _drain(transport: GitHubTransport) -> object:
-    return [page async for page in transport.get_pages("/repos/owner/repo/labels")]
+    return [
+        page
+        async for page in transport.get_pages(
+            "/repos/owner/repo/labels", operation=Operation.ITEM_READ
+        )
+    ]
 
 
 ENTRY_POINTS: list[tuple[str, Call, str]] = [
@@ -313,9 +327,17 @@ ENTRY_POINTS: list[tuple[str, Call, str]] = [
         lambda t: HttpGitHubClient(transport=t).get_repository("owner", "repo"),
         "/repos/owner/repo",
     ),
-    ("get_json", lambda t: t.get_json("/repos/owner/repo"), "/repos/owner/repo"),
+    (
+        "get_json",
+        lambda t: t.get_json("/repos/owner/repo", operation=Operation.ITEM_READ),
+        "/repos/owner/repo",
+    ),
     ("get_pages", _drain, "/repos/owner/repo/labels"),
-    ("get_pages_since", lambda t: t.get_pages_since("/projects/1"), "/projects/1"),
+    (
+        "get_pages_since",
+        lambda t: t.get_pages_since("/projects/1", operation=Operation.ITEM_READ),
+        "/projects/1",
+    ),
     (
         "add_label",
         lambda t: HttpGitHubClient(transport=t).add_label("owner", "repo", 7, "bug"),

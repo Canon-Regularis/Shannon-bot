@@ -1,0 +1,65 @@
+# When GitHub is limiting this bot for longer than it should. Issue #218.
+#
+# The limits below are first guesses. Issue #219 sets them from what the numbers turn out to be.
+#
+# Calls made as nobody (`anonymous`) are left out of the first three. They share sixty an hour, so
+# they run out in ordinary use and nothing here depends on them.
+#
+# Three rules about limits rather than one, because each misses what the others see. While the bot
+# waits it asks GitHub nothing, so a count of refusals stops going up at the worst moment.
+
+groups:
+  - name: github
+    rules:
+      # An hourly budget about to run out, or spent. It stays true until the hour is over.
+      - alert: GitHubBudgetNearlySpent
+        expr: |
+          min by (credential) (
+            shannon_github_rate_limit_remaining{credential!="anonymous"}
+            / shannon_github_rate_limit_limit
+          ) < 0.1
+        for: 10m
+        annotations:
+          summary: >-
+            {{ $value | humanizePercentage }} of an hourly GitHub budget is left
+            (as {{ $labels.credential }})
+          description: >-
+            Cards, threads and replies stop when it reaches 0, until the hour is over. As `user` it
+            is the budget of one person who linked a board, which their own tools spend too.
+
+      # One long wait. GitHub can ask for it with most of a budget left.
+      - alert: GitHubBlocked
+        expr: |
+          max by (credential) (
+            shannon_github_blocked_until_timestamp_seconds{credential!="anonymous"}
+          ) - time() > 0
+        for: 5m
+        annotations:
+          summary: >-
+            GitHub asked for a wait that has {{ $value | humanizeDuration }} left
+            (as {{ $labels.credential }})
+          description: >-
+            Deliveries and boards that need GitHub are put off until it is over, and then carry on
+            by themselves.
+
+      # Many short waits. Each one is over before the rule above can see it.
+      - alert: GitHubLimitsKeepComing
+        expr: |
+          sum by (credential) (
+            increase(shannon_github_rate_limits_total{credential!="anonymous"}[20m])
+          ) > 0
+        for: 30m
+        annotations:
+          summary: >-
+            GitHub has gone on limiting this bot for half an hour (as {{ $labels.credential }})
+          description: >-
+            Search the log for "rate limit was reached". The lines name what was being asked for,
+            and the delivery if there was one.
+
+      # Without this, a bot that is down looks like a bot with no problems.
+      - alert: ShannonNumbersMissing
+        expr: up{job="shannon"} == 0 or absent(up{job="shannon"})
+        for: 5m
+        annotations:
+          summary: The main process has not given its numbers for five minutes
+          description: It is down or restarting, so the other alerts cannot see what it does.

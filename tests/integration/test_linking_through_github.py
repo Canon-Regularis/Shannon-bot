@@ -45,6 +45,7 @@ from tests.fakes.board_links import NoBoardLinks
 from tests.fakes.tiers import FakeTiers
 from tests.support.credentials import BOARD_KEY, OTHER_BOARD_KEY
 from tests.support.db import register_repository
+from tests.support.numbers import Numbers
 from tests.support.round_trip import (
     DISCORD_APP,
     browser_on,
@@ -278,6 +279,49 @@ class TestWhenGitHubCannotBeReached:
         assert await db_session.scalar(select(VerifiedIdentity.github_login)) is None
         assert await db_session.scalar(select(BoardAuthorization.secret)) is None
         assert await db_session.scalar(select(IdentityVerification.consumed_at)) is not None
+
+
+class TestWhatIsCounted:
+    """Issue #218. Two requests to GitHub, over a client that is used to ask Discord things too."""
+
+    REQUESTS = "shannon_github_requests_total"
+
+    async def test_a_sign_in_is_two_requests_and_discords_are_not_among_them(
+        self, db_sessionmaker: async_sessionmaker[AsyncSession], numbers: Numbers
+    ) -> None:
+        async with verifying(db_sessionmaker, github_says()) as verification:
+            await followed(verification, purpose=VerificationPurpose.REGISTER)
+
+        assert numbers.counted(self.REQUESTS) == {
+            ("oauth_client", "sign_in", "ok"): 1,
+            ("user", "sign_in", "ok"): 1,
+        }
+
+    @pytest.mark.parametrize(
+        ("answer", "outcome"),
+        [
+            (httpx.Response(200, json={"error": "bad_verification_code"}), "refused"),
+            (httpx.Response(401, json={"error": "nope"}), "unauthorized"),
+            (httpx.Response(502), "server_error"),
+        ],
+        ids=["a 200 that says no", "a 401", "a 502"],
+    )
+    async def test_a_code_turned_down_is_not_counted_as_a_success(
+        self,
+        db_sessionmaker: async_sessionmaker[AsyncSession],
+        numbers: Numbers,
+        answer: httpx.Response,
+        outcome: str,
+    ) -> None:
+        async with verifying(db_sessionmaker, lambda request: answer) as verification:
+            link = await verification.link_for(
+                guild_id=GUILD, discord_user_id=ALICE, purpose=VerificationPurpose.REGISTER
+            )
+            async with browser_on(verification) as browser:
+                page = await followed_in(browser, link, member=ALICE)
+
+        assert page.status_code == 400
+        assert numbers.counted(self.REQUESTS) == {("oauth_client", "sign_in", outcome): 1}
 
 
 class TestAProofBeatsAClaim:

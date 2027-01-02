@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Protocol
 
+from shannon import metrics
 from shannon.config import Settings
 from shannon.discord_bot.errors import SignedOutError
 from shannon.domain.enums import DeliveryStatus
@@ -16,7 +17,9 @@ from shannon.domain.json import JsonObject
 from shannon.github.errors import GitHubRateLimitError
 from shannon.github.webhooks.events import WebhookOutcome
 from shannon.logs import hide
+from shannon.metrics import Work
 from shannon.services.delivery.queue import Delivery, DeliveryQueue
+from shannon.services.retrying import cause_of
 from shannon.services.stopping import Readiness, ReadyCheck, StopSignal
 
 logger = logging.getLogger(__name__)
@@ -423,3 +426,4 @@ class DeliveryWorker:
             exc_info=trace,
         )
         await self._queue.retry_later(delivery, error=reason, delay=delay)
+        metrics.recorder.retry(Work.DELIVERY, cause_of(error))

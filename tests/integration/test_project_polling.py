@@ -57,6 +57,7 @@ from tests.fakes.lead import FakeLead
 from tests.fakes.threads import FakeThreadGateway
 from tests.support import github_payloads as payloads
 from tests.support.db import link_board, map_channel, register_repository, track
+from tests.support.numbers import Numbers
 from tests.support.waiting import until
 
 pytestmark = pytest.mark.integration
@@ -649,6 +650,7 @@ class TestTheLoop:
         db_session: AsyncSession,
         registered: Repository,
         caplog: pytest.LogCaptureFixture,
+        numbers: Numbers,
     ) -> None:
         """Each board is read under its own linker's grant, so a spent limit is that person's
         budget and nobody else's. It used to stop every board in every server for the window."""
@@ -675,6 +677,7 @@ class TestTheLoop:
             "the other board waited out a limit not its own"
         )
         assert board.reads.count(("Canon-Regularis", PROJECT)) == 1, "read inside its window"
+        assert numbers.counted("shannon_retries_total") == {("github_rate_limit", "board"): 1}
         warned = logged(caplog, logging.WARNING)
         assert len(warned) == 1
         assert f"board {PROJECT} belonging to 'Canon-Regularis'" in warned[0]
@@ -2186,7 +2189,7 @@ class TestProgressRecordedForAStepThatFailed:
         assert caught.value.retry_after == 60, "the wait GitHub asked for did not come out"
 
     async def test_a_rate_limit_on_a_card_is_waited_out_by_every_board(
-        self, mirrored_pr: int, poller_for, github_client
+        self, mirrored_pr: int, poller_for, github_client, numbers: Numbers
     ) -> None:
         """A card is moved through the App installation, not a linker's grant, so its limit holds
         the whole loop, not one board. The sleep gives two hundred intervals of room for a read
@@ -2202,6 +2205,7 @@ class TestProgressRecordedForAStepThatFailed:
         await asyncio.wait_for(running, timeout=5)
 
         assert len(board.reads) == 1, "it read a board again inside the window GitHub named"
+        assert numbers.counted("shannon_retries_total") == {("github_rate_limit", "all_boards"): 1}
 
     async def test_a_wrapped_card_listed_twice_is_only_acted_on_once(
         self, mirrored_pr: int, poller_for, github_client

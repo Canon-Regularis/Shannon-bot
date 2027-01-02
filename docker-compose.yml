@@ -81,7 +81,7 @@ services:
 
   # Extra hands for the queue: as many as SHANNON_WORKERS in .env says, and none by default. What
   # each line is for is said on `app` above and in compose.prod.yaml. No port: two could not share
-  # one, and a worker serves nothing but its own health check.
+  # one, and a worker serves nothing but its own health check and numbers.
   worker:
     build: .
     command: ["python", "-m", "shannon.worker"]

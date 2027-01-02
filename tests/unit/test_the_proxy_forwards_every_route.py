@@ -27,7 +27,12 @@ pytestmark = pytest.mark.unit
 # purpose: the full API surface, its schemas and an interactive client against the one endpoint
 # that does anything. Excluded here rather than forgotten, so this test says "these stay blocked"
 # rather than going quiet about them.
-SERVED_BUT_BLOCKED = frozenset({"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"})
+#
+# And `/metrics` (#218), which is for a reader on the server itself. It is left out of the schema,
+# so nothing else here would notice it being forwarded.
+SERVED_BUT_BLOCKED = frozenset(
+    {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc", "/metrics"}
+)
 
 # `handle <matcher> { ... reverse_proxy ... }`, which is the only shape in the file that sends a
 # request onward. A `handle` answering with `respond 404` is matched and then dropped.

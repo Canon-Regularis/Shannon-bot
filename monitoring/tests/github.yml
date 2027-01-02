@@ -1,0 +1,153 @@
+# What the rules do with an hour of numbers written out here. `promtool test rules` runs it, in CI.
+#
+# A series reads `start+step x times`, one value a minute.
+
+rule_files:
+  - ../rules/github.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: a budget that runs low and stays low is said after ten minutes
+    interval: 1m
+    input_series:
+      - series: shannon_github_rate_limit_remaining{job="shannon", credential="installation"}
+        values: 400x30
+      - series: shannon_github_rate_limit_limit{job="shannon", credential="installation"}
+        values: 5000x30
+    alert_rule_test:
+      - {alertname: GitHubBudgetNearlySpent, eval_time: 9m, exp_alerts: []}
+      - alertname: GitHubBudgetNearlySpent
+        eval_time: 11m
+        exp_alerts:
+          - exp_labels: {credential: installation}
+            exp_annotations:
+              summary: 8% of an hourly GitHub budget is left (as installation)
+              description: >-
+                Cards, threads and replies stop when it reaches 0, until the hour is over. As
+                `user` it is the budget of one person who linked a board, which their own tools
+                spend too.
+
+  - name: it is the tightest process that counts, and the alert ends with the hour
+    interval: 1m
+    input_series:
+      - series: shannon_github_rate_limit_remaining{job="shannon", credential="user"}
+        values: 4900x40
+      - series: shannon_github_rate_limit_limit{job="shannon", credential="user"}
+        values: 5000x40
+      # Gone from the page once its hour is over, which is what `stale` writes.
+      - series: shannon_github_rate_limit_remaining{job="shannon-worker", credential="user"}
+        values: 0x20 stale
+      - series: shannon_github_rate_limit_limit{job="shannon-worker", credential="user"}
+        values: 5000x20 stale
+    promql_expr_test:
+      - expr: ALERTS{alertname="GitHubBudgetNearlySpent", alertstate="firing"}
+        eval_time: 15m
+        exp_samples:
+          - labels: >-
+              ALERTS{alertname="GitHubBudgetNearlySpent", alertstate="firing", credential="user"}
+            value: 1
+      - expr: ALERTS{alertname="GitHubBudgetNearlySpent"}
+        eval_time: 25m
+        exp_samples: []
+
+  - name: calls made as nobody run out in ordinary use, and nothing is said
+    interval: 1m
+    input_series:
+      - series: shannon_github_rate_limit_remaining{job="shannon", credential="anonymous"}
+        values: 0x60
+      - series: shannon_github_rate_limit_limit{job="shannon", credential="anonymous"}
+        values: 60x60
+      - series: shannon_github_rate_limits_total{job="shannon", credential="anonymous", kind="primary"}
+        values: 0+1x60
+      - series: shannon_github_blocked_until_timestamp_seconds{job="shannon", credential="anonymous"}
+        values: 3600x60
+      - series: up{job="shannon"}
+        values: 1x60
+    promql_expr_test:
+      - {expr: ALERTS, eval_time: 50m, exp_samples: []}
+
+  - name: a long wait is said after five minutes, and ends with the wait
+    interval: 1m
+    input_series:
+      # Time starts at 0 here, so this wait is over after forty minutes.
+      - series: shannon_github_blocked_until_timestamp_seconds{job="shannon", credential="installation"}
+        values: 0x4 2400x60
+      # The other processes were not told to wait.
+      - series: shannon_github_blocked_until_timestamp_seconds{job="shannon-worker", credential="installation"}
+        values: 0x65
+    alert_rule_test:
+      - {alertname: GitHubBlocked, eval_time: 8m, exp_alerts: []}
+      - alertname: GitHubBlocked
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {credential: installation}
+            exp_annotations:
+              summary: GitHub asked for a wait that has 20m 0s left (as installation)
+              description: >-
+                Deliveries and boards that need GitHub are put off until it is over, and then carry
+                on by themselves.
+      - {alertname: GitHubBlocked, eval_time: 41m, exp_alerts: []}
+
+  - name: one short limit is ordinary
+    interval: 1m
+    input_series:
+      - series: shannon_github_rate_limits_total{job="shannon", credential="installation", kind="secondary"}
+        values: 0x10 1x80
+      - series: shannon_github_blocked_until_timestamp_seconds{job="shannon", credential="installation"}
+        values: 0x10 720x80
+      - series: up{job="shannon"}
+        values: 1x90
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 15m
+        exp_samples: []
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 45m
+        exp_samples: []
+
+  - name: short limits that keep coming are said, through a restart in the middle
+    interval: 1m
+    input_series:
+      # One every five minutes. The process starts again from 0 after half an hour.
+      - series: shannon_github_rate_limits_total{job="shannon", credential="installation", kind="secondary"}
+        values: 0x4 1x4 2x4 3x4 4x4 5x4 0x4 1x4 2x4 3x4 4x4
+    alert_rule_test:
+      - {alertname: GitHubLimitsKeepComing, eval_time: 20m, exp_alerts: []}
+      - alertname: GitHubLimitsKeepComing
+        eval_time: 50m
+        exp_alerts:
+          - exp_labels: {credential: installation}
+            exp_annotations:
+              summary: GitHub has gone on limiting this bot for half an hour (as installation)
+              description: >-
+                Search the log for "rate limit was reached". The lines name what was being asked
+                for, and the delivery if there was one.
+
+  - name: a main process that stops answering is said
+    interval: 1m
+    input_series:
+      - series: up{job="shannon", instance="app:8000"}
+        values: 1x10 0x20
+    alert_rule_test:
+      - {alertname: ShannonNumbersMissing, eval_time: 14m, exp_alerts: []}
+      - alertname: ShannonNumbersMissing
+        eval_time: 17m
+        exp_alerts:
+          - exp_labels: {job: shannon, instance: "app:8000"}
+            exp_annotations:
+              summary: The main process has not given its numbers for five minutes
+              description: It is down or restarting, so the other alerts cannot see what it does.
+
+  - name: and so is one that is not there at all, workers or not
+    interval: 1m
+    input_series:
+      - series: up{job="shannon-worker", instance="172.18.0.9:8000"}
+        values: 1x20
+    promql_expr_test:
+      - expr: ALERTS{alertname="ShannonNumbersMissing", alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: >-
+              ALERTS{alertname="ShannonNumbersMissing", alertstate="firing", job="shannon"}
+            value: 1

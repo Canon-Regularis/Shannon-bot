@@ -193,7 +193,9 @@ The script does these steps in order:
    build and exits 3. If the running build was connected at the start, a new build that never
    connects is taken to be at fault. Last, it waits up to two minutes for every worker to be
    healthy. If one is not, it says so and how to see why. It does not roll back, because the main
-   process works the queue as well, and the exit code stays the same.
+   process works the queue as well, and the exit code stays the same. The optional
+   [Prometheus](../README.md#metrics) is started after all of this, if `.env` turns it on. If that
+   fails, the script says so, and the exit code stays the same.
 10. On failure, it saves the app logs to `/var/log/shannon-failed-<commit>.log`, with the workers'
     logs below them, and prints the last forty lines of the app's. Each is the container's
     name and then one JSON object, unless `.env` says `SHANNON_LOG_FORMAT=text`. If the previous

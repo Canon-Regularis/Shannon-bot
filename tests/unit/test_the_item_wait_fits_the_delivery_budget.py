@@ -31,6 +31,7 @@ from shannon.config import Settings
 from shannon.domain.enums import ObjectType
 from shannon.github.errors import GitHubUnavailableError
 from shannon.github.transport import GitHubTransport, cut_off, reads_cut_off_after
+from shannon.metrics import Operation
 from shannon.services.sync import stacks
 from shannon.services.sync.one_at_a_time import (
     LOCK_WAIT_SECONDS,
@@ -96,7 +97,7 @@ async def test_a_redraw_s_read_from_github_is_cut_off_whole() -> None:
     began = loop.time()
 
     with pytest.raises(GitHubUnavailableError), reads_cut_off_after(0.05):
-        await transport.read_json("/repos/acme/widget/pulls/1")
+        await transport.read_json("/repos/acme/widget/pulls/1", operation=Operation.ITEM_READ)
 
     assert loop.time() - began < 5
     await transport.aclose()
@@ -112,7 +113,9 @@ async def test_a_read_with_no_cut_off_is_left_to_the_client() -> None:
         )
     )
 
-    assert await transport.read_json("/repos/acme/widget/pulls/1") == {"number": 1}
+    assert await transport.read_json(
+        "/repos/acme/widget/pulls/1", operation=Operation.ITEM_READ
+    ) == {"number": 1}
     await transport.aclose()
 
 

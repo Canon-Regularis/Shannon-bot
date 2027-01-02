@@ -30,7 +30,7 @@ SETTINGS = Settings(
 )
 
 
-async def test_health_is_the_only_address_it_answers() -> None:
+async def test_health_and_the_numbers_are_all_it_answers() -> None:
     """The proxy sends everything else to the main process. An address answered here as well would
     be a second way in that nobody looks after."""
     addresses = [
@@ -38,6 +38,8 @@ async def test_health_is_the_only_address_it_answers() -> None:
         for path, methods in create_app(settings=SETTINGS).openapi()["paths"].items()
         for method in methods
     ]
+    # Not in the description, because it is for a reader on the server alone (#218).
+    addresses.append(("GET", "/metrics"))
     app = build_worker_app(SETTINGS)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -50,7 +52,7 @@ async def test_health_is_the_only_address_it_answers() -> None:
             assert (await client.get(path)).status_code == 404
 
     assert ("POST", "/webhooks/github") in addresses, "read wrong, so nothing was checked"
-    assert answered == [("GET", "/health")]
+    assert answered == [("GET", "/health"), ("GET", "/metrics")]
 
 
 def test_without_a_token_it_refuses_to_start() -> None:

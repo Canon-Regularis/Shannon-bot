@@ -100,6 +100,7 @@ from typing import Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from shannon import metrics
 from shannon.db.models import COLUMN_WIDTH
 from shannon.db.stores.repositories import RepositoryStore
 from shannon.db.stores.thread_pointers import ThreadPointerStore
@@ -120,6 +121,7 @@ from shannon.domain.time import as_utc
 from shannon.domain.tracking import TrackedEvent, Tracking
 from shannon.github.errors import GitHubAuthError, GitHubRateLimitError
 from shannon.github.projects import UNREADABLE, BoardItem
+from shannon.metrics import Work
 from shannon.services.card_fates import (
     Board,
     CardFates,
@@ -130,6 +132,7 @@ from shannon.services.card_fates import (
     shut_before_saying,
 )
 from shannon.services.leading import BoardLead, HoldsTheLead, LeadLostError
+from shannon.services.retrying import cause_of
 from shannon.services.stopping import StopSignal
 from shannon.services.sync.draft_cards import (
     ReadsBoards,
@@ -1071,6 +1074,7 @@ class ProjectPoller:
                     "GitHub's rate limit is spent, waiting %ss before reading any board again",
                     int(wait),
                 )
+                metrics.recorder.retry(Work.ALL_BOARDS, cause_of(limit))
             except Exception:
                 logger.exception("could not read the project board, carrying on")
             # Woken at once by a stop: a rate-limit wait (up to an hour) is far longer than the
@@ -1104,6 +1108,7 @@ class ProjectPoller:
             board.snapshot.full_name,
             int(wait),
         )
+        metrics.recorder.retry(Work.BOARD, cause_of(limit))
 
     def _note_what_a_recheck_costs(self, board: Board) -> None:
         """Record whether this board can be read again for a conditional request.

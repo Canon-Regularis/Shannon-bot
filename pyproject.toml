@@ -17,6 +17,9 @@ dependencies = [
     # 0.142 is the first that takes `telemetry=`, which `api/app.py` uses to keep its tracing off.
     "fastapi>=0.142.0",
     "httpx>=0.28.1",
+    # Writes the page Prometheus reads. It brings nothing else with it, and only
+    # `shannon/metrics.py` imports it.
+    "prometheus-client>=0.27.0",
     "pydantic>=2.12.0",
     "pydantic-settings>=2.15.0",
     # The asyncio extra is what brings greenlet, which every async session and the migrations'
@@ -153,6 +156,7 @@ layers = [
     "github",
     "db",
     "domain",
+    "metrics",
     "logs",
     "config",
 ]
@@ -174,6 +178,7 @@ type = "forbidden"
 source_modules = [
     "shannon.config",
     "shannon.logs",
+    "shannon.metrics",
     "shannon.domain",
     "shannon.db",
     "shannon.github",
@@ -191,6 +196,7 @@ type = "forbidden"
 source_modules = [
     "shannon.config",
     "shannon.logs",
+    "shannon.metrics",
     "shannon.domain",
     "shannon.db",
     "shannon.github",
@@ -209,6 +215,29 @@ name = "No command imports SQLAlchemy"
 type = "forbidden"
 source_modules = ["shannon.commands"]
 forbidden_modules = ["sqlalchemy"]
+allow_indirect_imports = true
+
+# So every metric and every value of its labels is written in one file, where a name or an id cannot
+# become one (#218).
+[[tool.importlinter.contracts]]
+name = "Only metrics.py imports the metrics library"
+type = "forbidden"
+source_modules = [
+    "shannon.config",
+    "shannon.logs",
+    "shannon.domain",
+    "shannon.db",
+    "shannon.github",
+    "shannon.discord_bot",
+    "shannon.services",
+    "shannon.api",
+    "shannon.commands",
+    "shannon.runtime",
+    "shannon.container",
+    "shannon.main",
+    "shannon.worker",
+]
+forbidden_modules = ["prometheus_client"]
 allow_indirect_imports = true
 
 # Two type checkers, both gating. Pyright is the engine behind Pylance, so an error in the editor

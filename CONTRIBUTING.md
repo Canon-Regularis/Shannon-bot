@@ -191,6 +191,14 @@ they do. The rest follow the convention the code already uses.
   - Name the item or the row it is about. Inside a delivery the delivery's id is added for you.
   - Never pass it text somebody wrote: a message, a comment, or what was typed into a command. An
     error that quotes one takes `logged=`, which is what the log gets instead (#216).
+- **A metric.**
+  - Write its name, its labels and a function that records it in `shannon/metrics.py`, and nowhere
+    else. Call it as `metrics.recorder.<function>`.
+  - Every label is an enum there. A name, an id, an address or the text of an error is never one
+    (#218).
+  - Add a row in the README's [Metrics](README.md#metrics).
+  - An alert about it goes in `monitoring/rules/`, with its tests in `monitoring/tests/`. A counter
+    an alert watches needs each of its series to be there at 0 from the start.
 - **A migration.**
   - Add a file in `migrations/versions/` named `NNNN_what_it_does.py`.
   - Set `revision = "NNNN"` and `down_revision` to the one before it. You number it by hand, not
@@ -228,6 +236,8 @@ they do. The rest follow the convention the code already uses.
   pair to `IMPLEMENTATIONS` in `tests/unit/test_stand_ins_match_what_they_replace.py`. That test
   checks every fake still has every member of what it replaces. Nothing finds a new pair for you.
 - **An HTTP route.** Add a matching `handle` block in `Caddyfile`, or the proxy never forwards it.
+  If it is not for the internet, add no block, and put it in `SERVED_BUT_BLOCKED` in
+  `tests/unit/test_the_proxy_forwards_every_route.py`.
 - **A loop that runs beside the API.** Add its task to `ProcessTasks` in
   `shannon/runtime/supervision.py`, under a name that ends in `_task`, and to `loops()` there.
   `tests/unit/test_the_shutdown_budget_fits_the_container.py` counts it, and fails when
@@ -270,6 +280,9 @@ CI also does these things:
 
 - runs the test suite on Python 3.12, 3.13, 3.14 and 3.15;
 - builds the image and smoke-tests it;
+- checks the alert rules in `monitoring/` and runs their tests with `promtool`, from the Prometheus
+  image in `compose.prod.yaml` (the commands are in the *Alert rules* step of
+  `.github/workflows/ci.yml`);
 - audits the dependencies with pip-audit;
 - scans the whole git history for secrets with gitleaks;
 - runs everything again inside `nix develop` on Linux and macOS.

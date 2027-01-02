@@ -18,6 +18,7 @@ from urllib.parse import quote
 import httpx
 
 from shannon.domain.json import is_json_list, is_json_object
+from shannon.github.answers import outcome_of, retry_after
 from shannon.github.app_auth import app_configured, app_jwt
 from shannon.github.errors import (
     GitHubAuthError,
@@ -26,15 +27,15 @@ from shannon.github.errors import (
     GitHubUnavailableError,
 )
 from shannon.github.mapping import parse_timestamp
+from shannon.github.observing import observed
 from shannon.github.responses import json_object
 from shannon.github.transport import (
-    cut_off,
     github_headers,
     holding,
-    is_rate_limited,
-    retry_after,
+    in_the_time_left,
     unreachable,
 )
+from shannon.metrics import Credential, Operation, Outcome
 
 logger = logging.getLogger(__name__)
 
@@ -269,7 +270,9 @@ class InstallationTokens:
             if url is None:
                 return None
 
-            response = await self._request("GET", url, jwt, params=params or None)
+            response = await self._request(
+                "GET", url, jwt, operation=Operation.APP, params=params or None
+            )
             if response.status_code >= 400:
                 # Logged rather than raised, unlike `installed_on`: nobody asked this question, it
                 # is a repair attempted on the way past, and failing it should leave the caller
@@ -317,7 +320,10 @@ class InstallationTokens:
             return None
 
         response = await self._request(
-            "GET", f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/installation", jwt
+            "GET",
+            f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/installation",
+            jwt,
+            operation=Operation.APP,
         )
         if response.status_code == 404:
             return None
@@ -352,7 +358,7 @@ class InstallationTokens:
         # Neither failure is raised: the slug only makes a message more helpful, and `/register`
         # should not fail because the link could not be prettified.
         try:
-            response = await self._request("GET", "/app", jwt)
+            response = await self._request("GET", "/app", jwt, operation=Operation.APP)
         except GitHubUnavailableError as error:
             logger.warning("could not read the app's own slug: %s", error)
             return ""
@@ -374,7 +380,10 @@ class InstallationTokens:
         Raised as what it is, by `_app_refusal`.
         """
         response = await self._request(
-            "POST", f"/app/installations/{installation}/access_tokens", self.app_token()
+            "POST",
+            f"/app/installations/{installation}/access_tokens",
+            self.app_token(),
+            operation=Operation.TOKEN,
         )
         if response.status_code == 404:
             logger.info("GitHub has no installation %s for %s any more", installation, owner)
@@ -399,7 +408,13 @@ class InstallationTokens:
         return token
 
     async def _request(
-        self, method: str, url: str, jwt: str, *, params: Mapping[str, int] | None = None
+        self,
+        method: str,
+        url: str,
+        jwt: str,
+        *,
+        operation: Operation,
+        params: Mapping[str, int] | None = None,
     ) -> httpx.Response:
         """One request made as the App, with a failure to reach GitHub filed as one.
 
@@ -412,8 +427,8 @@ class InstallationTokens:
         """
         headers = {**github_headers(), "Authorization": f"Bearer {jwt}"}
         try:
-            async with cut_off():
-                return await self._http.request(method, url, params=params, headers=headers)
+            sent = self._http.request(method, url, params=params, headers=headers)
+            return await observed(operation, Credential.APP, in_the_time_left(sent))
         except httpx.HTTPError as exc:
             raise unreachable(exc) from exc
 
@@ -428,7 +443,7 @@ def _app_refusal(response: httpx.Response, *, asking: str, do: str, refused: str
     App's key while GitHub was down (#271).
     """
     status = response.status_code
-    if status == 429 or is_rate_limited(response):
+    if outcome_of(response) is Outcome.RATE_LIMITED:
         return GitHubRateLimitError(
             f"GitHub is rate limiting {asking}", retry_after=retry_after(response)
         )

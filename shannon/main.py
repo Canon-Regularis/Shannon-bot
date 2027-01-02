@@ -5,7 +5,10 @@ import logging
 import uvicorn
 from fastapi import FastAPI
 
-from shannon.api.access_log import keep_oauth_queries_out_of_the_access_log
+from shannon.api.access_log import (
+    keep_oauth_queries_out_of_the_access_log,
+    keep_reads_of_the_numbers_out_of_the_access_log,
+)
 from shannon.api.app import create_app
 from shannon.commands._replies import reply_for
 from shannon.config import Settings, get_settings
@@ -33,6 +36,7 @@ def configure_logging(settings: Settings) -> None:
         handlers=[handler(settings.log_format, secrets=settings.secrets())],
     )
     quieten_the_libraries()
+    keep_reads_of_the_numbers_out_of_the_access_log()
 
 
 def build_app(settings: Settings | None = None) -> FastAPI:
