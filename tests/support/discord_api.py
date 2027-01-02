@@ -8,6 +8,7 @@ written down like the rest, so a request nobody expected is seen.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
@@ -43,6 +44,12 @@ class DiscordApi:
         self.messages: dict[int, dict[str, Any]] = {}
         # A status a path answers with, whatever is asked of it.
         self.refuses: dict[str, int] = {}
+        # Answers a path gives once each, before it goes back to its own.
+        self.first: dict[str, list[web.Response]] = {}
+        # Paths that answer nothing until their event is set.
+        self.holds: dict[str, asyncio.Event] = {}
+        # Paths that send the start of an answer, and the rest when their event is set.
+        self.stalls: dict[str, asyncio.Event] = {}
         self._last_id = 1000
         app = web.Application()
         app.router.add_route("*", "/api/v10/{tail:.*}", self._answer)
@@ -116,11 +123,22 @@ class DiscordApi:
         }
         return self.messages[message_id]
 
-    async def _answer(self, request: web.Request) -> web.Response:
+    async def _answer(self, request: web.Request) -> web.StreamResponse:
         tail = request.match_info["tail"]
         raw = await request.read()
         body = json.loads(raw) if raw else None
         self.asked.append(Asked(request.method, tail, body))
+        if tail in self.holds:
+            await self.holds[tail].wait()
+        if tail in self.stalls:
+            slow = web.StreamResponse(headers={"Content-Type": "application/json"})
+            await slow.prepare(request)
+            await slow.write(b"{")
+            await self.stalls[tail].wait()
+            await slow.write(b"}")
+            return slow
+        if self.first.get(tail):
+            return self.first[tail].pop(0)
         if request.headers.get("Authorization") != f"Bot {self.token}":
             return _json({"message": "401: Unauthorized", "code": 0}, 401)
         if tail in self.refuses:
@@ -133,6 +151,9 @@ class DiscordApi:
 
     def _about(self, method: str, path: list[str], body: dict[str, Any]) -> web.Response:
         match path:
+            case ["applications", _, "commands"]:
+                # The slash commands a bot has when it starts, and it was given none here.
+                return _json([])
             case ["guilds", guild_id] if int(guild_id) in self.guilds:
                 return _json({"id": guild_id, "name": "a server", "owner_id": "2"})
             case ["channels", channel_id] if int(channel_id) in self.channels:
@@ -184,12 +205,32 @@ def _application() -> dict[str, Any]:
     }
 
 
-def _json(payload: object, status: int = 200) -> web.Response:
+def _json(
+    payload: object, status: int = 200, headers: Mapping[str, str] | None = None
+) -> web.Response:
     """discord.py reads a body as JSON only when its content type is exactly this, no charset."""
     return web.Response(
         body=json.dumps(payload).encode(),
         status=status,
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", **(headers or {})},
+    )
+
+
+def answering(status: int, **headers: str) -> web.Response:
+    """A plain answer with this status, and with each header named as `x_ratelimit_scope` is."""
+    return _json(
+        {"message": "said so", "code": 0},
+        status,
+        {name.replace("_", "-"): value for name, value in headers.items()},
+    )
+
+
+def limited(wait: float, *, scope: str = "user") -> web.Response:
+    """A 429 as Discord gives one. The `Via` is its proxy's, and a Cloudflare ban has none."""
+    return _json(
+        {"message": "limited", "retry_after": wait, "global": scope == "global"},
+        429,
+        {"Via": "1.1 google", "Retry-After": f"{wait:g}", "X-RateLimit-Scope": scope},
     )
 
 

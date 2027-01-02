@@ -40,7 +40,8 @@ import hmac
 import logging
 import re
 import secrets
-from collections.abc import Callable, Collection
+import time
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import NoReturn, Protocol
@@ -49,6 +50,7 @@ from urllib.parse import quote
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from shannon import metrics
 from shannon.db.stores.identities import (
     IdentityVerificationStore,
     PendingLink,
@@ -57,6 +59,7 @@ from shannon.db.stores.identities import (
     VerifiedIdentityStore,
 )
 from shannon.db.stores.repositories import RepositoryStore
+from shannon.discord_bot import observing as discord_observing
 from shannon.discord_bot.errors import DiscordGatewayError
 from shannon.discord_bot.roles import CommandRole
 from shannon.domain.board import ChosenBoard, board_owner
@@ -64,10 +67,10 @@ from shannon.domain.enums import VerificationPurpose
 from shannon.domain.errors import ShannonError
 from shannon.github.answers import outcome_of
 from shannon.github.errors import GitHubError
-from shannon.github.observing import observed
+from shannon.github.observing import observed, without_an_answer
 from shannon.github.responses import json_object
 from shannon.github.transport import DEFAULT_BASE_URL, github_headers
-from shannon.metrics import Credential, Operation, Outcome
+from shannon.metrics import Credential, DiscordOperation, Operation, Outcome
 from shannon.services.boards import BoardLink
 
 logger = logging.getLogger(__name__)
@@ -939,15 +942,17 @@ class GitHubIdentityVerification:
         and the page in front of them should say what to do next, which is try again.
         """
         try:
-            response = await self._http.post(
-                DISCORD_TOKEN,
-                data={
-                    "grant_type": "authorization_code",
-                    "code": code,
-                    "redirect_uri": self.discord_callback_url(),
-                },
-                auth=(self._discord.client_id, self._discord.client_secret),
-                headers={"Accept": "application/json"},
+            response = await _asked_of_discord(
+                self._http.post(
+                    DISCORD_TOKEN,
+                    data={
+                        "grant_type": "authorization_code",
+                        "code": code,
+                        "redirect_uri": self.discord_callback_url(),
+                    },
+                    auth=(self._discord.client_id, self._discord.client_secret),
+                    headers={"Accept": "application/json"},
+                )
             )
             payload = json_object(response)
             token = payload.get("access_token")
@@ -956,9 +961,8 @@ class GitHubIdentityVerification:
                     "the discord oauth exchange failed: %s", payload.get("error") or "no token"
                 )
                 raise VerificationError(DISCORD_REFUSED)
-            me = json_object(
-                await self._http.get(DISCORD_ME, headers={"Authorization": f"Bearer {token}"})
-            )
+            asked = self._http.get(DISCORD_ME, headers={"Authorization": f"Bearer {token}"})
+            me = json_object(await _asked_of_discord(asked))
         except httpx.HTTPError as unreachable:
             logger.warning(
                 "discord could not be reached for a sign-in: %s", type(unreachable).__name__
@@ -989,6 +993,24 @@ class GitHubIdentityVerification:
         if not isinstance(login, str) or not login or not isinstance(github_user_id, int):
             raise VerificationError(GITHUB_SILENT)
         return login, github_user_id
+
+
+async def _asked_of_discord(sent: Awaitable[httpx.Response]) -> httpx.Response:
+    """Count a request to Discord that goes out through this client instead of discord.py's."""
+    started = time.monotonic()
+
+    def ended(outcome: Outcome) -> None:
+        metrics.recorder.discord_request(
+            DiscordOperation.MEMBER_SIGN_IN, outcome, seconds=time.monotonic() - started
+        )
+
+    try:
+        response = await sent
+    except BaseException as error:
+        ended(without_an_answer(error))
+        raise
+    ended(discord_observing.outcome_of(response.status_code))
+    return response
 
 
 def _how_the_exchange_ended(response: httpx.Response) -> Outcome:

@@ -36,7 +36,7 @@ async def observed(
     try:
         response = await answer
     except BaseException as error:
-        _count(operation, credential, _without_an_answer(error), started)
+        _count(operation, credential, without_an_answer(error), started)
         raise
     ended = outcome(response)
     _count(operation, credential, ended, started)
@@ -63,7 +63,8 @@ def _count(operation: Operation, credential: Credential, outcome: Outcome, start
     )
 
 
-def _without_an_answer(error: BaseException) -> Outcome:
+def without_an_answer(error: BaseException) -> Outcome:
+    """How a request ended that never got one."""
     if isinstance(error, asyncio.CancelledError):
         return Outcome.CANCELLED
     # The second is a read cut off by `reads_cut_off_after`, which says it in this project's words.
