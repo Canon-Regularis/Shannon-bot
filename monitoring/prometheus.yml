@@ -1,0 +1,33 @@
+# What the optional Prometheus in compose.prod.yaml reads, and how often. Issue #218.
+#
+# It reads the numbers each process keeps about itself, at /metrics, and checks the rules in rules/
+# against them. It tells nobody: an alert that fires is read on the server. docs/recovery.md,
+# section 3, has the command.
+
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+
+# Whichever of the two is reached first. At this size the days are.
+storage:
+  tsdb:
+    retention:
+      time: 15d
+      size: 512MB
+
+rule_files:
+  - rules/*.yml
+
+scrape_configs:
+  # The main process. By name, so its series carry on when a deploy replaces the container.
+  - job_name: shannon
+    static_configs:
+      - targets: ["app:8000"]
+
+  # The worker processes, as many as SHANNON_WORKERS says and none by default. Docker answers the
+  # service's name with the address of each.
+  - job_name: shannon-worker
+    dns_sd_configs:
+      - names: [worker]
+        type: A
+        port: 8000

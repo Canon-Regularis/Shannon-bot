@@ -88,7 +88,7 @@ services:
   # would act on every command. ARCHITECTURE.md, "More than one process", has the difference (#215).
   #
   # The same image, settings and limits as `app`, which a test holds this to. Its health check is
-  # the image's own: a worker answers `/health` too. Nothing else reaches it, so Caddy does not.
+  # the image's own: a worker answers `/health` too. Caddy does not reach it; only Prometheus does.
   worker:
     image: ghcr.io/canon-regularis/shannon-bot:${SHANNON_IMAGE_TAG:-edge}
     command: ["python", "-m", "shannon.worker"]
@@ -128,7 +128,29 @@ services:
       - app
     restart: unless-stopped
 
+  # Reads each process's numbers and checks the alert rules in monitoring/ against them (#218).
+  # Off unless .env says `COMPOSE_PROFILES=monitoring`, because it takes memory a small server may
+  # not have. The README, "Metrics", has how to turn it on and off.
+  prometheus:
+    # A long-term release. CI checks the rules with this same image, and reads its tag from here.
+    image: prom/prometheus:v3.13.7
+    profiles: [monitoring]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      # A rule changed by hand counts without a restart. A deploy makes a new container anyway.
+      - --config.auto-reload
+    volumes:
+      # The directory rather than each file, for the reason given at the top about the Caddyfile.
+      - ./monitoring:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    mem_limit: 256m
+    # No `ports`: it has no login. Ask it through `docker compose exec`, as docs/recovery.md does.
+    # And no `depends_on`: it has to be up to say that the app is not.
+    restart: unless-stopped
+
 volumes:
   shannon-pgdata:
   caddy-data:
   caddy-config:
+  prometheus-data:

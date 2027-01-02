@@ -149,6 +149,19 @@ jobs:
       - name: Import layers
         run: uv run lint-imports
 
+      # The alert rules, run against hours of made-up numbers (#218). By the image a server would
+      # run them with, whose tag is read from the stack file so that there is one place to change it.
+      - name: Alert rules
+        run: |
+          image="$(grep -o 'prom/prometheus:[^ ]*' compose.prod.yaml)"
+          promtool() {
+            docker run --rm -v "$PWD/monitoring:/etc/prometheus:ro" --entrypoint promtool "$image" "$@"
+          }
+          promtool check config /etc/prometheus/prometheus.yml
+          for tests in monitoring/tests/*.yml; do
+            promtool test rules "/etc/prometheus/tests/${tests##*/}"
+          done
+
   test:
     name: Tests (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
