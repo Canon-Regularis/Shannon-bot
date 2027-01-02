@@ -7,8 +7,10 @@ from collections.abc import Iterator
 import pytest
 from hypothesis import settings
 
+from shannon import metrics
 from shannon.config import Settings
 from tests.fakes.threads import FakeThreadGateway
+from tests.support.numbers import Numbers
 
 # Hypothesis fails an example that runs longer than its deadline. That measures the machine
 # rather than the property: the first call into a module pays for importing it, and this shares
@@ -37,6 +39,14 @@ def _settings_without_a_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
     an unrelated test go red.
     """
     monkeypatch.setitem(Settings.model_config, "env_file", None)
+
+
+@pytest.fixture
+def numbers(monkeypatch: pytest.MonkeyPatch) -> Numbers:
+    """This process's metrics, started again from 0 for one test."""
+    fresh = metrics.Recorder()
+    monkeypatch.setattr(metrics, "recorder", fresh)
+    return Numbers(fresh)
 
 
 @pytest.fixture(autouse=True)
