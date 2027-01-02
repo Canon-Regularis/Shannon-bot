@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncGenerator, AsyncIterator, Generator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Generator, Mapping
 from contextvars import ContextVar
 from typing import Protocol
 
@@ -32,8 +32,9 @@ from shannon.github.errors import (
     GitHubRefusedError,
     GitHubUnavailableError,
 )
+from shannon.github.observing import observed
 from shannon.github.paging import PagedRead
-from shannon.metrics import Operation, Outcome
+from shannon.metrics import Credential, Operation, Outcome
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +100,11 @@ async def cut_off() -> AsyncGenerator[None]:
             yield
     except TimeoutError as exc:
         raise GitHubUnavailableError("GitHub did not answer in the time this read had") from exc
+
+
+async def in_the_time_left(answer: Awaitable[httpx.Response]) -> httpx.Response:
+    async with cut_off():
+        return await answer
 
 
 @contextlib.asynccontextmanager
@@ -360,17 +366,20 @@ class GitHubTransport:
         `repositories.repo_name` until an item webhook arrives.
         """
         try:
-            headers = await self._authorization(owner, token)
-            response = await self._client.request(
-                method, path, follow_redirects=False, headers=headers, json=json
-            )
+            credential, headers = await self._authorization(owner, token)
+
+            def request(to: str) -> Awaitable[httpx.Response]:
+                sent = self._client.request(
+                    method, to, follow_redirects=False, headers=headers, json=json
+                )
+                return observed(operation, credential, sent)
+
+            response = await request(path)
             for _ in range(MAX_WRITE_REDIRECTS):
                 if not response.is_redirect:
                     break
                 path = _redirect_target(response, path)
-                response = await self._client.request(
-                    method, path, follow_redirects=False, headers=headers, json=json
-                )
+                response = await request(path)
         except httpx.HTTPError as exc:
             raise unreachable(exc) from exc
 
@@ -396,14 +405,18 @@ class GitHubTransport:
         catches `GitHubError`, while every other read filed the same failure as an outage.
         """
         try:
-            headers = {**await self._authorization(owner, token), **(extra_headers or {})}
-            async with cut_off():
-                return await self._client.get(url, params=params, headers=headers)
+            # Before the request is timed: a token minted here is a request of its own.
+            credential, authorization = await self._authorization(owner, token)
+            headers = {**authorization, **(extra_headers or {})}
+            sent = self._client.get(url, params=params, headers=headers)
+            return await observed(operation, credential, in_the_time_left(sent))
         except httpx.HTTPError as exc:
             raise unreachable(exc) from exc
 
-    async def _authorization(self, owner: str, token: str = "") -> dict[str, str]:
-        """The credential for calls about one account, or nothing at all.
+    async def _authorization(
+        self, owner: str, token: str = ""
+    ) -> tuple[Credential, dict[str, str]]:
+        """The credential for calls about one account, or nothing at all, and what kind it is.
 
         Nothing rather than an empty bearer: `Bearer ` is malformed and GitHub answers 401,
         where no header at all is anonymous and public endpoints answer. An empty owner means
@@ -417,11 +430,13 @@ class GitHubTransport:
         still asks `token_for`, which answers with an installation and knows nothing about people.
         """
         if token:
-            return {"Authorization": f"Bearer {token}"}
+            return Credential.USER, {"Authorization": f"Bearer {token}"}
         if self._tokens is None or not owner:
-            return {}
+            return Credential.ANONYMOUS, {}
         resolved = await self._tokens.token_for(owner)
-        return {"Authorization": f"Bearer {resolved}"} if resolved else {}
+        if not resolved:
+            return Credential.ANONYMOUS, {}
+        return Credential.INSTALLATION, {"Authorization": f"Bearer {resolved}"}
 
 
 def github_headers() -> dict[str, str]:

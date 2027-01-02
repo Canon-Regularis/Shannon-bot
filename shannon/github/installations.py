@@ -27,14 +27,15 @@ from shannon.github.errors import (
     GitHubUnavailableError,
 )
 from shannon.github.mapping import parse_timestamp
+from shannon.github.observing import observed
 from shannon.github.responses import json_object
 from shannon.github.transport import (
-    cut_off,
     github_headers,
     holding,
+    in_the_time_left,
     unreachable,
 )
-from shannon.metrics import Operation, Outcome
+from shannon.metrics import Credential, Operation, Outcome
 
 logger = logging.getLogger(__name__)
 
@@ -426,8 +427,8 @@ class InstallationTokens:
         """
         headers = {**github_headers(), "Authorization": f"Bearer {jwt}"}
         try:
-            async with cut_off():
-                return await self._http.request(method, url, params=params, headers=headers)
+            sent = self._http.request(method, url, params=params, headers=headers)
+            return await observed(operation, Credential.APP, in_the_time_left(sent))
         except httpx.HTTPError as exc:
             raise unreachable(exc) from exc
 
