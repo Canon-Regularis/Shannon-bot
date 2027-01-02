@@ -180,6 +180,26 @@ docker compose -f compose.prod.yaml logs --no-log-prefix app worker \
 | `... was no longer held by this worker ...` | It took longer than the lease, so another worker may do it again |
 | `giving up on delivery ...`, `... cannot be handled ...` | It failed for good. The line says why |
 
+**The numbers** each process keeps ([what they are](../README.md#metrics)). Caddy does not serve
+them, so ask from inside the container. For a worker, put `--index 1 worker` in place of `app`:
+
+```sh
+docker compose -f compose.prod.yaml exec app python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/metrics').read().decode())" | grep ^shannon_
+```
+
+**Alerts**, if the optional Prometheus is on. No lines means that none is firing:
+
+```sh
+docker compose -f compose.prod.yaml exec prometheus promtool query instant http://localhost:9090 'ALERTS{alertstate="firing"}'
+```
+
+| Alert | What it means | What to do |
+| --- | --- | --- |
+| `GitHubBudgetNearlySpent` | Less than a tenth of an hourly budget has been left for 10 minutes | See [scenario F](#f-github-or-discord-outage) |
+| `GitHubBlocked` | GitHub asked for a wait, and it is still running after 5 minutes | See [scenario F](#f-github-or-discord-outage) |
+| `GitHubLimitsKeepComing` | GitHub has gone on asking for short waits for half an hour | See [scenario F](#f-github-or-discord-outage) |
+| `ShannonNumbersMissing` | The main process has not answered for 5 minutes | Look at `/health` and the log. Until it answers, the other alerts see only the worker processes, if there are any |
+
 **Deploy and roll back**, as described in [scripts/README.md](../scripts/README.md):
 
 ```sh
@@ -376,9 +396,10 @@ directory, so they survive. What is gone is `.env`, the clone, and `.deploy-prev
    docker inspect shannon-app-1 --format '{{range .Config.Env}}{{println .}}{{end}}'
    ```
 
-   Keep the `SHANNON_*` and `POSTGRES_*` lines and `ACME_EMAIL`. Drop the ones the image or compose
-   set rather than `.env`: `SHANNON_BUILD`, `SHANNON_DATABASE_URL`, `SHANNON_API_HOST`,
-   `SHANNON_API_PORT`, and the system lines (`PATH`, `LANG`, `GPG_KEY`, `PYTHON*`).
+   Keep the `SHANNON_*` and `POSTGRES_*` lines, `ACME_EMAIL` and `COMPOSE_PROFILES`. Drop the ones
+   the image or compose set rather than `.env`: `SHANNON_BUILD`, `SHANNON_DATABASE_URL`,
+   `SHANNON_API_HOST`, `SHANNON_API_PORT`, and the system lines (`PATH`, `LANG`, `GPG_KEY`,
+   `PYTHON*`).
 3. **[manual]** Clone again into a directory named `shannon`:
    `git clone https://github.com/Canon-Regularis/Shannon-bot.git /opt/shannon`.
 4. **[manual]** Write `.env` from step 2, or from your records. `POSTGRES_USER` and
@@ -802,6 +823,34 @@ unhealthy (`bot: false`) for the whole outage, and the hourly check opens an iss
    **Reminders that came due in an outage longer than about 2 hours are lost.** The sender tries a
    reminder every 5 minutes, 24 times, then drops it, and `SHANNON_WORKER_MAX_ATTEMPTS` does not
    change that. Tell the people in each server.
+
+**GitHub is limiting the bot.** Deliveries, boards and transcripts that need GitHub are put off
+until the wait is over, then carry on **[auto]**. None is lost in a wait of up to an hour, which is
+the longest GitHub asks for when a budget is spent. A comment or a review waits 30 minutes at most,
+and is then posted with less detail. A slash command is not put off: it says when to try again.
+
+1. **[manual]** See who is limited and until when. `primary` is the hourly budget, and `secondary`
+   is asking too fast. The second command turns the time from the first into a date:
+
+   ```sh
+   docker compose -f compose.prod.yaml exec app python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/metrics').read().decode())" | grep -E '^shannon_github_(rate|blocked)'
+   date -d "@$(printf '%.0f' <number>)"
+   ```
+
+2. **[manual]** Find what was being asked for:
+
+   ```sh
+   docker compose -f compose.prod.yaml logs --no-log-prefix app worker | grep "rate limit was reached"
+   ```
+
+   A line written during a delivery has its `delivery_id`. Follow it as in
+   [section 3](#3-how-to-reach-things). Lines about boards, transcripts and slash commands have
+   none.
+3. **[manual]** Do not restart the bot to get past it. The limit is GitHub's, and a restart asks for
+   more.
+4. **[manual]** As `user`, it is the budget of one person who linked a board, and their other tools
+   spend it too. Ask them. As `installation`, look for the repository that is busy in the log, and
+   wait.
 
 **GitHub is down.** Webhooks stop arriving, because GitHub sends them.
 
