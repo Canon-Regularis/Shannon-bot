@@ -44,6 +44,7 @@ from shannon.github import mapping
 from shannon.github.errors import GitHubNotFoundError, GitHubUnavailableError
 from shannon.github.people import NO_ACCESS, Standing
 from shannon.github.transport import DEFAULT_BASE_URL, GitHubTransport, SuppliesTokens
+from shannon.metrics import Operation
 
 logger = logging.getLogger(__name__)
 
@@ -304,7 +305,7 @@ class HttpGitHubClient:
         await self.aclose()
 
     async def get_repository(self, owner: str, name: str) -> RepositorySnapshot:
-        payload = await self._get(_repository(owner, name), owner)
+        payload = await self._get(_repository(owner, name), owner, operation=Operation.REPOSITORY)
         snapshot = mapping.repository(payload)
         if snapshot is None:
             raise GitHubUnavailableError(
@@ -321,7 +322,7 @@ class HttpGitHubClient:
         becomes None, because anything else leaves a person who can be told to try again.
         """
         try:
-            payload = await self._get(f"/users/{quote(login, safe='')}")
+            payload = await self._get(f"/users/{quote(login, safe='')}", operation=Operation.PEOPLE)
         except GitHubNotFoundError:
             return None
         found = payload.get("id")
@@ -345,7 +346,7 @@ class HttpGitHubClient:
         token, and the call goes out anonymous as before.
         """
         try:
-            payload = await self._get(f"/user/{account_id}", owner)
+            payload = await self._get(f"/user/{account_id}", owner, operation=Operation.PEOPLE)
         except GitHubNotFoundError:
             return None
         found = payload.get("login")
@@ -365,7 +366,7 @@ class HttpGitHubClient:
         """
         path = f"{_repository(owner, name)}/compare/{quote(base, safe='')}...{quote(head, safe='')}"
         try:
-            payload = await self._get(path, owner)
+            payload = await self._get(path, owner, operation=Operation.COMMITS)
         except GitHubNotFoundError:
             logger.info("GitHub has no compare for %s/%s %s...%s", owner, name, base, head)
             return None
@@ -379,7 +380,7 @@ class HttpGitHubClient:
         """
         path = f"{_repository(owner, name)}/commits/{quote(sha, safe='')}"
         try:
-            payload = await self._get(path, owner)
+            payload = await self._get(path, owner, operation=Operation.COMMITS)
         except GitHubNotFoundError:
             logger.info("GitHub has no commit %s on %s/%s", sha, owner, name)
             return None
@@ -397,7 +398,11 @@ class HttpGitHubClient:
         path = f"{_repository(owner, name)}/commits/{quote(sha, safe='')}/check-runs"
         try:
             async for body in self._transport.get_pages(
-                path, owner=owner, filter="latest", per_page=LIST_PAGE_SIZE
+                path,
+                operation=Operation.COMMITS,
+                owner=owner,
+                filter="latest",
+                per_page=LIST_PAGE_SIZE,
             ):
                 found.extend(mapping.check_runs(body))
         except GitHubNotFoundError:
@@ -430,7 +435,9 @@ class HttpGitHubClient:
         found: list[CommitRef] = []
         path = f"{_repository(owner, name)}/pulls/{number}/commits"
         try:
-            async for body in self._transport.get_pages(path, owner=owner, per_page=LIST_PAGE_SIZE):
+            async for body in self._transport.get_pages(
+                path, operation=Operation.COMMITS, owner=owner, per_page=LIST_PAGE_SIZE
+            ):
                 for row in body if is_json_list(body) else []:
                     commit = mapping.commit_ref(row)
                     if commit is not None:
@@ -465,6 +472,7 @@ class HttpGitHubClient:
         try:
             body = await self._transport.read_json(
                 endpoint,
+                operation=Operation.COMMITS,
                 query={"sha": sha, "path": file_path, "per_page": LIST_PAGE_SIZE},
                 owner=owner,
             )
@@ -489,7 +497,10 @@ class HttpGitHubClient:
         endpoint = f"{_repository(owner, name)}/stacks/{number}"
         try:
             body = await self._transport.read_json(
-                endpoint, owner=owner, headers={"X-GitHub-Api-Version": STACKS_API_VERSION}
+                endpoint,
+                operation=Operation.ITEM_READ,
+                owner=owner,
+                headers={"X-GitHub-Api-Version": STACKS_API_VERSION},
             )
         except GitHubNotFoundError:
             logger.info("GitHub has no stack %s on %s/%s", number, owner, name)
@@ -502,7 +513,9 @@ class HttpGitHubClient:
         return found
 
     async def get_pull_request(self, owner: str, name: str, number: int) -> PullRequestSnapshot:
-        payload = await self._get(f"{_repository(owner, name)}/pulls/{number}", owner)
+        payload = await self._get(
+            f"{_repository(owner, name)}/pulls/{number}", owner, operation=Operation.ITEM_READ
+        )
 
         # The PR response embeds its own repository under base.repo, which saves a second call.
         base = payload.get("base")
@@ -518,7 +531,9 @@ class HttpGitHubClient:
         return snapshot
 
     async def get_issue(self, owner: str, name: str, number: int) -> IssueSnapshot:
-        payload = await self._get(f"{_repository(owner, name)}/issues/{number}", owner)
+        payload = await self._get(
+            f"{_repository(owner, name)}/issues/{number}", owner, operation=Operation.ITEM_READ
+        )
 
         # GitHub serves pull requests from this endpoint as well, so a number that turns out to
         # be a pull request is reported as no such issue rather than tracked as one.
@@ -578,6 +593,7 @@ class HttpGitHubClient:
         found: dict[int, _Item] = {}
         async for body in self._transport.get_pages(
             path,
+            operation=Operation.ITEM_READ,
             owner=repository.owner,
             state="open",
             per_page=LIST_PAGE_SIZE,
@@ -617,7 +633,7 @@ class HttpGitHubClient:
         """
         path = f"{_repository(owner, name)}/collaborators/{quote(login, safe='')}/permission"
         try:
-            payload = await self._get(path, owner)
+            payload = await self._get(path, owner, operation=Operation.PEOPLE)
         except GitHubNotFoundError:
             return Standing(NO_ACCESS, None)
 
@@ -643,7 +659,9 @@ class HttpGitHubClient:
         is one command to run again.
         """
         try:
-            payload = await self._get(f"/users/{quote(owner, safe='')}", owner)
+            payload = await self._get(
+                f"/users/{quote(owner, safe='')}", owner, operation=Operation.PEOPLE
+            )
         except GitHubNotFoundError:
             return False
         return payload.get("type") == "Organization"
@@ -659,6 +677,7 @@ class HttpGitHubClient:
             "POST",
             f"{_repository(owner, name)}/issues/{number}/comments",
             owner,
+            operation=Operation.ITEM_WRITE,
             json={"body": body},
         )
 
@@ -674,6 +693,7 @@ class HttpGitHubClient:
             "POST",
             f"{_repository(owner, name)}/issues/{number}/labels",
             owner,
+            operation=Operation.ITEM_WRITE,
             json={"labels": [label]},
         )
 
@@ -688,7 +708,7 @@ class HttpGitHubClient:
         """
         path = f"{_repository(owner, name)}/issues/{number}/labels/{quote(label, safe='')}"
         with contextlib.suppress(GitHubNotFoundError):
-            await self._transport.send("DELETE", path, owner)
+            await self._transport.send("DELETE", path, owner, operation=Operation.ITEM_WRITE)
 
     async def request_reviewers(
         self, owner: str, name: str, number: int, logins: Sequence[str]
@@ -703,6 +723,7 @@ class HttpGitHubClient:
             "POST",
             f"{_repository(owner, name)}/pulls/{number}/requested_reviewers",
             owner,
+            operation=Operation.ITEM_WRITE,
             json={"reviewers": list(logins)},
         )
 
@@ -715,6 +736,7 @@ class HttpGitHubClient:
                 "DELETE",
                 f"{_repository(owner, name)}/pulls/{number}/requested_reviewers",
                 owner,
+                operation=Operation.ITEM_WRITE,
                 json={"reviewers": list(logins)},
             )
 
@@ -730,6 +752,7 @@ class HttpGitHubClient:
             "POST",
             f"{_repository(owner, name)}/issues/{number}/assignees",
             owner,
+            operation=Operation.ITEM_WRITE,
             json={"assignees": list(logins)},
         )
 
@@ -742,6 +765,7 @@ class HttpGitHubClient:
                 "DELETE",
                 f"{_repository(owner, name)}/issues/{number}/assignees",
                 owner,
+                operation=Operation.ITEM_WRITE,
                 json={"assignees": list(logins)},
             )
 
@@ -753,7 +777,7 @@ class HttpGitHubClient:
         """
         path = f"{_repository(owner, name)}/assignees/{quote(login, safe='')}"
         try:
-            await self._transport.send("GET", path, owner)
+            await self._transport.send("GET", path, owner, operation=Operation.PEOPLE)
         except GitHubNotFoundError:
             return False
         return True
@@ -767,7 +791,10 @@ class HttpGitHubClient:
         """
         found: list[str] = []
         async for body in self._transport.get_pages(
-            f"{_repository(owner, name)}/labels", owner=owner, per_page=LIST_PAGE_SIZE
+            f"{_repository(owner, name)}/labels",
+            operation=Operation.LABELS,
+            owner=owner,
+            per_page=LIST_PAGE_SIZE,
         ):
             for row in body if is_json_list(body) else []:
                 label = row.get("name") if is_json_object(row) else None
@@ -784,7 +811,10 @@ class HttpGitHubClient:
         """
         found: dict[str, str] = {}
         async for body in self._transport.get_pages(
-            f"{_repository(owner, name)}/labels", owner=owner, per_page=LIST_PAGE_SIZE
+            f"{_repository(owner, name)}/labels",
+            operation=Operation.LABELS,
+            owner=owner,
+            per_page=LIST_PAGE_SIZE,
         ):
             for row in body if is_json_list(body) else []:
                 if not is_json_object(row):
@@ -804,6 +834,7 @@ class HttpGitHubClient:
             "POST",
             f"{_repository(owner, name)}/labels",
             owner,
+            operation=Operation.LABELS,
             json={"name": label, "color": colour},
         )
 
@@ -819,6 +850,7 @@ class HttpGitHubClient:
             "PATCH",
             f"{_repository(owner, name)}/labels/{quote(label, safe='')}",
             owner,
+            operation=Operation.LABELS,
             json={"new_name": new_name, "color": colour},
         )
 
@@ -842,7 +874,7 @@ class HttpGitHubClient:
         path = f"{_repository(repository.owner, repository.name)}/pulls/{number}/reviews"
         try:
             async for body in self._transport.get_pages(
-                path, owner=repository.owner, per_page=LIST_PAGE_SIZE
+                path, operation=Operation.ITEM_READ, owner=repository.owner, per_page=LIST_PAGE_SIZE
             ):
                 for row in body if is_json_list(body) else []:
                     review = mapping.review(row, repository, item_number=number)
@@ -871,7 +903,7 @@ class HttpGitHubClient:
         path = f"{_repository(repository.owner, repository.name)}/issues/{number}/events"
         try:
             async for body in self._transport.get_pages(
-                path, owner=repository.owner, per_page=LIST_PAGE_SIZE
+                path, operation=Operation.ITEM_READ, owner=repository.owner, per_page=LIST_PAGE_SIZE
             ):
                 for row in body if is_json_list(body) else []:
                     dismissal = mapping.dismissal(row)
@@ -902,7 +934,7 @@ class HttpGitHubClient:
         path = f"{_repository(repository.owner, repository.name)}/pulls/{number}/comments"
         try:
             async for body in self._transport.get_pages(
-                path, owner=repository.owner, per_page=LIST_PAGE_SIZE
+                path, operation=Operation.ITEM_READ, owner=repository.owner, per_page=LIST_PAGE_SIZE
             ):
                 for row in body if is_json_list(body) else []:
                     comment = mapping.review_comment(row, repository, item_number=number)
@@ -914,9 +946,9 @@ class HttpGitHubClient:
             return None
         return found
 
-    async def _get(self, path: str, owner: str = "") -> JsonObject:
+    async def _get(self, path: str, owner: str = "", *, operation: Operation) -> JsonObject:
         """`get_json` for an endpoint that answers with one object, refusing any other shape."""
-        payload = await self._transport.get_json(path, owner=owner)
+        payload = await self._transport.get_json(path, operation=operation, owner=owner)
         if not is_json_object(payload):
             raise GitHubUnavailableError(f"GitHub returned an unexpected body for {path}")
         return payload

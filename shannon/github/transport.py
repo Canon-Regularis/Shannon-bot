@@ -33,7 +33,7 @@ from shannon.github.errors import (
     GitHubUnavailableError,
 )
 from shannon.github.paging import PagedRead
-from shannon.metrics import Outcome
+from shannon.metrics import Operation, Outcome
 
 logger = logging.getLogger(__name__)
 
@@ -153,19 +153,28 @@ class GitHubTransport:
         await self.aclose()
 
     async def get_json(
-        self, path: str, *, owner: str = "", token: str = "", **params: str | int
+        self,
+        path: str,
+        *,
+        operation: Operation,
+        owner: str = "",
+        token: str = "",
+        **params: str | int,
     ) -> object:
         """Whatever GitHub answers at a path, list or object alike.
 
         The project endpoints are parsed by a module that checks every field it touches, so
         this hands the body over as it came.
         """
-        return await self.read_json(path, query=params or None, owner=owner, token=token)
+        return await self.read_json(
+            path, operation=operation, query=params or None, owner=owner, token=token
+        )
 
     async def read_json(
         self,
         path: str,
         *,
+        operation: Operation,
         query: Mapping[str, str | int] | None = None,
         owner: str = "",
         token: str = "",
@@ -182,13 +191,24 @@ class GitHubTransport:
         one read forward does not move them all. Issue #289.
         """
         response = await self._fetch(
-            path, owner=owner, token=token, params=query, extra_headers=headers
+            path,
+            operation=operation,
+            owner=owner,
+            token=token,
+            params=query,
+            extra_headers=headers,
         )
         _raise_for_status(response, path)
         return _json_body(response, path)
 
     async def get_pages(
-        self, path: str, *, owner: str = "", token: str = "", **params: str | int
+        self,
+        path: str,
+        *,
+        operation: Operation,
+        owner: str = "",
+        token: str = "",
+        **params: str | int,
     ) -> AsyncIterator[object]:
         """Every page of a list endpoint, following GitHub's own Link header.
 
@@ -204,7 +224,9 @@ class GitHubTransport:
         for _ in range(MAX_PAGES):
             if url is None:
                 return
-            response = await self._fetch(url, owner=owner, token=token, params=params or None)
+            response = await self._fetch(
+                url, operation=operation, owner=owner, token=token, params=params or None
+            )
             _raise_for_status(response, path)
             yield _json_body(response, path)
 
@@ -229,6 +251,7 @@ class GitHubTransport:
         self,
         path: str,
         *,
+        operation: Operation,
         etag: str | None = None,
         owner: str = "",
         token: str = "",
@@ -252,6 +275,7 @@ class GitHubTransport:
         """
         response = await self._fetch(
             path,
+            operation=operation,
             owner=owner,
             token=token,
             params=params or None,
@@ -276,7 +300,7 @@ class GitHubTransport:
         for _ in range(MAX_PAGES - 1):
             if url is None:
                 break
-            response = await self._fetch(url, owner=owner, token=token)
+            response = await self._fetch(url, operation=operation, owner=owner, token=token)
             _raise_for_status(response, path)
             pages.append(_json_body(response, path))
             url = _next_url(response)
@@ -291,7 +315,9 @@ class GitHubTransport:
         # a validator that covers one page of several covers nothing. See `PagedRead`.
         return PagedRead(etag=None if paged else validator, pages=tuple(pages))
 
-    async def patch_json(self, path: str, *, owner: str, token: str = "", json: JsonObject) -> None:
+    async def patch_json(
+        self, path: str, *, operation: Operation, owner: str, token: str = "", json: JsonObject
+    ) -> None:
         """Send JSON at a path with PATCH, for the one caller that writes to a board.
 
         Over `send` like every other write here, which is what gets the three things a naive
@@ -302,7 +328,7 @@ class GitHubTransport:
 
         The board's writer is `without_tokens`, so the credential is the one it is handed or none.
         """
-        await self.send("PATCH", path, owner, token=token, json=json)
+        await self.send("PATCH", path, owner, operation=operation, token=token, json=json)
 
     def without_tokens(self) -> GitHubTransport:
         """This transport's connection, carrying no credential but the one each call is handed.
@@ -322,6 +348,7 @@ class GitHubTransport:
         owner: str = "",
         token: str = "",
         *,
+        operation: Operation,
         json: JsonObject | None = None,
     ) -> None:
         """A write, whose answer is only ever whether it worked.
@@ -355,6 +382,7 @@ class GitHubTransport:
         self,
         url: str,
         *,
+        operation: Operation,
         owner: str,
         token: str,
         params: Mapping[str, str | int] | None = None,

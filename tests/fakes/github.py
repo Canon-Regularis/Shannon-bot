@@ -24,6 +24,7 @@ from shannon.domain.stacks import StackSnapshot
 from shannon.github.errors import GitHubNotFoundError, GitHubRefusedError
 from shannon.github.paging import PagedRead
 from shannon.github.people import NO_ACCESS, Standing
+from shannon.metrics import Operation
 
 # The same shape the real client uses, so one helper answers for both stores.
 _Item = TypeVar("_Item", PullRequestSnapshot, IssueSnapshot)
@@ -610,13 +611,25 @@ class FakeGitHubTransport:
         self.patches: list[tuple[str, str, JsonObject]] = []
 
     async def get_json(
-        self, path: str, *, owner: str = "", token: str = "", **params: str | int
+        self,
+        path: str,
+        *,
+        operation: Operation,
+        owner: str = "",
+        token: str = "",
+        **params: str | int,
     ) -> object:
         self.reads.append((path, params, token))
         return self.bodies.get(path, [])
 
     async def get_pages(
-        self, path: str, *, owner: str = "", token: str = "", **params: str | int
+        self,
+        path: str,
+        *,
+        operation: Operation,
+        owner: str = "",
+        token: str = "",
+        **params: str | int,
     ) -> AsyncIterator[object]:
         self.reads.append((path, params, token))
         yield self.bodies.get(path, [])
@@ -625,6 +638,7 @@ class FakeGitHubTransport:
         self,
         path: str,
         *,
+        operation: Operation,
         etag: str | None = None,
         owner: str = "",
         token: str = "",
@@ -640,7 +654,9 @@ class FakeGitHubTransport:
         self.reads.append((path, params, token))
         return PagedRead(etag=None, pages=(self.bodies.get(path, []),))
 
-    async def patch_json(self, path: str, *, owner: str, token: str = "", json: JsonObject) -> None:
+    async def patch_json(
+        self, path: str, *, operation: Operation, owner: str, token: str = "", json: JsonObject
+    ) -> None:
         self.patches.append((path, token, json))
 
 

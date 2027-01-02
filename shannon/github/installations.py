@@ -34,7 +34,7 @@ from shannon.github.transport import (
     holding,
     unreachable,
 )
-from shannon.metrics import Outcome
+from shannon.metrics import Operation, Outcome
 
 logger = logging.getLogger(__name__)
 
@@ -269,7 +269,9 @@ class InstallationTokens:
             if url is None:
                 return None
 
-            response = await self._request("GET", url, jwt, params=params or None)
+            response = await self._request(
+                "GET", url, jwt, operation=Operation.APP, params=params or None
+            )
             if response.status_code >= 400:
                 # Logged rather than raised, unlike `installed_on`: nobody asked this question, it
                 # is a repair attempted on the way past, and failing it should leave the caller
@@ -317,7 +319,10 @@ class InstallationTokens:
             return None
 
         response = await self._request(
-            "GET", f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/installation", jwt
+            "GET",
+            f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/installation",
+            jwt,
+            operation=Operation.APP,
         )
         if response.status_code == 404:
             return None
@@ -352,7 +357,7 @@ class InstallationTokens:
         # Neither failure is raised: the slug only makes a message more helpful, and `/register`
         # should not fail because the link could not be prettified.
         try:
-            response = await self._request("GET", "/app", jwt)
+            response = await self._request("GET", "/app", jwt, operation=Operation.APP)
         except GitHubUnavailableError as error:
             logger.warning("could not read the app's own slug: %s", error)
             return ""
@@ -374,7 +379,10 @@ class InstallationTokens:
         Raised as what it is, by `_app_refusal`.
         """
         response = await self._request(
-            "POST", f"/app/installations/{installation}/access_tokens", self.app_token()
+            "POST",
+            f"/app/installations/{installation}/access_tokens",
+            self.app_token(),
+            operation=Operation.TOKEN,
         )
         if response.status_code == 404:
             logger.info("GitHub has no installation %s for %s any more", installation, owner)
@@ -399,7 +407,13 @@ class InstallationTokens:
         return token
 
     async def _request(
-        self, method: str, url: str, jwt: str, *, params: Mapping[str, int] | None = None
+        self,
+        method: str,
+        url: str,
+        jwt: str,
+        *,
+        operation: Operation,
+        params: Mapping[str, int] | None = None,
     ) -> httpx.Response:
         """One request made as the App, with a failure to reach GitHub filed as one.
 
