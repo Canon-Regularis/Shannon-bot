@@ -46,10 +46,10 @@ API_VERSION = "2022-11-28"
 # self-referential cursor and a loop that never ends.
 MAX_PAGES = 50
 
-# How far a write will follow a redirect. GitHub answers a renamed repository with the current
-# name in one hop rather than a chain, so this is a bound on something that should not happen
-# rather than room to work in.
-MAX_WRITE_REDIRECTS = 3
+# How far a redirect followed by hand is followed. GitHub answers a renamed repository with the
+# current name in one hop rather than a chain, so this is a bound on something that should not
+# happen rather than room to work in.
+MAX_REDIRECTS = 3
 
 
 class SuppliesTokens(Protocol):
@@ -375,10 +375,10 @@ class GitHubTransport:
                 return observed(operation, credential, sent)
 
             response = await request(path)
-            for _ in range(MAX_WRITE_REDIRECTS):
+            for _ in range(MAX_REDIRECTS):
                 if not response.is_redirect:
                     break
-                path = _redirect_target(response, path)
+                path = redirect_target(response, path)
                 response = await request(path)
         except httpx.HTTPError as exc:
             raise unreachable(exc) from exc
@@ -482,8 +482,8 @@ def _refusal(response: httpx.Response, path: str) -> str:
     return words_of(response) or f"GitHub refused the request for {path}"
 
 
-def _redirect_target(response: httpx.Response, path: str) -> str:
-    """Where a redirected write goes instead, if it can go anywhere at all.
+def redirect_target(response: httpx.Response, path: str) -> str:
+    """Where a redirected request goes instead, if it can go anywhere at all.
 
     Following one by hand means deciding who the Authorization header is handed to. GitHub
     answers a rename with the same host and a new path, so anything else is refused.
