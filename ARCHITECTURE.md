@@ -682,7 +682,10 @@ new value is a series kept until the process ends, and the page has no login. So
 kind of trouble, and the log line written at the same moment names the delivery. Recording cannot
 fail: an error there would hand a finished delivery back to be done again. Each request is counted
 where it is sent ([observing.py](shannon/github/observing.py)), because an httpx hook is not told
-about one that never came back (#218).
+about one that never came back. Requests to Discord are counted in aiohttp's own trace, which
+discord.py offers a place for and which is told ([observing.py](shannon/discord_bot/observing.py)).
+discord.py also waits by itself when a limit is reached and says so nowhere, so the time a call
+spends without a request under way is measured around it (#218).
 
 **Monitoring is optional and never holds up the bot.** Prometheus takes memory a small server may
 not have, so `.env` turns it on. Docker Compose pulls every missing image before it starts anything,
@@ -754,8 +757,8 @@ were written with an LLM and nobody has agreed them yet. They are listed so you 
 later. Do not start one until it has been rewritten and agreed.
 
 - **Running it:** off-site backups (#211) and restore checks (#212).
-- **Seeing what it does:** metrics for the queue (#217) and for Discord (the rest of #218); service
-  levels, and alerts that reach somebody (#219).
+- **Seeing what it does:** metrics for the queue (#217); service levels, and alerts that reach
+  somebody (#219).
 - **Supply chain:** pin Actions to commits (#220) and image digests (#221); check provenance at
   deploy (#222); scan images (#223).
 - **Data and privacy:** write down the expand-and-contract migration rule (#224); let one person opt

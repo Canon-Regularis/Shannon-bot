@@ -869,16 +869,29 @@ reads (#218). They start at 0 when the process starts.
 | `shannon_github_rate_limit_remaining`, `shannon_github_rate_limit_limit` | `credential` | What is left of the hourly budget nearest its end, and its size. Both are absent when no budget is known |
 | `shannon_github_rate_limits_total` | `credential`, `kind` | How often GitHub asked for a wait. `kind` is `primary` (the hourly budget) or `secondary` (too fast) |
 | `shannon_github_blocked_until_timestamp_seconds` | `credential` | When the latest wait ends, in Unix time |
+| `shannon_discord_requests_total` | `operation`, `outcome` | How many requests went to Discord and how each ended |
+| `shannon_discord_request_duration_seconds` | `operation` | How long Discord took to answer |
+| `shannon_discord_rate_limit_wait_seconds` | `kind` | How often and how long requests to Discord waited, by the kinds below |
+| `shannon_discord_thread_operations_total` | `operation`, `result` | What was done to threads and channels and what became of it. `missing_permission` is for you to fix |
+| `shannon_discord_connected` | | 1 while the main process is connected to Discord, 0 while it is not. Worker processes do not have it |
+| `shannon_discord_connection_events_total` | `event` | How often that connection was `opened`, `lost` or `resumed` |
+| `shannon_command_failures_total` | `cause` | How often a slash command ended in an error, and why. `refused` is for the person who ran it to put right or try again. `unexpected` is an error the bot has no words for: a bug, or the database being away. The log has the traceback |
 | `shannon_retries_total` | `work`, `cause` | How often a delivery, a board or a transcript was put off, and why |
 
 - `credential` is who asked. `installation` and `app` are Shannon itself, so a refusal there is
   yours to fix. `user` is one person who signed in.
+- The waits for Discord are of six kinds. `route`, `shared` and `global` are requests Discord
+  refused because of a limit, with the wait it asked for. `cloudflare` is a request turned away in
+  front of Discord: it fails at once, and the time is the one asked for. In the other two the
+  request itself was not refused, and discord.py made it wait for a second or more. `held_back` is
+  the request that used up a limit. `queued` is one not sent yet: it waited behind a limit that
+  another request met, or behind a slow request.
 - No label holds a repository, a name, an id or an address. To find out which delivery a number is
   about, [search the log](docs/recovery.md#3-how-to-reach-things).
 
 Shannon works the same whether or not anything reads the numbers. The server stack has an optional
 Prometheus that does. It keeps 15 days of them and checks the alert rules in
-[monitoring/](monitoring/rules/github.yml). **It sends nobody a message**: you look on the server to
+[monitoring/rules/](monitoring/rules). **It sends nobody a message**: you look on the server to
 see which alerts are firing ([how](docs/recovery.md#3-how-to-reach-things)).
 
 **To turn it on:**
