@@ -24,7 +24,7 @@ from shannon.discord_bot.errors import (
     DiscordUnreachableError,
     SignedOutError,
 )
-from shannon.discord_bot.observing import counts_requests
+from shannon.discord_bot.observing import counts_requests, times_the_waits
 from shannon.discord_bot.threads import UNREACHABLE, DiscordThreadGateway
 from shannon.domain.text import in_one_line
 
@@ -48,6 +48,7 @@ class SignedInClient(discord.Client):
             http_trace=counts_requests(),
         )
         reopen_the_global_gate_when_cancelled(self.http)
+        times_the_waits(self.http)
         self._notice_when_signed_out()
         self._signed_in = asyncio.Event()
         self._over = asyncio.Event()

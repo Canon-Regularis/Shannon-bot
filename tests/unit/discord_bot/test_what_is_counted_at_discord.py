@@ -7,6 +7,8 @@ request, and what of it, is exactly what a stand-in for the client could not sho
 from __future__ import annotations
 
 import asyncio
+import logging
+import re
 from collections.abc import AsyncIterator, Awaitable
 from contextlib import suppress
 
@@ -14,7 +16,9 @@ import aiohttp
 import discord
 import pytest
 from discord.http import Route
+from discord.webhook.async_ import AsyncWebhookAdapter, interaction_response_params
 
+from shannon.discord_bot import observing
 from shannon.discord_bot.client import ShannonBot
 from shannon.discord_bot.errors import (
     SignedOutError,
@@ -28,11 +32,14 @@ from tests.support.discord_api import (
     DiscordApi,
     answering,
     discord_api,
+    limited,
 )
 from tests.support.numbers import Numbers
 
 REQUESTS = "shannon_discord_requests_total"
 TIMED = "shannon_discord_request_duration_seconds_count"
+WAITS = "shannon_discord_rate_limit_wait_seconds_count"
+WAITED = "shannon_discord_rate_limit_wait_seconds_sum"
 
 CHANNEL = 99
 THREAD = 500
@@ -159,6 +166,40 @@ class TestOneRequest:
         assert numbers.counted(REQUESTS) == {("sign_in", "ok"): 4, ("commands", "ok"): 1}
 
 
+class TestTheSecretInAnAddress:
+    SECRET = "aW50ZXJhY3Rpb246MTIzNDU2Nzg5"
+
+    async def test_an_answer_to_a_command_is_counted_without_it(
+        self,
+        api: DiscordApi,
+        client: SignedInClient,
+        numbers: Numbers,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """discord.py sends these past its own `request`, over the same connection. The token in
+        the address lets anybody answer as the bot for fifteen minutes."""
+        caplog.set_level(logging.INFO)
+        session: aiohttp.ClientSession = vars(client.http)["_HTTPClient__session"]
+        path = f"interactions/424242/{self.SECRET}/callback"
+        # Limited in both ways as well, since those are the ones that write a line.
+        api.first[path] = [limited(0), answering(429)]
+
+        with pytest.raises(discord.HTTPException):
+            await AsyncWebhookAdapter().create_interaction_response(
+                424242,
+                self.SECRET,
+                session=session,
+                params=interaction_response_params(type=5),
+            )
+
+        assert numbers.counted(REQUESTS) == {("reply", "rate_limited"): 2}
+        ours = [one.getMessage() for one in caplog.records if one.name.startswith("shannon")]
+        assert ours, "nothing was said, so nothing was checked"
+        for secret in (self.SECRET, "424242"):
+            assert secret not in numbers.text
+            assert all(secret not in line for line in ours)
+
+
 @pytest.mark.parametrize(
     ("address", "operation"),
     [
@@ -211,3 +252,229 @@ def test_a_status_nobody_planned_for_still_has_an_outcome(status: int, outcome: 
 )
 def test_one_that_never_came_back_says_why(error: Exception, outcome: Outcome) -> None:
     assert without_an_answer(error) is outcome
+
+
+class TestALimit:
+    @pytest.mark.parametrize("scope", ["global", "shared", "user"])
+    async def test_a_429_says_whose_limit_it_was_and_how_long(
+        self,
+        api: DiscordApi,
+        client: SignedInClient,
+        numbers: Numbers,
+        no_sleep: list[float],
+        scope: str,
+    ) -> None:
+        api.first[f"channels/{CHANNEL}"] = [limited(7.5, scope=scope)]
+
+        await read(client)
+
+        kind = "route" if scope == "user" else scope
+        assert numbers.counted(WAITS) == {(kind,): 1}
+        assert numbers.of(WAITED, kind=kind) == 7.5
+        assert numbers.counted(REQUESTS) == {("channel", "rate_limited"): 1, ("channel", "ok"): 1}
+
+    async def test_being_turned_away_in_front_of_discord_is_said(
+        self,
+        api: DiscordApi,
+        client: SignedInClient,
+        numbers: Numbers,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """discord.py raises and writes nothing, and it is the one that does not pass by itself."""
+        api.first[f"channels/{CHANNEL}"] = [answering(429, retry_after="600")]
+
+        with caplog.at_level(logging.WARNING), pytest.raises(discord.HTTPException):
+            await read(client)
+
+        assert numbers.counted(WAITS) == {("cloudflare",): 1}
+        assert numbers.of(WAITED, kind="cloudflare") == 600
+        assert caplog.messages == [
+            "a request was turned away in front of Discord (channel), which is what too many "
+            "refused requests lead to"
+        ]
+
+    @pytest.mark.parametrize("said", ["", "soon", "nan", "inf", "-5"])
+    async def test_a_wait_that_is_not_a_number_of_seconds_is_none(
+        self, api: DiscordApi, client: SignedInClient, numbers: Numbers, said: str
+    ) -> None:
+        """One `nan` would make the sum one for as long as the process runs."""
+        api.first[f"channels/{CHANNEL}"] = [answering(429, retry_after=said)]
+
+        with pytest.raises(discord.HTTPException):
+            await read(client)
+
+        assert numbers.of(WAITED, kind="cloudflare") == 0
+
+
+class TestARequestThatIsHeldBack:
+    """discord.py knows a limit is reached, and sleeps. No 429 and no line in its log says so."""
+
+    @pytest.fixture(autouse=True)
+    def worth_it_sooner(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(observing, "WORTH_COUNTING_SECONDS", 0.2)
+        monkeypatch.setattr(observing, "WORTH_A_LINE_SECONDS", 0.6)
+
+    def lines(self, caplog: pytest.LogCaptureFixture) -> list[str]:
+        """What was said, without the seconds: a slow machine makes them more."""
+        return sorted(re.sub(r"\b\d+s\b", "Ns", line) for line in caplog.messages)
+
+    def spent(self, api: DiscordApi, seconds: float) -> None:
+        """The next answer says that it was the last one for a while."""
+        api.first[f"channels/{CHANNEL}"] = [
+            answering(
+                200,
+                x_ratelimit_bucket="abc",
+                x_ratelimit_limit="1",
+                x_ratelimit_remaining="0",
+                x_ratelimit_reset_after=f"{seconds}",
+            )
+        ]
+
+    async def answered(self, client: SignedInClient) -> asyncio.Future[object]:
+        """One that has its answer, and is still kept because it used up the limit."""
+        reading = asyncio.ensure_future(read(client))
+        async with asyncio.timeout(PROMPTLY):
+            while not any(bucket.expires for bucket in client.http._buckets.values()):
+                await asyncio.sleep(0.01)
+        return reading
+
+    async def test_the_one_that_used_up_the_limit_is_kept_after_its_answer(
+        self,
+        api: DiscordApi,
+        client: SignedInClient,
+        numbers: Numbers,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(observing, "WORTH_A_LINE_SECONDS", 30)
+        self.spent(api, 0.4)
+
+        await read(client)
+
+        assert numbers.counted(WAITS) == {("held_back",): 1}
+        # The clock of Windows moves in steps, so a little less than the 0.4 is possible.
+        assert 0.3 < (numbers.of(WAITED, kind="held_back") or 0) < 20
+        assert numbers.counted(REQUESTS) == {("channel", "ok"): 1}, "the wait is no request"
+        assert caplog.messages == [], "a short one is not worth a line"
+
+    async def test_it_is_noticed_in_the_main_process_too(
+        self, api: DiscordApi, numbers: Numbers
+    ) -> None:
+        bot = ShannonBot(explain_error=lambda error: refused("no"))
+        await bot.login(TOKEN)
+        self.spent(api, 0.4)
+
+        await read(bot)
+        await bot.close()
+
+        assert numbers.counted(WAITS) == {("held_back",): 1}
+
+    async def test_one_behind_it_is_kept_before_it_is_sent(
+        self,
+        api: DiscordApi,
+        client: SignedInClient,
+        numbers: Numbers,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        self.spent(api, 1.2)
+        first = await self.answered(client)
+
+        await asyncio.gather(first, read(client))
+
+        assert numbers.counted(WAITS) == {("held_back",): 1, ("queued",): 1}
+        assert self.lines(caplog) == [
+            "Discord's rate limit held a request back for Ns after its answer (channel)",
+            "a request to Discord waited Ns for its turn (channel), behind a rate limit or a "
+            "slower request",
+        ]
+
+    async def test_one_behind_a_slow_one_is_not_put_down_to_a_limit(
+        self, api: DiscordApi, client: SignedInClient, numbers: Numbers
+    ) -> None:
+        """discord.py sends one at a time until it knows the limit, and an outage gives it none."""
+        api.holds[f"channels/{CHANNEL}"] = asyncio.Event()
+        asyncio.get_running_loop().call_later(0.5, api.holds[f"channels/{CHANNEL}"].set)
+
+        await asyncio.gather(read(client), read(client))
+
+        assert numbers.counted(WAITS) == {("queued",): 1}
+
+    async def test_an_answer_that_is_slow_to_arrive_is_no_limit(
+        self, api: DiscordApi, client: SignedInClient, numbers: Numbers
+    ) -> None:
+        """aiohttp says it is answered when the start is there. This one never gets further."""
+        api.stalls[f"channels/{CHANNEL}"] = asyncio.Event()
+
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.8):
+                await read(client)
+        api.stalls[f"channels/{CHANNEL}"].set()
+
+        assert numbers.counted(REQUESTS) == {("channel", "ok"): 1}
+        assert numbers.counted(WAITS) == {}
+
+    async def test_one_given_up_while_it_was_held_counts_too(
+        self,
+        api: DiscordApi,
+        client: SignedInClient,
+        numbers: Numbers,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The delivery worker stops a delivery after sixty seconds, and a limit can be longer."""
+        self.spent(api, 60)
+        first = await self.answered(client)
+
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.8):
+                await read(client)
+
+        assert numbers.counted(WAITS) == {("queued",): 1}
+        assert numbers.counted(REQUESTS) == {("channel", "ok"): 1}, "it was never sent"
+        assert self.lines(caplog) == [
+            "a request to Discord was given up after it waited Ns for its turn (channel), behind a "
+            "rate limit or a slower request"
+        ]
+        first.cancel()
+        await asyncio.wait({first})
+        assert numbers.counted(WAITS) == {("queued",): 1, ("held_back",): 1}
+
+    async def test_the_sleep_before_trying_again_is_no_limit(
+        self,
+        api: DiscordApi,
+        client: SignedInClient,
+        numbers: Numbers,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """discord.py sleeps after the last of five failures too, and then gives up."""
+        sleep = asyncio.sleep
+        monkeypatch.setattr(asyncio, "sleep", lambda seconds: sleep(0.3))
+        api.first[f"channels/{CHANNEL}"] = [answering(502) for _ in range(5)]
+
+        with pytest.raises(discord.DiscordServerError):
+            await read(client)
+
+        assert numbers.counted(REQUESTS) == {("channel", "server_error"): 5}
+        assert numbers.counted(WAITS) == {}
+
+    async def test_waiting_for_another_requests_global_limit_is_queueing(
+        self, client: SignedInClient, numbers: Numbers
+    ) -> None:
+        gate = client.http._global_over
+        gate.clear()
+        asyncio.get_running_loop().call_later(0.4, gate.set)
+
+        await read(client)
+
+        assert numbers.counted(WAITS) == {("queued",): 1}
+
+    async def test_the_sleep_after_a_429_is_not_counted_twice(
+        self, api: DiscordApi, client: SignedInClient, numbers: Numbers
+    ) -> None:
+        """Stopped in the middle of it, so that no later answer covers up what was noted."""
+        api.first[f"channels/{CHANNEL}"] = [limited(60)]
+
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.8):
+                await read(client)
+
+        assert numbers.counted(WAITS) == {("route",): 1}

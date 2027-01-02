@@ -19,7 +19,7 @@ from shannon.discord_bot.capture import (
     has_words,
 )
 from shannon.discord_bot.invocation import DiscordInvocation
-from shannon.discord_bot.observing import counts_requests
+from shannon.discord_bot.observing import counts_requests, times_the_waits
 from shannon.discord_bot.panels import Panel
 from shannon.discord_bot.responses import reply
 from shannon.discord_bot.slash import Installable
@@ -143,6 +143,7 @@ class ShannonBot(discord.Client):
             http_trace=counts_requests(),
         )
         reopen_the_global_gate_when_cancelled(self.http)
+        times_the_waits(self.http)
         self.tree = app_commands.CommandTree(self)
         # Assignment is how discord.py documents installing this, and mypy has no way to say so.
         self.tree.on_error = self._command_failed  # type: ignore[method-assign]

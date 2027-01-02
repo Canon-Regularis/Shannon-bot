@@ -11,14 +11,45 @@ it was leaves `operation_of`.
 from __future__ import annotations
 
 import asyncio
+import functools
+import logging
+import math
 import time
+from collections.abc import Mapping
+from contextvars import ContextVar
+from dataclasses import dataclass
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import aiohttp
+from discord.http import HTTPClient, Route
 
 from shannon import metrics
-from shannon.metrics import DiscordOperation, Outcome
+from shannon.metrics import DiscordOperation, Outcome, Wait
+
+logger = logging.getLogger(__name__)
+
+# The shortest wait that is counted. Requests of one kind in one channel go one at a time until
+# discord.py knows their limit, which is a moment each when all is well.
+WORTH_COUNTING_SECONDS = 1.0
+# From here a wait gets a line of its own in the log, since discord.py writes none about it. A
+# delivery is stopped after sixty seconds, and this is what one of those may have been doing.
+WORTH_A_LINE_SECONDS = 10.0
+
+
+@dataclass(slots=True)
+class _Call:
+    """One call into discord.py, which may send several requests or none."""
+
+    since: float
+    sent: bool = False
+    # Whether the latest answer ends it, and is not one that discord.py tries again.
+    final: bool = False
+    # When that answer had been read to its end.
+    answered: float | None = None
+
+
+_call: ContextVar[_Call | None] = ContextVar("_call", default=None)
 
 
 def counts_requests() -> aiohttp.TraceConfig:
@@ -27,7 +58,35 @@ def counts_requests() -> aiohttp.TraceConfig:
     trace.on_request_start.append(_started)
     trace.on_request_end.append(_answered)
     trace.on_request_exception.append(_failed)
+    trace.on_response_chunk_received.append(_read)
     return trace
+
+
+def times_the_waits(http: HTTPClient) -> None:
+    """Notice when discord.py waits by itself, without a 429 that says so.
+
+    It does that in two places, and writes about neither above DEBUG. The request that used up a
+    limit has its answer, and is kept until the limit is over. Others queue before they are sent,
+    behind a limit that another one met or behind one that is only slow, which cannot be told apart
+    from here. Wraps the method on this one client, as `reopen_the_global_gate_when_cancelled` does.
+    """
+    request = http.request
+
+    @functools.wraps(request)
+    async def timed(route: Route, **kwargs: object) -> object:
+        call = _Call(time.monotonic())
+        token = _call.set(call)
+        try:
+            return await request(route, **kwargs)  # type: ignore[arg-type]
+        finally:
+            _call.reset(token)
+            if not call.sent:
+                # The longest of them: whoever asked did not wait for the end of it.
+                _waited(Wait.QUEUED, call.since, operation_of(route.url), _GIVEN_UP)
+            elif call.answered is not None:
+                _waited(Wait.HELD_BACK, call.answered, operation_of(route.url), _HELD_BACK)
+
+    http.request = timed  # type: ignore[method-assign]
 
 
 def operation_of(url: str) -> DiscordOperation:
@@ -94,6 +153,13 @@ async def _started(
     asked: aiohttp.TraceRequestStartParams,
 ) -> None:
     request.since = time.monotonic()
+    call = _call.get()
+    if call is None:
+        return
+    call.final, call.answered = False, None
+    if not call.sent:
+        call.sent = True
+        _waited(Wait.QUEUED, call.since, operation_of(str(asked.url)), _QUEUED)
 
 
 async def _answered(
@@ -103,6 +169,21 @@ async def _answered(
 ) -> None:
     operation, status = operation_of(str(answer.url)), answer.response.status
     _count(operation, outcome_of(status), request)
+    if status == 429:
+        _limited(operation, answer.response.headers)
+    elif status < 500 and (call := _call.get()) is not None:
+        # discord.py sleeps after the others as well, but to try them again.
+        call.final = True
+
+
+async def _read(
+    session: aiohttp.ClientSession,
+    request: SimpleNamespace,
+    answer: aiohttp.TraceResponseChunkReceivedParams,
+) -> None:
+    """The whole answer is there. `_answered` is told when it begins, and the rest can be slow."""
+    if (call := _call.get()) is not None and call.final:
+        call.answered = time.monotonic()
 
 
 async def _failed(
@@ -115,3 +196,51 @@ async def _failed(
 
 def _count(operation: DiscordOperation, outcome: Outcome, request: SimpleNamespace) -> None:
     metrics.recorder.discord_request(operation, outcome, seconds=time.monotonic() - request.since)
+
+
+_QUEUED = (
+    "a request to Discord waited %.0fs for its turn (%s), behind a rate limit or a slower request"
+)
+_GIVEN_UP = (
+    "a request to Discord was given up after it waited %.0fs for its turn (%s), behind a rate "
+    "limit or a slower request"
+)
+_HELD_BACK = "Discord's rate limit held a request back for %.0fs after its answer (%s)"
+
+
+def _waited(kind: Wait, since: float, operation: DiscordOperation, line: str) -> None:
+    seconds = time.monotonic() - since
+    if seconds < WORTH_COUNTING_SECONDS:
+        return
+    metrics.recorder.discord_waited(kind, seconds=seconds)
+    if seconds >= WORTH_A_LINE_SECONDS:
+        logger.warning(line, seconds, operation)
+
+
+def _limited(operation: DiscordOperation, headers: Mapping[str, str]) -> None:
+    """A request answered with a 429. discord.py logs each, except one from Cloudflare."""
+    wait = _seconds(headers.get("Retry-After", ""))
+    # Everything Discord itself answers has passed through its proxy, which signs it here. It is
+    # how discord.py tells the two apart as well.
+    if "Via" not in headers:
+        metrics.recorder.discord_waited(Wait.CLOUDFLARE, seconds=wait)
+        logger.warning(
+            "a request was turned away in front of Discord (%s), which is what too many refused "
+            "requests lead to",
+            operation,
+        )
+        return
+    scope = headers.get("X-RateLimit-Scope", "")
+    metrics.recorder.discord_waited(_SCOPES.get(scope, Wait.ROUTE), seconds=wait)
+
+
+_SCOPES = {"global": Wait.GLOBAL, "shared": Wait.SHARED}
+
+
+def _seconds(said: str) -> float:
+    """A number of seconds out of a header, or 0 for anything else there."""
+    try:
+        seconds = float(said)
+    except ValueError:
+        return 0.0
+    return max(seconds, 0.0) if math.isfinite(seconds) else 0.0
