@@ -1,0 +1,73 @@
+# What the rule does with some hours of numbers written out here. `promtool test rules` runs it, in CI.
+#
+# A series reads `start+step x times`, one value a minute.
+
+rule_files:
+  - ../rules/discord.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: two refusals are not worth a message
+    interval: 1m
+    input_series:
+      - series: shannon_discord_thread_operations_total{job="shannon", operation="post", result="missing_permission"}
+        values: 0x20 1x30 2x240
+    promql_expr_test:
+      - {expr: ALERTS, eval_time: 60m, exp_samples: []}
+      - {expr: ALERTS, eval_time: 200m, exp_samples: []}
+
+  - name: nor are two right after a start
+    interval: 1m
+    input_series:
+      - series: shannon_discord_thread_operations_total{job="shannon", operation="post", result="missing_permission"}
+        values: 0 2x30
+    promql_expr_test:
+      - {expr: 'ALERTS{alertstate="firing"}', eval_time: 2m, exp_samples: []}
+      - {expr: 'ALERTS{alertstate="firing"}', eval_time: 10m, exp_samples: []}
+
+  - name: three are, whichever process and operation they were in, and it ends three hours later
+    interval: 1m
+    input_series:
+      - series: shannon_discord_thread_operations_total{job="shannon", operation="post", result="missing_permission"}
+        values: 0x20 1x300
+      - series: shannon_discord_thread_operations_total{job="shannon", operation="shut", result="missing_permission"}
+        values: 0x50 1x270
+      - series: shannon_discord_thread_operations_total{job="shannon-worker", operation="open", result="missing_permission"}
+        values: 0x80 1x240
+    alert_rule_test:
+      - {alertname: DiscordPermissionMissing, eval_time: 79m, exp_alerts: []}
+      - alertname: DiscordPermissionMissing
+        eval_time: 100m
+        exp_alerts:
+          - exp_annotations:
+              summary: >-
+                Discord refused the bot about 3 times in three hours because a permission is missing
+              description: >-
+                Search the log for "missing a permission in Discord". The lines name the channel or
+                the thread and what was being done. Most of what was refused is not tried again.
+      - {alertname: DiscordPermissionMissing, eval_time: 210m, exp_alerts: []}
+
+  - name: a restart in the middle does not hide them
+    interval: 1m
+    input_series:
+      # Two, then a new process that starts from 0, then one more.
+      - series: shannon_discord_thread_operations_total{job="shannon", operation="post", result="missing_permission"}
+        values: 0x10 1x10 2x10 0x10 1x60
+    promql_expr_test:
+      - {expr: 'ALERTS{alertstate="firing"}', eval_time: 40m, exp_samples: []}
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 70m
+        exp_samples:
+          - labels: ALERTS{alertname="DiscordPermissionMissing", alertstate="firing"}
+            value: 1
+
+  - name: other ways to fail are not this one
+    interval: 1m
+    input_series:
+      - series: shannon_discord_thread_operations_total{job="shannon", operation="post", result="unreachable"}
+        values: 0+1x200
+      - series: shannon_discord_thread_operations_total{job="shannon", operation="post", result="gone"}
+        values: 0+1x200
+    promql_expr_test:
+      - {expr: ALERTS, eval_time: 180m, exp_samples: []}

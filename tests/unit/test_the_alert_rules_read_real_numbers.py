@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from shannon.metrics import Credential, Limit
+from shannon.metrics import Credential, Limit, Result, ThreadOperation
 from tests.support.numbers import Numbers
 
 ROOT = Path(__file__).parents[2]
@@ -53,7 +53,12 @@ def test_a_count_a_rule_watches_is_there_before_the_first(rules: Path, numbers: 
 
 def test_every_label_written_into_the_rule_tests_is_a_real_one() -> None:
     """Or they would prove the rules against numbers no process gives."""
-    real = {"credential": {one.value for one in Credential}, "kind": {one.value for one in Limit}}
+    real: dict[str, set[str]] = {
+        "credential": set(Credential),
+        "kind": set(Limit),
+        "operation": set(ThreadOperation),
+        "result": set(Result),
+    }
     for tests in (MONITORING / "tests").glob("*.yml"):
         series = _LABELS.findall(read(tests))
         assert series
@@ -69,11 +74,16 @@ def test_the_rules_are_all_tested() -> None:
             assert f"alertname: {alert}" in tests or f'alertname="{alert}"' in tests, alert
 
 
-def test_the_log_line_an_alert_sends_somebody_to_is_one_that_is_written() -> None:
+@pytest.mark.parametrize(
+    ("rules", "writes"), [("github.yml", "github"), ("discord.yml", "discord_bot")]
+)
+def test_the_log_line_an_alert_sends_somebody_to_is_one_that_is_written(
+    rules: str, writes: str
+) -> None:
     """The alert says what to search for, and the words are somewhere else entirely."""
-    (words,) = re.findall(r'Search the log for "([^"]+)"', read(MONITORING / "rules/github.yml"))
+    (words,) = re.findall(r'Search the log for "([^"]+)"', read(MONITORING / "rules" / rules))
 
-    assert words in read(ROOT / "shannon" / "github" / "observing.py")
+    assert words in read(ROOT / "shannon" / writes / "observing.py")
 
 
 def service(name: str) -> str:
