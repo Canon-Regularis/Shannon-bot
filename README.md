@@ -761,8 +761,8 @@ stack does not:
 - They publish no port except Caddy's. The database and the app are reachable only across the
   compose network.
 - Caddy terminates TLS.
-- Caddy answers 404 to `/docs`, `/redoc` and `/openapi.json`. FastAPI otherwise serves these to
-  anyone.
+- Caddy answers 404 to `/docs`, `/redoc`, `/openapi.json` and `/metrics`. The app otherwise serves
+  these to anyone.
 
 Like the laptop stack, the server stack runs `alembic upgrade head` to completion before the app
 starts. Nothing else would catch a deploy that skipped it: the startup check proves only that the
@@ -841,8 +841,9 @@ setting.
   Discord and registers no slash commands.
 - It stops itself when Discord refuses its token or when a part of it fails, and Docker starts it
   again. The main process handles deliveries meanwhile.
-- It answers `/health` and nothing else, inside its container only. The public address always shows
-  the main process. `docker compose -f compose.prod.yaml ps` shows the health of each worker.
+- It answers `/health` and `/metrics` and nothing else, inside the compose network only. The public
+  address always shows the main process. `docker compose -f compose.prod.yaml ps` shows the health
+  of each worker.
 - Each one opens up to 6 database connections, or 15 with `SHANNON_WORKER_CONCURRENCY` at 4.
   PostgreSQL allows 100 in all unless you change it.
 - For a few more deliveries at once, raise `SHANNON_WORKER_CONCURRENCY` first. It does the same
@@ -855,6 +856,48 @@ and then `docker rm shannon-worker`. Neither `up -d` nor a deploy touches that o
 
 What more workers do not change is in
 [ARCHITECTURE.md](ARCHITECTURE.md#more-than-one-process).
+
+### Metrics
+
+Each process counts its own work and gives the numbers at `/metrics`, in the format Prometheus
+reads (#218). They start at 0 when the process starts.
+
+| Metric | Labels | Says |
+| --- | --- | --- |
+| `shannon_github_requests_total` | `operation`, `credential`, `outcome` | How many requests went to GitHub and how each ended |
+| `shannon_github_request_duration_seconds` | `operation` | How long GitHub took to answer |
+| `shannon_github_rate_limit_remaining`, `shannon_github_rate_limit_limit` | `credential` | What is left of the hourly budget nearest its end, and its size. Both are absent when no budget is known |
+| `shannon_github_rate_limits_total` | `credential`, `kind` | How often GitHub asked for a wait. `kind` is `primary` (the hourly budget) or `secondary` (too fast) |
+| `shannon_github_blocked_until_timestamp_seconds` | `credential` | When the latest wait ends, in Unix time |
+| `shannon_retries_total` | `work`, `cause` | How often a delivery, a board or a transcript was put off, and why |
+
+- `credential` is who asked. `installation` and `app` are Shannon itself, so a refusal there is
+  yours to fix. `user` is one person who signed in.
+- No label holds a repository, a name, an id or an address. To find out which delivery a number is
+  about, [search the log](docs/recovery.md#3-how-to-reach-things).
+
+Shannon works the same whether or not anything reads the numbers. The server stack has an optional
+Prometheus that does. It keeps 15 days of them and checks the alert rules in
+[monitoring/](monitoring/rules/github.yml). **It sends nobody a message**: you look on the server to
+see which alerts are firing ([how](docs/recovery.md#3-how-to-reach-things)).
+
+**To turn it on:**
+
+1. Run `free -m`, and look under `available`. Prometheus may take up to 256 MB.
+2. Put `COMPOSE_PROFILES=monitoring` in `.env`.
+3. Run `docker compose -f compose.prod.yaml up -d --no-deps prometheus`. A plain `up -d` starts it
+   too, but it also restarts the bot and drops its log so far, because `.env` changed.
+
+After that, each deploy brings it up once the bot is up. If it cannot start, the deploy says so and
+still counts as done.
+
+**To turn it off**, empty that line in `.env`, then remove the container. Docker Compose does not do
+that by itself. Its numbers stay on the disk unless you run the second command too:
+
+```sh
+docker compose -f compose.prod.yaml --profile monitoring rm -sf prometheus
+docker volume rm shannon_prometheus-data
+```
 
 ### One bot, several servers
 
@@ -1532,6 +1575,7 @@ The web server answers these routes.
 | --- | --- |
 | `POST /webhooks/github` | 200 with `accepted`, `duplicate` or `ignored`. 400 for a missing `X-GitHub-Event` or `X-GitHub-Delivery` header, or an unusable body. 401 for a missing or bad signature. 413 past the 25MB cap. 500 if neither webhook secret is set, or if a stop cuts the request off after 10 seconds. 503 when no database connection is free to record the delivery |
 | `GET /health` | `healthy`, `database`, `worker`, `bot`, `poller`, `flusher` and `reminders` as booleans, `role` as the kind of process answering (`main` or `worker`), and `version` as the commit answering. `healthy` is `database`, `worker` and `bot` together. The answer is 503 when `healthy` is false |
+| `GET /metrics` | [The numbers this process keeps](#metrics), as text. Not reachable through Caddy |
 | `GET /oauth/start` | Where a one-time link opens. 303 to Discord. It leaves the `__Host-shannon_round_trip` cookie, which holds the round trip to this browser, and writes nothing. 400 for a link that has expired, been used or never existed |
 | `GET /oauth/discord/callback` | 303 on to GitHub once Discord names the member the link was issued for, in the browser that opened it. 400 for anybody else, another browser, or a cancelled sign-in |
 | `GET /oauth/github/callback` | A plain-text page saying who signed in and what happens next, for that browser alone. 400 otherwise |
@@ -1606,7 +1650,7 @@ token.
 
 ### Other routes
 
-`/docs`, `/redoc` and `/openapi.json` are served unconditionally. `/health` needs no
+`/docs`, `/redoc` and `/openapi.json` are served unconditionally. `/health` and `/metrics` need no
 authentication. There is no middleware of any kind. `Caddyfile` forwards only `/health`,
 `/webhooks/*` and `/oauth/*` to the app.
 

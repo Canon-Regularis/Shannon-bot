@@ -63,6 +63,8 @@ shannon/
   config.py     settings, read from SHANNON_* variables. Imports nothing from the project
   logs.py       how a log line looks, which delivery it is about, and what is taken out of it. Plain
                 values in, nothing but the standard library
+  metrics.py    every number a process keeps and every value a label can take. Imports nothing from
+                the project, and is the only module that imports prometheus-client
   domain/       enums, snapshots, errors, time and board rules. Imports nothing but the standard library
   db/           SQLAlchemy models, the engine and session, and stores/: the queries, mostly one
                 store per table
@@ -80,7 +82,7 @@ shannon/
     locating.py   which thread an item is in, and which item a thread is
     stopping.py   how the worker, the poller, the flusher and the sender are asked to stop
     ...         boards, linking, verification (sign-in links), registration, reviews, notes and more
-  api/          the FastAPI app and its routes: webhooks, health, OAuth sign-in
+  api/          the FastAPI app and its routes: webhooks, health, metrics, OAuth sign-in
   commands/     the slash commands, which drive services the way the routes do
   runtime/      starting and stopping the process, and what /health reports
   container.py  the wiring: builds every long-lived object and hands each its parts
@@ -104,9 +106,10 @@ layers. Four tests hold what a contract cannot say. These things hold it:
   ([test_domain_imports_nothing_else.py](tests/unit/domain/test_domain_imports_nothing_else.py)).
 - A test checks that `config.py` imports nothing from the project
   ([test_config_is_only_configuration.py](tests/unit/test_config_is_only_configuration.py)).
-- `github/` imports only `config.py`, `domain/` and itself from this project, and never the
-  database. It reads what GitHub says, and a service writes it down: the account-to-installation
-  map is kept by [services/installations.py](shannon/services/installations.py). A test checks it
+- `github/` imports only `config.py`, `metrics.py`, `domain/` and itself from this project, and
+  never the database. It reads what GitHub says, and a service writes it down: the
+  account-to-installation map is kept by
+  [services/installations.py](shannon/services/installations.py). A test checks it
   ([test_github_imports_no_database.py](tests/unit/github/test_github_imports_no_database.py)).
 - `services/` imports nothing above it: not `api/`, `commands/`, `runtime/`, `container.py`,
   `main.py` or `worker.py`, and not discord.py, FastAPI, Starlette or uvicorn. Its one `httpx`
@@ -126,6 +129,7 @@ layers. Four tests hold what a contract cannot say. These things hold it:
     ([test_only_callbacks_name_discord.py](tests/unit/commands/test_only_callbacks_name_discord.py))
     (#207).
   - No command imports SQLAlchemy.
+  - prometheus-client is only imported by `metrics.py`.
 - When a lower layer needs something from a higher one, the higher one hands it in. For example,
   the bot is given its error translator (`reply_for` in
   [commands/_replies.py](shannon/commands/_replies.py)) instead of importing it.
@@ -426,7 +430,7 @@ hands for the queue (#215). It shares the main process's database and image.
 | How many | Exactly one | Any number, or none |
 | Works the queue | Yes | Yes |
 | Discord | Keeps the live connection | Signs in and sends requests, and never connects |
-| Slash commands, webhooks, sign-in pages | Yes | No. It answers `/health` and nothing else |
+| Slash commands, webhooks, sign-in pages | Yes | No. It answers `/health` and `/metrics` and nothing else |
 | Boards, transcripts, reminders | Yes | No |
 | Starts without a Discord token | Yes | No |
 
@@ -436,9 +440,10 @@ What runs on a server ([compose.prod.yaml](compose.prod.yaml)):
 | --- | --- | --- |
 | `caddy` | One | The only one reachable from outside. It sends the public routes to `app` |
 | `app` | Exactly one | The main process. It holds the one connection to Discord |
-| `worker` | `SHANNON_WORKERS`, none by default | Worker processes. Nothing connects to them |
+| `worker` | `SHANNON_WORKERS`, none by default | Worker processes. Only `prometheus` connects to them |
 | `db` | One | PostgreSQL. It holds the queue, so the processes share nothing else |
 | `migrate` | Once for each start | `alembic upgrade head`, before `app` and the workers start |
+| `prometheus` | None by default, one if `.env` asks | It reads `/metrics` from `app` and each worker, and checks the alert rules. The bot does not need it |
 
 If two main processes ever run at once by mistake, the boards still have one poller, because the
 pollers elect one through the database (#214). Both would still act on every slash
@@ -658,11 +663,11 @@ management and a backfill. This is a deliberate choice, not an oversight
 ([requirements.md](requirements.md#what-anonymity-can-and-cannot-mean-here)).
 
 **Caddy in front, no middleware.** GitHub sends private repository content in webhook bodies, so the
-endpoint needs TLS. Caddy provides it. Caddy also closes `/docs`, `/redoc` and `/openapi.json`,
-which FastAPI serves with nothing in front ([Caddyfile](Caddyfile)). The delivery id on the log's
-lines is the one thing middleware was tried for, and it does not work there: uvicorn writes the
-traceback of a crash, and the access line of that request, after any middleware has ended. The
-webhook route sets the id itself (#216).
+endpoint needs TLS. Caddy provides it. Caddy also closes `/docs`, `/redoc`, `/openapi.json` and
+`/metrics`, which the app serves with nothing in front ([Caddyfile](Caddyfile)). The delivery id on
+the log's lines is the one thing middleware was tried for, and it does not work there: uvicorn
+writes the traceback of a crash, and the access line of that request, after any middleware has
+ended. The webhook route sets the id itself (#216).
 
 **A log line names its delivery by itself.** The webhook route and the delivery worker each say once
 what they are working on, in a context variable, and every line written until they are done carries
@@ -670,6 +675,19 @@ it ([logs.py](shannon/logs.py)). No function passes an id along. Secrets, tokens
 database error are taken out where the line is written, so the libraries' lines are covered too.
 Engines are built with `hide_parameters`, so an error does not hold those values to begin with
 (#216).
+
+**A number says how much, and the log says which.** A label is always a member of an enum in
+[metrics.py](shannon/metrics.py), never a repository, a name, an id or the text of an error. Each
+new value is a series kept until the process ends, and the page has no login. So an alert names a
+kind of trouble, and the log line written at the same moment names the delivery. Recording cannot
+fail: an error there would hand a finished delivery back to be done again. Each request is counted
+where it is sent ([observing.py](shannon/github/observing.py)), because an httpx hook is not told
+about one that never came back (#218).
+
+**Monitoring is optional and never holds up the bot.** Prometheus takes memory a small server may
+not have, so `.env` turns it on. Docker Compose pulls every missing image before it starts anything,
+so a deploy starts the bot first and the monitoring by itself afterwards
+([deploy.sh](scripts/deploy.sh)) (#218).
 
 **A published image, deployed by hand.** CI builds and tests the image, and the server only pulls
 it. Building on the server would ship something nobody tested and use a small server's memory
@@ -736,7 +754,8 @@ were written with an LLM and nobody has agreed them yet. They are listed so you 
 later. Do not start one until it has been rewritten and agreed.
 
 - **Running it:** off-site backups (#211) and restore checks (#212).
-- **Seeing what it does:** metrics (#217, #218); service levels and alerts (#219).
+- **Seeing what it does:** metrics for the queue (#217) and for Discord (the rest of #218); service
+  levels, and alerts that reach somebody (#219).
 - **Supply chain:** pin Actions to commits (#220) and image digests (#221); check provenance at
   deploy (#222); scan images (#223).
 - **Data and privacy:** write down the expand-and-contract migration rule (#224); let one person opt
