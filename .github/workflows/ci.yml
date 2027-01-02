@@ -230,28 +230,51 @@ jobs:
           uv run pytest -q --durations=10
           ${{ matrix.python == '3.14' && '--cov' || '' }}
 
-      - name: Confirm the suite still passes without a database
-        # A fresh clone has no PostgreSQL, and the integration tier is supposed to skip rather
-        # than fail. This is the only step that proves it.
-        #
-        # The whole suite rather than `tests/integration`, which would prove only half of it.
-        # The fixtures live in `tests/integration/conftest.py` so a unit test that ASKED for one
-        # already fails at collection in the step above; what only this step catches is a unit
-        # test that opens its own connection out of the environment, which passes above because
-        # PostgreSQL is up. That is not hypothetical - `tests/conftest.py` exists because nine
-        # tests were reading a real `.env` off whoever's machine they ran on. README tells a
-        # newcomer to run the whole suite, so the whole suite is what this guards.
-        #
-        # One version rather than four, for the reason the coverage flag above gives: nothing
-        # here branches on the Python version, so the other three legs would be running the unit
-        # tier a second time to re-learn the same answer.
-        #
-        # No `--cov` on purpose: with the integration tier skipped the hundred per cent floor
-        # cannot be met.
-        if: matrix.python == '3.12'
-        env:
-          SHANNON_TEST_DATABASE_URL: ""
-        run: uv run pytest -q
+  no-database:
+    # A fresh clone has no PostgreSQL, and the integration tier is supposed to skip rather
+    # than fail. This is the only job that proves it.
+    #
+    # The whole suite rather than `tests/integration`, which would prove only half of it.
+    # The fixtures live in `tests/integration/conftest.py` so a unit test that ASKED for one
+    # already fails at collection in the job above; what only this one catches is a unit
+    # test that opens its own connection out of the environment, which passes above because
+    # PostgreSQL is up. That is not hypothetical - `tests/conftest.py` exists because nine
+    # tests were reading a real `.env` off whoever's machine they ran on. README tells a
+    # newcomer to run the whole suite, so the whole suite is what this guards.
+    #
+    # One version rather than four, for the reason the coverage flag above gives: nothing
+    # here branches on the Python version, so the other three would be running the unit
+    # tier a second time to re-learn the same answer.
+    #
+    # A job of its own rather than a last step on the 3.12 leg, which it was until that leg ran
+    # out of its fifteen minutes with every test passing: it alone ran the suite twice (#370).
+    name: Tests without a database
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [duplicate]
+    # `!cancelled()` rather than a plain comparison, for the reason `test` gives.
+    if: >-
+      !cancelled() &&
+      needs.duplicate.outputs.should_skip != 'true'
+    env:
+      SHANNON_TEST_DATABASE_URL: ""
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          # The version the job above pins, and for its reasons. A test holds them to one.
+          version: "0.13.7"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          python-version: "3.12"
+
+      - run: uv sync --extra dev --locked
+
+      # No `--cov` on purpose: with the integration tier skipped the hundred per cent floor
+      # cannot be met.
+      - name: Test
+        run: uv run pytest -q --durations=10
 
   image:
     name: Image build and smoke test
@@ -493,7 +516,7 @@ jobs:
     # anyone having to update branch protection.
     name: CI
     runs-on: ubuntu-latest
-    needs: [duplicate, quality, test, image, audit, nix]
+    needs: [duplicate, quality, test, no-database, image, audit, nix]
     if: always()
     timeout-minutes: 2
     # For the second step, which reads each job's own result. Nothing here is checked out.
